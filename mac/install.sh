@@ -46,5 +46,11 @@ for bin_file in "$SCRIPT_DIR"/bin/*; do
   [ -f "$bin_file" ] && ln -sf "$bin_file" "$HOME/.local/bin/$(basename "$bin_file")"
 done
 
+# Link LaunchAgents
+mkdir -p "$HOME/Library/LaunchAgents"
+for plist_file in "$SCRIPT_DIR"/launchd/*.plist; do
+  [ -f "$plist_file" ] && ln -sf "$plist_file" "$HOME/Library/LaunchAgents/$(basename "$plist_file")"
+done
+
 # Setup AI agent skills
 "$SCRIPT_DIR/../ai/setup-skills.sh"

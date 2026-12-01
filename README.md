@@ -19,6 +19,11 @@ Linked into `~/.local/bin/` via `mac/install.sh`:
   - `clean-servers --all` (or `-y`) — stop all running dev servers immediately
   - `clean-servers --stale -y` — stop all worktree / `~/.air` / orphaned dev servers, keeping `main` checkouts running
   - `clean-servers --older-than 4h -y` — stop dev servers running longer than 4 hours
+- `pr-auto-review`: polls GitHub (`gh`) and Bitbucket (`bb`) repos under `~/Documents/projects` every 5 minutes (via `mac/launchd/com.shannortrotty.pr-auto-review.plist`; see [setup steps](mac/launchd/README.md)) and runs `agy` with `ai/pr-auto-review-settings.json` (`Gemini 4 Carbon (High)`) to post inline and summary `COMMENT` reviews.
+  - `pr-auto-review --list` — list all discovered open PRs and tracked review state
+  - `pr-auto-review --dry-run` — show pending PRs without running `agy`
+  - `pr-auto-review --seed` — mark all currently-open PRs as seen without reviewing
+  - `pr-auto-review --repo <name> --pr <id>` — review a specific PR immediately
 
 ## AI agent skills
 

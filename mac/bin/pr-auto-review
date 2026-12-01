@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""Background PR auto-reviewer for local GitHub and Bitbucket repositories."""
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+CONFIGS_REPO = Path(__file__).resolve().parents[2]
+DEFAULT_SETTINGS_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-settings.json"
+DEFAULT_SCHEMA_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-schema.json"
+USER_CONFIG_FILE = Path.home() / ".config" / "pr-auto-review" / "config.json"
+STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
+STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = STATE_DIR / "run.lock"
+WORKTREE_ROOT = Path("/tmp/pr-auto-review-worktrees")
+
+YOUTRACK_BIN = "/opt/homebrew/bin/youtrack"
+JIRA_BIN = "/opt/homebrew/bin/jira"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "projects_dir": str(Path.home() / "Documents" / "projects"),
+    "skip_drafts": False,
+    "skip_self": False,
+    "rereview_on_new_commit": True,
+    "exclude_repos": [],
+    "print_timeout": "15m",
+}
+
+HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+TICKET_YOUTRACK_RE = re.compile(r"\b(OT-\d+)\b")
+TICKET_JIRA_RE = re.compile(r"\b(EX-\d+)\b")
+
+
+@dataclasses.dataclass(frozen=True)
+class RepoInfo:
+    name: str
+    path: Path
+    platform: str
+    remote_url: str
+
+
+@dataclasses.dataclass(frozen=True)
+class PullRequest:
+    repo: RepoInfo
+    pr_id: str
+    title: str
+    body: str
+    author: str
+    author_login: str
+    source_branch: str
+    dest_branch: str
+    head_sha: str
+    is_draft: bool
+    updated_at: str
+    url: str
+
+    @property
+    def state_key(self) -> str:
+        return f"{self.repo.platform}:{self.repo.name}#{self.pr_id}"
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def run_cmd(
+    args: list[str],
+    cwd: Path | None = None,
+    input_text: str | None = None,
+    timeout: int = 120,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def load_config() -> dict[str, Any]:
+    config = dict(DEFAULT_CONFIG)
+    if USER_CONFIG_FILE.is_file():
+        with USER_CONFIG_FILE.open("r", encoding="utf-8") as f:
+            user_cfg = json.load(f)
+        if isinstance(user_cfg, dict):
+            config.update(user_cfg)
+    return config
+
+
+def load_state() -> dict[str, Any]:
+    if not STATE_FILE.is_file():
+        return {"prs": {}}
+    with STATE_FILE.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or not isinstance(data.get("prs"), dict):
+        return {"prs": {}}
+    return data
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp_path = STATE_FILE.with_suffix(".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+        f.write("\n")
+    tmp_path.replace(STATE_FILE)
+
+
+def discover_repos(projects_dir: Path, exclude_repos: list[str]) -> list[RepoInfo]:
+    """Find main git clones (excluding git worktrees) with GitHub or Bitbucket origins."""
+    repos: list[RepoInfo] = []
+    if not projects_dir.is_dir():
+        return repos
+
+    excluded = set(exclude_repos)
+    for entry in sorted(projects_dir.iterdir()):
+        if entry.name in excluded or not entry.is_dir():
+            continue
+        # Main clones have a .git directory; worktrees have a .git file.
+        if not (entry / ".git").is_dir():
+            continue
+        res = run_cmd(["git", "-C", str(entry), "remote", "get-url", "origin"], timeout=15)
+        if res.returncode != 0:
+            continue
+        remote = res.stdout.strip()
+        if "github.com" in remote:
+            platform = "github"
+        elif "bitbucket.org" in remote:
+            platform = "bitbucket"
+        else:
+            continue
+        repos.append(RepoInfo(name=entry.name, path=entry, platform=platform, remote_url=remote))
+    return repos
+
+
+def list_github_prs(repo: RepoInfo) -> list[PullRequest]:
+    res = run_cmd(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--json",
+            "number,title,body,author,headRefName,headRefOid,baseRefName,isDraft,updatedAt,url",
+        ],
+        cwd=repo.path,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        log(f"WARN: gh pr list failed for {repo.name}: {res.stderr.strip()}")
+        return []
+    raw = json.loads(res.stdout or "[]")
+    prs: list[PullRequest] = []
+    for item in raw:
+        author_obj = item.get("author") or {}
+        prs.append(
+            PullRequest(
+                repo=repo,
+                pr_id=str(item["number"]),
+                title=item.get("title") or "",
+                body=item.get("body") or "",
+                author=author_obj.get("name") or author_obj.get("login") or "",
+                author_login=author_obj.get("login") or "",
+                source_branch=item.get("headRefName") or "",
+                dest_branch=item.get("baseRefName") or "",
+                head_sha=item.get("headRefOid") or "",
+                is_draft=bool(item.get("isDraft")),
+                updated_at=item.get("updatedAt") or "",
+                url=item.get("url") or "",
+            )
+        )
+    return prs
+
+
+def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
+    res = run_cmd(["bb", "pr", "list", "-o", "json"], cwd=repo.path, timeout=30)
+    if res.returncode != 0:
+        log(f"WARN: bb pr list failed for {repo.name}: {res.stderr.strip()}")
+        return []
+    raw_text = res.stdout.strip()
+    if not raw_text:
+        return []
+    raw = json.loads(raw_text)
+    if not isinstance(raw, list):
+        return []
+    prs: list[PullRequest] = []
+    for item in raw:
+        author_obj = item.get("author") or {}
+        src = item.get("source") or {}
+        dst = item.get("destination") or {}
+        links = item.get("links") or {}
+        prs.append(
+            PullRequest(
+                repo=repo,
+                pr_id=str(item["id"]),
+                title=item.get("title") or "",
+                body=item.get("description") or "",
+                author=author_obj.get("display_name") or author_obj.get("nickname") or "",
+                author_login=author_obj.get("nickname") or "",
+                source_branch=(src.get("branch") or {}).get("name") or "",
+                dest_branch=(dst.get("branch") or {}).get("name") or "",
+                head_sha=(src.get("commit") or {}).get("hash") or "",
+                is_draft=False,
+                updated_at=item.get("updated_on") or "",
+                url=(links.get("html") or {}).get("href") or "",
+            )
+        )
+    return prs
+
+
+def list_open_prs(repo: RepoInfo) -> list[PullRequest]:
+    if repo.platform == "github":
+        return list_github_prs(repo)
+    return list_bitbucket_prs(repo)
+
+
+def get_current_user_login(platform: str) -> str:
+    if platform == "github":
+        res = run_cmd(["gh", "api", "user", "--jq", ".login"], timeout=15)
+        return res.stdout.strip() if res.returncode == 0 else ""
+    return ""
+
+
+def should_skip_pr(
+    pr: PullRequest,
+    state: dict[str, Any],
+    config: dict[str, Any],
+    gh_user: str,
+) -> tuple[bool, str]:
+    if config.get("skip_drafts") and pr.is_draft:
+        return True, "draft"
+    if config.get("skip_self") and gh_user and pr.author_login == gh_user:
+        return True, "self-authored"
+    entry = state["prs"].get(pr.state_key)
+    if entry:
+        if not config.get("rereview_on_new_commit", True):
+            return True, "already-reviewed"
+        if entry.get("head_sha") == pr.head_sha:
+            return True, "head-unchanged"
+    return False, "pending"
+
+
+def fetch_existing_comments_text(pr: PullRequest) -> str:
+    if pr.repo.platform == "github":
+        nwo_res = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=pr.repo.path)
+        nwo = nwo_res.stdout.strip() if nwo_res.returncode == 0 else ""
+        parts: list[str] = []
+        view_res = run_cmd(["gh", "pr", "view", pr.pr_id, "--json", "comments,reviews"], cwd=pr.repo.path)
+        if view_res.returncode == 0 and view_res.stdout.strip():
+            data = json.loads(view_res.stdout)
+            for c in data.get("comments") or []:
+                who = (c.get("author") or {}).get("login", "unknown")
+                parts.append(f"[Issue comment by {who}]: {(c.get('body') or '').strip()}")
+            for r in data.get("reviews") or []:
+                who = (r.get("author") or {}).get("login", "unknown")
+                body = (r.get("body") or "").strip()
+                if body:
+                    parts.append(f"[Review by {who} ({r.get('state')})]: {body}")
+        if nwo:
+            inl_res = run_cmd(["gh", "api", f"repos/{nwo}/pulls/{pr.pr_id}/comments", "--paginate"], cwd=pr.repo.path)
+            if inl_res.returncode == 0 and inl_res.stdout.strip():
+                for c in json.loads(inl_res.stdout):
+                    who = (c.get("user") or {}).get("login", "unknown")
+                    parts.append(
+                        f"[Inline {c.get('path')}:{c.get('line') or c.get('original_line')} by {who}]: "
+                        f"{(c.get('body') or '').strip()}"
+                    )
+        return "\n".join(parts) if parts else "None."
+
+    res = run_cmd(["bb", "pullrequest", "comment", "list", "--pullrequest", pr.pr_id, "-o", "json"], cwd=pr.repo.path)
+    if res.returncode != 0 or not res.stdout.strip():
+        return "None."
+    raw = json.loads(res.stdout)
+    parts = []
+    for c in raw if isinstance(raw, list) else []:
+        if c.get("deleted"):
+            continue
+        who = (c.get("user") or {}).get("display_name") or "unknown"
+        inline = c.get("inline") or {}
+        loc = f"{inline.get('path')}:{inline.get('to') or inline.get('from')}" if inline.get("path") else "top-level"
+        body = ((c.get("content") or {}).get("raw") or "").strip()
+        if body:
+            parts.append(f"[{loc} by {who}]: {body}")
+    return "\n".join(parts) if parts else "None."
+
+
+def fetch_linked_ticket_context(pr: PullRequest) -> str:
+    text = f"{pr.title}\n{pr.source_branch}\n{pr.body}"
+    sections: list[str] = []
+    seen: set[str] = set()
+
+    for match in TICKET_YOUTRACK_RE.findall(text):
+        if match in seen or not Path(YOUTRACK_BIN).exists():
+            continue
+        seen.add(match)
+        res = run_cmd([YOUTRACK_BIN, "issue", "view", match, "--comments", "10"], timeout=20)
+        if res.returncode == 0 and res.stdout.strip():
+            sections.append(f"### YouTrack {match}\n{res.stdout.strip()[:4000]}")
+
+    for match in TICKET_JIRA_RE.findall(text):
+        if match in seen or not Path(JIRA_BIN).exists():
+            continue
+        seen.add(match)
+        res = run_cmd([JIRA_BIN, "issue", "view", match], timeout=20)
+        if res.returncode == 0 and res.stdout.strip():
+            sections.append(f"### Jira {match}\n{res.stdout.strip()[:4000]}")
+
+    return "\n\n".join(sections) if sections else "No linked YouTrack/Jira ticket detected."
+
+
+def prepare_worktree(pr: PullRequest) -> tuple[Path, str, str]:
+    """Fetch PR refs without touching the working tree and create a detached worktree."""
+    WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
+    wt_path = WORKTREE_ROOT / f"{pr.repo.name}-pr-{pr.pr_id}"
+    if wt_path.exists():
+        run_cmd(["git", "-C", str(pr.repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+        if wt_path.exists():
+            shutil.rmtree(wt_path, ignore_errors=True)
+    run_cmd(["git", "-C", str(pr.repo.path), "worktree", "prune"], timeout=20)
+
+    if pr.repo.platform == "github":
+        fetch_res = run_cmd(
+            ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.dest_branch, f"pull/{pr.pr_id}/head"],
+            timeout=90,
+        )
+        if fetch_res.returncode != 0:
+            raise RuntimeError(f"git fetch failed: {fetch_res.stderr.strip()}")
+        head_ref = "FETCH_HEAD"
+    else:
+        fetch_res = run_cmd(
+            ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.dest_branch, pr.source_branch],
+            timeout=90,
+        )
+        if fetch_res.returncode != 0:
+            raise RuntimeError(f"git fetch failed: {fetch_res.stderr.strip()}")
+        head_ref = pr.head_sha or f"origin/{pr.source_branch}"
+
+    sha_res = run_cmd(["git", "-C", str(pr.repo.path), "rev-parse", head_ref], timeout=15)
+    if sha_res.returncode != 0:
+        raise RuntimeError(f"Cannot resolve head ref {head_ref}: {sha_res.stderr.strip()}")
+    resolved_sha = sha_res.stdout.strip()
+
+    base_res = run_cmd(
+        ["git", "-C", str(pr.repo.path), "merge-base", f"origin/{pr.dest_branch}", resolved_sha],
+        timeout=15,
+    )
+    base_sha = base_res.stdout.strip() if base_res.returncode == 0 else f"origin/{pr.dest_branch}"
+
+    add_res = run_cmd(
+        ["git", "-C", str(pr.repo.path), "worktree", "add", "--detach", str(wt_path), resolved_sha],
+        timeout=60,
+    )
+    if add_res.returncode != 0:
+        raise RuntimeError(f"git worktree add failed: {add_res.stderr.strip()}")
+
+    return wt_path, base_sha, resolved_sha
+
+
+def cleanup_worktree(repo_path: Path, wt_path: Path) -> None:
+    run_cmd(["git", "-C", str(repo_path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+    if wt_path.exists():
+        shutil.rmtree(wt_path, ignore_errors=True)
+    run_cmd(["git", "-C", str(repo_path), "worktree", "prune"], timeout=20)
+
+
+def collect_diff_hunk_lines(wt_path: Path, base_sha: str) -> dict[str, dict[str, set[int]]]:
+    """Return valid changed/hunk line numbers per file for RIGHT (head) and LEFT (base)."""
+    res = run_cmd(["git", "-C", str(wt_path), "diff", "-U3", f"{base_sha}..HEAD"], timeout=60)
+    hunks: dict[str, dict[str, set[int]]] = {}
+    if res.returncode != 0:
+        return hunks
+
+    current_file: str | None = None
+    old_line = 0
+    new_line = 0
+    for line in res.stdout.splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:]
+            hunks.setdefault(current_file, {"RIGHT": set(), "LEFT": set()})
+            continue
+        if line.startswith("--- ") or current_file is None:
+            continue
+        m = HUNK_HEADER_RE.match(line)
+        if m:
+            old_line = int(m.group(1))
+            new_line = int(m.group(3))
+            continue
+        if line.startswith("+"):
+            hunks[current_file]["RIGHT"].add(new_line)
+            new_line += 1
+        elif line.startswith("-"):
+            hunks[current_file]["LEFT"].add(old_line)
+            old_line += 1
+        elif line.startswith(" "):
+            hunks[current_file]["RIGHT"].add(new_line)
+            hunks[current_file]["LEFT"].add(old_line)
+            old_line += 1
+            new_line += 1
+    return hunks
+
+
+def build_review_prompt(
+    pr: PullRequest,
+    base_sha: str,
+    head_sha: str,
+    existing_comments: str,
+    ticket_context: str,
+    diff_stat: str,
+) -> str:
+    return f"""Perform a thorough, high-signal code review of this Pull Request in the current workspace.
+
+## PR Details
+- Platform: {pr.repo.platform}
+- Repository: {pr.repo.name}
+- PR #{pr.pr_id}: {pr.title}
+- Author: {pr.author}
+- Branch: {pr.source_branch} -> {pr.dest_branch}
+- Base commit: {base_sha}
+- Head commit: {head_sha}
+- URL: {pr.url}
+
+## PR Description
+{pr.body or "(empty)"}
+
+## Diff Summary (`git diff --stat {base_sha}..HEAD`)
+{diff_stat}
+
+## Linked Ticket Context
+{ticket_context}
+
+## Existing PR Comments (do NOT duplicate issues already raised here)
+{existing_comments}
+
+## Instructions
+1. Inspect the PR diff via `git diff {base_sha}..HEAD` (file-by-file if large) and inspect surrounding code via `read_file` (which includes exact 1-indexed line numbers on `HEAD`).
+2. Check repository conventions (`CLAUDE.md`, `AGENTS.md`, `.agents/skills/`) if present in the repo.
+3. Read and apply relevant skills in `~/.agents/skills/` based on what changed:
+   - `~/.agents/skills/hexagonal-architecture/SKILL.md` for backend services/handlers/repositories
+   - `~/.agents/skills/golang-review/SKILL.md` when `.go` files changed
+   - `~/.agents/skills/react-typescript-review/SKILL.md` when `.ts`/`.tsx` files changed
+4. Evaluate correctness/bugs/edge cases, performance/complexity/memory, architecture & conventions, security/authz, test coverage, and ticket alignment.
+5. Focus on real issues and high-signal feedback; avoid noisy nitpicks unless clearly helpful.
+6. Every inline comment MUST anchor to an exact 1-indexed line number inside the diff hunk (`RIGHT` = line number on `HEAD`, `LEFT` = deleted line number on `{base_sha}`).
+7. Do NOT attempt to post comments or modify files — return ONLY the structured JSON matching the schema.
+"""
+
+
+def run_agy_review(prompt: str, wt_path: Path, print_timeout: str) -> dict[str, Any]:
+    res = run_cmd(
+        [
+            "agy",
+            "-p",
+            prompt,
+            "--settings",
+            str(DEFAULT_SETTINGS_FILE),
+            "--output-format",
+            "json",
+            "--json-schema",
+            str(DEFAULT_SCHEMA_FILE),
+            "--print-timeout",
+            print_timeout,
+        ],
+        cwd=wt_path,
+        timeout=1200,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"agy failed (exit {res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
+
+    envelope = json.loads(res.stdout)
+    if envelope.get("status") != "SUCCESS":
+        raise RuntimeError(f"agy non-success status {envelope.get('status')}: {envelope.get('error')}")
+    structured = envelope.get("structured_output")
+    if not isinstance(structured, dict):
+        raise RuntimeError("agy response missing structured_output")
+    return structured
+
+
+def format_summary_body(
+    overview: str,
+    recommended_verdict: str,
+    fallback_notes: list[str],
+) -> str:
+    lines = [
+        "**Automated PR Review** (`Gemini 4 Carbon · High`)",
+        "",
+        f"**Recommended Verdict:** {recommended_verdict}",
+        "",
+        overview.strip(),
+    ]
+    if fallback_notes:
+        lines.extend(["", "### Additional Findings", *fallback_notes])
+    return "\n".join(lines).strip()
+
+
+def format_inline_body(comment: dict[str, Any]) -> str:
+    return f"**[{comment['severity']}]** {comment['body'].strip()}"
+
+
+def post_github_review(
+    pr: PullRequest,
+    head_sha: str,
+    review: dict[str, Any],
+    hunks: dict[str, dict[str, set[int]]],
+) -> tuple[int, int]:
+    inline_payload: list[dict[str, Any]] = []
+    fallback_notes: list[str] = []
+
+    for c in review.get("inline_comments") or []:
+        path = c["path"]
+        line = int(c["line"])
+        side = c["side"]
+        valid_lines = hunks.get(path, {}).get(side, set())
+        if line in valid_lines:
+            inline_payload.append({"path": path, "line": line, "side": side, "body": format_inline_body(c)})
+        else:
+            fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
+
+    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes)
+    nwo_res = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=pr.repo.path)
+    if nwo_res.returncode != 0:
+        raise RuntimeError(f"gh repo view failed: {nwo_res.stderr.strip()}")
+    nwo = nwo_res.stdout.strip()
+
+    if inline_payload:
+        payload = {
+            "commit_id": head_sha,
+            "body": summary_body,
+            "event": "COMMENT",
+            "comments": inline_payload,
+        }
+        api_res = run_cmd(
+            ["gh", "api", f"repos/{nwo}/pulls/{pr.pr_id}/reviews", "--method", "POST", "--input", "-"],
+            cwd=pr.repo.path,
+            input_text=json.dumps(payload),
+            timeout=60,
+        )
+        if api_res.returncode == 0:
+            return len(inline_payload), len(fallback_notes)
+
+        log(f"WARN: bundled GitHub review failed ({api_res.stderr.strip()}); folding inline comments into summary")
+        for item in inline_payload:
+            fallback_notes.append(f"- `{item['path']}:{item['line']}` — {item['body']}")
+        summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes)
+
+    rev_res = run_cmd(
+        ["gh", "pr", "review", pr.pr_id, "--comment", "--body-file", "-"],
+        cwd=pr.repo.path,
+        input_text=summary_body,
+        timeout=60,
+    )
+    if rev_res.returncode != 0:
+        raise RuntimeError(f"gh pr review failed: {rev_res.stderr.strip()}")
+    return 0, len(fallback_notes)
+
+
+def post_bitbucket_review(
+    pr: PullRequest,
+    review: dict[str, Any],
+    hunks: dict[str, dict[str, set[int]]],
+) -> tuple[int, int]:
+    posted_inline = 0
+    fallback_notes: list[str] = []
+
+    for c in review.get("inline_comments") or []:
+        path = c["path"]
+        line = int(c["line"])
+        side = c["side"]
+        body = format_inline_body(c)
+        valid_lines = hunks.get(path, {}).get(side, set())
+        if valid_lines and line not in valid_lines:
+            fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
+            continue
+
+        line_flag = "--from" if side == "LEFT" else "--to"
+        res = run_cmd(
+            [
+                "bb",
+                "pullrequest",
+                "comment",
+                "create",
+                "--pullrequest",
+                pr.pr_id,
+                "--file",
+                path,
+                line_flag,
+                str(line),
+                "--comment",
+                body,
+                "-o",
+                "json",
+            ],
+            cwd=pr.repo.path,
+            timeout=45,
+        )
+        if res.returncode == 0:
+            posted_inline += 1
+        else:
+            log(f"WARN: bb inline comment failed on {path}:{line}: {res.stderr.strip()}")
+            fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
+
+    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes)
+    sum_res = run_cmd(
+        [
+            "bb",
+            "pullrequest",
+            "comment",
+            "create",
+            "--pullrequest",
+            pr.pr_id,
+            "--comment",
+            summary_body,
+            "-o",
+            "json",
+        ],
+        cwd=pr.repo.path,
+        timeout=45,
+    )
+    if sum_res.returncode != 0:
+        raise RuntimeError(f"bb summary comment failed: {sum_res.stderr.strip()}")
+    return posted_inline, len(fallback_notes)
+
+
+def review_single_pr(pr: PullRequest, config: dict[str, Any]) -> tuple[int, int, str]:
+    wt_path, base_sha, head_sha = prepare_worktree(pr)
+    try:
+        stat_res = run_cmd(["git", "-C", str(wt_path), "diff", "--stat", f"{base_sha}..HEAD"], timeout=30)
+        diff_stat = stat_res.stdout.strip() or "(no diff)"
+        existing_comments = fetch_existing_comments_text(pr)
+        ticket_context = fetch_linked_ticket_context(pr)
+        hunks = collect_diff_hunk_lines(wt_path, base_sha)
+        prompt = build_review_prompt(pr, base_sha, head_sha, existing_comments, ticket_context, diff_stat)
+        review = run_agy_review(prompt, wt_path, str(config.get("print_timeout", "15m")))
+
+        if pr.repo.platform == "github":
+            posted_inline, folded = post_github_review(pr, head_sha, review, hunks)
+        else:
+            posted_inline, folded = post_bitbucket_review(pr, review, hunks)
+        return posted_inline, folded, review["recommended_verdict"]
+    finally:
+        cleanup_worktree(pr.repo.path, wt_path)
+
+
+def collect_all_prs(config: dict[str, Any]) -> list[PullRequest]:
+    repos = discover_repos(Path(config["projects_dir"]), config.get("exclude_repos") or [])
+    all_prs: list[PullRequest] = []
+    for repo in repos:
+        all_prs.extend(list_open_prs(repo))
+    return all_prs
+
+
+def cmd_list(config: dict[str, Any], state: dict[str, Any]) -> int:
+    gh_user = get_current_user_login("github") if config.get("skip_self") else ""
+    prs = collect_all_prs(config)
+    if not prs:
+        print("No open PRs found.")
+        return 0
+    for pr in prs:
+        skip, reason = should_skip_pr(pr, state, config, gh_user)
+        status = f"skip:{reason}" if skip else "pending"
+        print(f"{pr.state_key:35s} {pr.head_sha[:10]:10s} [{status}] {pr.title}")
+    return 0
+
+
+def cmd_seed(config: dict[str, Any], state: dict[str, Any]) -> int:
+    prs = collect_all_prs(config)
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    for pr in prs:
+        state["prs"][pr.state_key] = {
+            "head_sha": pr.head_sha,
+            "reviewed_at": now,
+            "status": "seeded",
+            "title": pr.title,
+        }
+    save_state(state)
+    log(f"Seeded {len(prs)} open PR(s) into {STATE_FILE}")
+    return 0
+
+
+def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, Any]) -> int:
+    if args.repo or args.pr:
+        if not (args.repo and args.pr):
+            log("ERROR: --repo and --pr must be provided together.")
+            return 2
+        prs = [p for p in collect_all_prs(config) if p.repo.name == args.repo and p.pr_id == str(args.pr)]
+        if not prs:
+            log(f"ERROR: open PR #{args.pr} not found in repo {args.repo}")
+            return 1
+        targets = prs
+    else:
+        gh_user = get_current_user_login("github") if config.get("skip_self") else ""
+        targets = []
+        for pr in collect_all_prs(config):
+            skip, _ = should_skip_pr(pr, state, config, gh_user)
+            if not skip:
+                targets.append(pr)
+
+    if not targets:
+        log("No new or updated PRs to review.")
+        return 0
+
+    failures = 0
+    for pr in targets:
+        if args.dry_run:
+            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}): {pr.title}")
+            continue
+
+        log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}): {pr.title}")
+        try:
+            posted_inline, folded, verdict = review_single_pr(pr, config)
+            state["prs"][pr.state_key] = {
+                "head_sha": pr.head_sha,
+                "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "status": "reviewed",
+                "verdict": verdict,
+                "inline_count": posted_inline,
+                "folded_count": folded,
+                "title": pr.title,
+            }
+            save_state(state)
+            log(f"Posted review on {pr.state_key}: verdict={verdict}, inline={posted_inline}, folded={folded}")
+        except Exception as exc:
+            failures += 1
+            log(f"ERROR reviewing {pr.state_key}: {exc}")
+
+    return 1 if failures else 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Auto-review GitHub and Bitbucket PRs with agy.")
+    parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without running agy.")
+    parser.add_argument("--list", action="store_true", help="Show all open PRs and their review state.")
+    parser.add_argument("--seed", action="store_true", help="Mark all currently-open PRs as seen without reviewing.")
+    parser.add_argument("--repo", help="Target repository directory name (requires --pr).")
+    parser.add_argument("--pr", help="Target PR ID/number to review immediately (requires --repo).")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    config = load_config()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    if args.list:
+        return cmd_list(config, load_state())
+    if args.dry_run:
+        return cmd_run(args, config, load_state())
+
+    with LOCK_FILE.open("w", encoding="utf-8") as lock_fp:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("Another pr-auto-review run is already in progress; exiting.")
+            return 0
+
+        state = load_state()
+        if args.seed:
+            return cmd_seed(config, state)
+        return cmd_run(args, config, state)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

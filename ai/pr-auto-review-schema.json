@@ -1,0 +1,44 @@
+{
+  "type": "object",
+  "properties": {
+    "overview": {
+      "type": "string",
+      "description": "Concise 2-3 sentence summary of what the PR changes and overall assessment."
+    },
+    "recommended_verdict": {
+      "type": "string",
+      "enum": ["Approve", "Approve with comments", "Comment only", "Request changes"]
+    },
+    "inline_comments": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Repo-relative file path from the PR diff."
+          },
+          "line": {
+            "type": "integer",
+            "description": "Exact 1-indexed line number on the target side of the diff."
+          },
+          "side": {
+            "type": "string",
+            "enum": ["RIGHT", "LEFT"],
+            "description": "RIGHT for added/context lines on PR head; LEFT for deleted lines on base."
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["Blocking", "Suggestion", "Nit"]
+          },
+          "body": {
+            "type": "string",
+            "description": "Direct, constructive review comment explaining why it matters and how to fix it."
+          }
+        },
+        "required": ["path", "line", "side", "severity", "body"]
+      }
+    }
+  },
+  "required": ["overview", "recommended_verdict", "inline_comments"]
+}
