@@ -457,7 +457,7 @@ def build_review_prompt(
 {existing_comments}
 
 ## Instructions
-1. Inspect the PR diff via `git diff {base_sha}..HEAD` (file-by-file if large) and inspect surrounding code via `read_file` (which includes exact 1-indexed line numbers on `HEAD`).
+1. Perform a **static code & diff review only** — do NOT run test suites, builds, emulators, or `go test`/`go vet`/`npm` commands. Inspect the PR diff via `git diff {base_sha}..HEAD` (file-by-file if large) and surrounding code via `read_file` (which includes exact 1-indexed line numbers on `HEAD`) or `git grep` / `rg`.
 2. Check repository conventions (`CLAUDE.md`, `AGENTS.md`, `.agents/skills/`) if present in the repo.
 3. Read and apply relevant skills in `~/.agents/skills/` based on what changed:
    - `~/.agents/skills/hexagonal-architecture/SKILL.md` for backend services/handlers/repositories
