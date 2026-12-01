@@ -336,21 +336,28 @@ def prepare_worktree(pr: PullRequest) -> tuple[Path, str, str]:
             shutil.rmtree(wt_path, ignore_errors=True)
     run_cmd(["git", "-C", str(pr.repo.path), "worktree", "prune"], timeout=20)
 
+    fetch_base = run_cmd(
+        ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.dest_branch],
+        timeout=90,
+    )
+    if fetch_base.returncode != 0:
+        raise RuntimeError(f"git fetch base failed: {fetch_base.stderr.strip()}")
+
     if pr.repo.platform == "github":
-        fetch_res = run_cmd(
-            ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.dest_branch, f"pull/{pr.pr_id}/head"],
+        fetch_head = run_cmd(
+            ["git", "-C", str(pr.repo.path), "fetch", "origin", f"pull/{pr.pr_id}/head"],
             timeout=90,
         )
-        if fetch_res.returncode != 0:
-            raise RuntimeError(f"git fetch failed: {fetch_res.stderr.strip()}")
-        head_ref = "FETCH_HEAD"
+        if fetch_head.returncode != 0:
+            raise RuntimeError(f"git fetch PR head failed: {fetch_head.stderr.strip()}")
+        head_ref = pr.head_sha or "FETCH_HEAD"
     else:
-        fetch_res = run_cmd(
-            ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.dest_branch, pr.source_branch],
+        fetch_head = run_cmd(
+            ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.source_branch],
             timeout=90,
         )
-        if fetch_res.returncode != 0:
-            raise RuntimeError(f"git fetch failed: {fetch_res.stderr.strip()}")
+        if fetch_head.returncode != 0:
+            raise RuntimeError(f"git fetch source branch failed: {fetch_head.stderr.strip()}")
         head_ref = pr.head_sha or f"origin/{pr.source_branch}"
 
     sha_res = run_cmd(["git", "-C", str(pr.repo.path), "rev-parse", head_ref], timeout=15)
@@ -488,9 +495,23 @@ def run_agy_review(prompt: str, wt_path: Path, print_timeout: str) -> dict[str, 
     if envelope.get("status") != "SUCCESS":
         raise RuntimeError(f"agy non-success status {envelope.get('status')}: {envelope.get('error')}")
     structured = envelope.get("structured_output")
-    if not isinstance(structured, dict):
-        raise RuntimeError("agy response missing structured_output")
-    return structured
+    if isinstance(structured, dict):
+        return structured
+
+    resp_text = (envelope.get("response") or "").strip()
+    if resp_text:
+        fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", resp_text, re.DOTALL)
+        candidate = fenced.group(1) if fenced else resp_text
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict) and "overview" in parsed and "inline_comments" in parsed:
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    raise RuntimeError(
+        f"agy response missing structured_output (conv={envelope.get('conversation_id')}, "
+        f"response={resp_text[:300]!r})"
+    )
 
 
 def format_summary_body(
