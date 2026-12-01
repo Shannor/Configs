@@ -32,8 +32,8 @@ brew cleanup
 # Node is managed with asdf; global npm CLIs must be installed through it
 brew install asdf
 asdf plugin add nodejs 2>/dev/null || true
-asdf install nodejs latest:22
-asdf set --home nodejs latest:22 2>/dev/null || asdf global nodejs latest:22
+asdf install nodejs latest:26
+asdf set --home nodejs latest:26 2>/dev/null || asdf global nodejs latest:26
 
 # Cloudflare CLI (beta), used by the cloudflare-cli skill
 npm i -g cf
