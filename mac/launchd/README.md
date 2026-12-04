@@ -53,7 +53,8 @@ launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
   "skip_self": false,
   "rereview_on_new_commit": true,
   "exclude_repos": [],
-  "print_timeout": "15m"
+  "print_timeout": "25m",
+  "ssh_identity_file": "/Users/shannortrotty/.ssh/id_rsa"
 }
 ```
 

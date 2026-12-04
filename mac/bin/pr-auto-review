@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -34,8 +35,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skip_self": False,
     "rereview_on_new_commit": True,
     "exclude_repos": [],
-    "print_timeout": "15m",
+    "print_timeout": "25m",
+    "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
 }
+
+DURATION_RE = re.compile(r"^(\d+)\s*([smh]?)$")
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 TICKET_YOUTRACK_RE = re.compile(r"\b(OT-\d+)\b")
@@ -80,9 +84,12 @@ def run_cmd(
     cwd: Path | None = None,
     input_text: str | None = None,
     timeout: int = 120,
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         args,
         cwd=str(cwd) if cwd else None,
@@ -92,6 +99,29 @@ def run_cmd(
         timeout=timeout,
         env=env,
     )
+
+
+def parse_duration_seconds(value: str, fallback: int = 1500) -> int:
+    """Convert a duration string like '25m', '1500s', or '1h' into seconds."""
+    m = DURATION_RE.match(value.strip().lower())
+    if not m:
+        return fallback
+    amount = int(m.group(1))
+    unit = m.group(2)
+    multiplier = {"": 1, "s": 1, "m": 60, "h": 3600}[unit]
+    return max(amount * multiplier, 1)
+
+
+def build_git_ssh_env(config: dict[str, Any]) -> dict[str, str] | None:
+    """Bypass interactive SSH agents during background git fetch when an identity file exists."""
+    raw_path = str(config.get("ssh_identity_file") or "").strip()
+    if not raw_path:
+        return None
+    key_path = Path(raw_path).expanduser()
+    if not key_path.is_file():
+        return None
+    ssh_cmd = f"ssh -o IdentityAgent=none -o IdentitiesOnly=yes -i {shlex.quote(str(key_path))} -o BatchMode=yes"
+    return {"GIT_SSH_COMMAND": ssh_cmd}
 
 
 def load_config() -> dict[str, Any]:
@@ -326,7 +356,7 @@ def fetch_linked_ticket_context(pr: PullRequest) -> str:
     return "\n\n".join(sections) if sections else "No linked YouTrack/Jira ticket detected."
 
 
-def prepare_worktree(pr: PullRequest) -> tuple[Path, str, str]:
+def prepare_worktree(pr: PullRequest, git_ssh_env: dict[str, str] | None = None) -> tuple[Path, str, str]:
     """Fetch PR refs without touching the working tree and create a detached worktree."""
     WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
     wt_path = WORKTREE_ROOT / f"{pr.repo.name}-pr-{pr.pr_id}"
@@ -339,6 +369,7 @@ def prepare_worktree(pr: PullRequest) -> tuple[Path, str, str]:
     fetch_base = run_cmd(
         ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.dest_branch],
         timeout=90,
+        extra_env=git_ssh_env,
     )
     if fetch_base.returncode != 0:
         raise RuntimeError(f"git fetch base failed: {fetch_base.stderr.strip()}")
@@ -347,6 +378,7 @@ def prepare_worktree(pr: PullRequest) -> tuple[Path, str, str]:
         fetch_head = run_cmd(
             ["git", "-C", str(pr.repo.path), "fetch", "origin", f"pull/{pr.pr_id}/head"],
             timeout=90,
+            extra_env=git_ssh_env,
         )
         if fetch_head.returncode != 0:
             raise RuntimeError(f"git fetch PR head failed: {fetch_head.stderr.strip()}")
@@ -355,6 +387,7 @@ def prepare_worktree(pr: PullRequest) -> tuple[Path, str, str]:
         fetch_head = run_cmd(
             ["git", "-C", str(pr.repo.path), "fetch", "origin", pr.source_branch],
             timeout=90,
+            extra_env=git_ssh_env,
         )
         if fetch_head.returncode != 0:
             raise RuntimeError(f"git fetch source branch failed: {fetch_head.stderr.strip()}")
@@ -471,6 +504,7 @@ def build_review_prompt(
 
 
 def run_agy_review(prompt: str, wt_path: Path, print_timeout: str) -> dict[str, Any]:
+    subprocess_timeout = parse_duration_seconds(print_timeout) + 300
     res = run_cmd(
         [
             "agy",
@@ -486,7 +520,7 @@ def run_agy_review(prompt: str, wt_path: Path, print_timeout: str) -> dict[str, 
             print_timeout,
         ],
         cwd=wt_path,
-        timeout=1200,
+        timeout=subprocess_timeout,
     )
     if res.returncode != 0:
         raise RuntimeError(f"agy failed (exit {res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
@@ -660,7 +694,8 @@ def post_bitbucket_review(
 
 
 def review_single_pr(pr: PullRequest, config: dict[str, Any]) -> tuple[int, int, str]:
-    wt_path, base_sha, head_sha = prepare_worktree(pr)
+    git_ssh_env = build_git_ssh_env(config)
+    wt_path, base_sha, head_sha = prepare_worktree(pr, git_ssh_env=git_ssh_env)
     try:
         stat_res = run_cmd(["git", "-C", str(wt_path), "diff", "--stat", f"{base_sha}..HEAD"], timeout=30)
         diff_stat = stat_res.stdout.strip() or "(no diff)"
@@ -668,7 +703,7 @@ def review_single_pr(pr: PullRequest, config: dict[str, Any]) -> tuple[int, int,
         ticket_context = fetch_linked_ticket_context(pr)
         hunks = collect_diff_hunk_lines(wt_path, base_sha)
         prompt = build_review_prompt(pr, base_sha, head_sha, existing_comments, ticket_context, diff_stat)
-        review = run_agy_review(prompt, wt_path, str(config.get("print_timeout", "15m")))
+        review = run_agy_review(prompt, wt_path, str(config.get("print_timeout", "25m")))
 
         if pr.repo.platform == "github":
             posted_inline, folded = post_github_review(pr, head_sha, review, hunks)
