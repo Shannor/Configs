@@ -34,6 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skip_drafts": False,
     "skip_self": False,
     "rereview_on_new_commit": True,
+    "max_reviews_per_pr": 3,
     "exclude_repos": [],
     "print_timeout": "25m",
     "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
@@ -272,6 +273,21 @@ def get_current_user_login(platform: str) -> str:
     return ""
 
 
+def get_review_count(entry: dict[str, Any]) -> int:
+    if "review_count" in entry:
+        return int(entry["review_count"] or 0)
+    return 1 if entry.get("status") == "reviewed" else 0
+
+
+def is_blocking_only_pass(entry: dict[str, Any] | None, config: dict[str, Any]) -> bool:
+    if not entry:
+        return False
+    max_reviews = config.get("max_reviews_per_pr", 3)
+    if isinstance(max_reviews, int) and not isinstance(max_reviews, bool) and max_reviews > 0:
+        return get_review_count(entry) >= max_reviews
+    return False
+
+
 def should_skip_pr(
     pr: PullRequest,
     state: dict[str, Any],
@@ -288,6 +304,8 @@ def should_skip_pr(
             return True, "already-reviewed"
         if entry.get("head_sha") == pr.head_sha:
             return True, "head-unchanged"
+        if is_blocking_only_pass(entry, config):
+            return False, "pending-blocking-only"
     return False, "pending"
 
 
@@ -572,7 +590,18 @@ def build_review_prompt(
     existing_comments: str,
     ticket_context: str,
     diff_stat: str,
+    blocking_only: bool = False,
+    prev_review_count: int = 0,
 ) -> str:
+    mode_section = ""
+    if blocking_only:
+        mode_section = f"""
+## Review Mode: Blocking Bugs Only ({prev_review_count} reviews already posted)
+- This PR has already received {prev_review_count} automated review passes.
+- Only flag genuine **Blocking** bugs (correctness bugs, regressions, data loss, crashes, security/authz gaps, or broken contract assumptions).
+- Let all **Suggestion** and **Nit** items go — do NOT include `Suggestion` or `Nit` entries in `inline_comments`.
+- If there are no `Blocking` bugs, return `inline_comments: []` and set `recommended_verdict` to `"Approve"` (only use `"Request changes"` when a genuine `Blocking` bug remains).
+"""
     return f"""Perform a thorough, high-signal code review of this Pull Request in the current workspace.
 
 ## PR Details
@@ -596,7 +625,7 @@ def build_review_prompt(
 
 ## Existing PR Comments (do NOT duplicate issues already raised here)
 {existing_comments}
-
+{mode_section}
 ## Instructions
 1. Perform a **static code & diff review only** — do NOT run test suites, builds, emulators, or `go test`/`go vet`/`npm` commands. Inspect the PR diff via `git diff {base_sha}..HEAD` (file-by-file if large) and surrounding code via `read_file` (which includes exact 1-indexed line numbers on `HEAD`) or `git grep` / `rg`.
 2. Check repository conventions (`CLAUDE.md`, `AGENTS.md`, `.agents/skills/`) if present in the repo.
@@ -801,7 +830,23 @@ def post_bitbucket_review(
     return posted_inline, len(fallback_notes)
 
 
-def review_single_pr(pr: PullRequest, config: dict[str, Any]) -> tuple[int, int, str]:
+def filter_blocking_review(review: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    blocking_comments = [
+        c for c in (review.get("inline_comments") or [])
+        if c.get("severity") == "Blocking"
+    ]
+    has_blocking = bool(blocking_comments) or review.get("recommended_verdict") == "Request changes"
+    filtered = dict(review)
+    filtered["inline_comments"] = blocking_comments
+    return filtered, has_blocking
+
+
+def review_single_pr(
+    pr: PullRequest,
+    config: dict[str, Any],
+    blocking_only: bool = False,
+    prev_review_count: int = 0,
+) -> tuple[bool, int, int, str]:
     git_ssh_env = build_git_ssh_env(config)
     wt_path, base_sha, head_sha = prepare_worktree(pr, git_ssh_env=git_ssh_env)
     try:
@@ -810,14 +855,28 @@ def review_single_pr(pr: PullRequest, config: dict[str, Any]) -> tuple[int, int,
         existing_comments = fetch_existing_comments_text(pr)
         ticket_context = fetch_linked_ticket_context(pr)
         hunks = collect_diff_hunk_lines(wt_path, base_sha)
-        prompt = build_review_prompt(pr, base_sha, head_sha, existing_comments, ticket_context, diff_stat)
+        prompt = build_review_prompt(
+            pr,
+            base_sha,
+            head_sha,
+            existing_comments,
+            ticket_context,
+            diff_stat,
+            blocking_only=blocking_only,
+            prev_review_count=prev_review_count,
+        )
         review = run_agy_review(prompt, wt_path, str(config.get("print_timeout", "25m")))
+
+        if blocking_only:
+            review, has_blocking = filter_blocking_review(review)
+            if not has_blocking:
+                return False, 0, 0, review["recommended_verdict"]
 
         if pr.repo.platform == "github":
             posted_inline, folded = post_github_review(pr, head_sha, review, hunks)
         else:
             posted_inline, folded = post_bitbucket_review(pr, review, hunks)
-        return posted_inline, folded, review["recommended_verdict"]
+        return True, posted_inline, folded, review["recommended_verdict"]
     finally:
         cleanup_worktree(pr.repo.path, wt_path)
 
@@ -838,7 +897,7 @@ def cmd_list(config: dict[str, Any], state: dict[str, Any]) -> int:
         return 0
     for pr in prs:
         skip, reason = should_skip_pr(pr, state, config, gh_user)
-        status = f"skip:{reason}" if skip else "pending"
+        status = f"skip:{reason}" if skip else reason
         print(f"{pr.state_key:35s} {pr.head_sha[:10]:10s} [{status}] {pr.title}")
     return 0
 
@@ -847,10 +906,12 @@ def cmd_seed(config: dict[str, Any], state: dict[str, Any]) -> int:
     prs = collect_all_prs(config)
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     for pr in prs:
+        prev_entry = state["prs"].get(pr.state_key) or {}
         state["prs"][pr.state_key] = {
             "head_sha": pr.head_sha,
             "reviewed_at": now,
             "status": "seeded",
+            "review_count": get_review_count(prev_entry),
             "title": pr.title,
         }
     save_state(state)
@@ -882,24 +943,53 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
 
     failures = 0
     for pr in targets:
+        prev_entry = state["prs"].get(pr.state_key) or {}
+        prev_count = get_review_count(prev_entry)
+        blocking_only = is_blocking_only_pass(prev_entry, config)
+        next_review_count = prev_count + 1
+        mode_label = "blocking-only" if blocking_only else f"pass {next_review_count}"
         if args.dry_run:
-            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}): {pr.title}")
+            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}, {mode_label}): {pr.title}")
             continue
 
-        log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}): {pr.title}")
+        log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}, {mode_label}): {pr.title}")
         try:
-            posted_inline, folded, verdict = review_single_pr(pr, config)
-            state["prs"][pr.state_key] = {
-                "head_sha": pr.head_sha,
-                "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                "status": "reviewed",
-                "verdict": verdict,
-                "inline_count": posted_inline,
-                "folded_count": folded,
-                "title": pr.title,
-            }
-            save_state(state)
-            log(f"Posted review on {pr.state_key}: verdict={verdict}, inline={posted_inline}, folded={folded}")
+            posted, posted_inline, folded, verdict = review_single_pr(
+                pr,
+                config,
+                blocking_only=blocking_only,
+                prev_review_count=prev_count,
+            )
+            if posted:
+                state["prs"][pr.state_key] = {
+                    "head_sha": pr.head_sha,
+                    "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "status": "reviewed",
+                    "review_count": next_review_count,
+                    "verdict": verdict,
+                    "inline_count": posted_inline,
+                    "folded_count": folded,
+                    "title": pr.title,
+                }
+                save_state(state)
+                log(
+                    f"Posted review on {pr.state_key}: pass={next_review_count}, "
+                    f"verdict={verdict}, inline={posted_inline}, folded={folded}"
+                )
+            else:
+                state["prs"][pr.state_key] = {
+                    "head_sha": pr.head_sha,
+                    "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "status": "checked_no_blocking",
+                    "review_count": prev_count,
+                    "verdict": verdict,
+                    "title": pr.title,
+                }
+                save_state(state)
+                log(
+                    f"Checked {pr.state_key} (blocking-only after {prev_count} reviews): "
+                    "no blocking bugs found; letting nits go."
+                )
         except Exception as exc:
             failures += 1
             log(f"ERROR reviewing {pr.state_key}: {exc}")

@@ -1,6 +1,6 @@
 # Background PR Auto-Review (`launchd`)
 
-Polls main GitHub (`gh`) and Bitbucket (`bb`) repositories in `~/Documents/projects` every 5 minutes, checks out new or updated PRs in an isolated detached worktree, runs `agy` with `Gemini 4 Carbon (High)` using [`ai/pr-auto-review-settings.json`](../../ai/pr-auto-review-settings.json), and posts inline + summary `COMMENT` reviews back to the PR.
+Polls main GitHub (`gh`) and Bitbucket (`bb`) repositories in `~/Documents/projects` every 5 minutes, checks out new or updated PRs in an isolated detached worktree, runs `agy` with `Gemini 4 Carbon (High)` using [`ai/pr-auto-review-settings.json`](../../ai/pr-auto-review-settings.json), and posts inline + summary `COMMENT` reviews back to the PR. After `max_reviews_per_pr` (default `3`) reviews on a PR, subsequent pushes still run in blocking-only mode—posting only if a `Blocking` bug is found and letting suggestions/nits go.
 
 ## Setup Steps (New Machine)
 
@@ -52,6 +52,7 @@ launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
   "skip_drafts": false,
   "skip_self": false,
   "rereview_on_new_commit": true,
+  "max_reviews_per_pr": 3,
   "exclude_repos": [],
   "print_timeout": "25m",
   "ssh_identity_file": "/Users/shannortrotty/.ssh/id_rsa"
