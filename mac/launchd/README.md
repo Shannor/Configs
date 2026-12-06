@@ -1,6 +1,6 @@
 # Background PR Auto-Review (`launchd`)
 
-Polls main GitHub (`gh`) and Bitbucket (`bb`) repositories in `~/Documents/projects` every 5 minutes. It checks out new or updated PRs in an isolated detached worktree and runs `agy` with [the review settings](../../ai/pr-auto-review-settings.json) to post findings as inline and summary comments.
+Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 5 minutes. It checks out new or updated PRs in an isolated detached worktree and runs `agy` with [the review settings](../../ai/pr-auto-review-settings.json) to post findings as inline and summary comments.
 
 ## Review Passes
 
@@ -61,6 +61,7 @@ launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
 ```json
 {
   "projects_dir": "/Users/shannortrotty/Documents/projects",
+  "additional_projects_dirs": ["~/WebStormProjects"],
   "skip_drafts": false,
   "skip_self": false,
   "rereview_on_new_commit": true,

@@ -53,6 +53,7 @@ REVIEW_PASSES = (
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "projects_dir": str(Path.home() / "Documents" / "projects"),
+    "additional_projects_dirs": [str(Path.home() / "WebStormProjects")],
     "skip_drafts": False,
     "skip_self": False,
     "rereview_on_new_commit": True,
@@ -921,10 +922,12 @@ def review_single_pr(
 
 
 def collect_all_prs(config: dict[str, Any]) -> list[PullRequest]:
-    repos = discover_repos(Path(config["projects_dir"]), config.get("exclude_repos") or [])
+    project_dirs = [config["projects_dir"], *(config.get("additional_projects_dirs") or [])]
+    roots = dict.fromkeys(Path(directory).expanduser().resolve() for directory in project_dirs)
     all_prs: list[PullRequest] = []
-    for repo in repos:
-        all_prs.extend(list_open_prs(repo))
+    for root in roots:
+        for repo in discover_repos(root, config.get("exclude_repos") or []):
+            all_prs.extend(list_open_prs(repo))
     return all_prs
 
 
