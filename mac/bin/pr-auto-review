@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -14,12 +15,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
 CONFIGS_REPO = Path(__file__).resolve().parents[2]
 DEFAULT_SETTINGS_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-settings.json"
 DEFAULT_SCHEMA_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-schema.json"
+CODEX_REVIEW_MODEL = "gpt-6.2-sol"
+CODEX_REVIEW_EFFORT = "medium"
+DEFAULT_REVIEWER = "codex"
+REVIEWER_LABELS = {"agy": "Gemini 4 Carbon · High", "codex": "GPT-6.2 Sol · Medium"}
 USER_CONFIG_FILE = Path.home() / ".config" / "pr-auto-review" / "config.json"
 STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
 STATE_FILE = STATE_DIR / "state.json"
@@ -46,7 +52,7 @@ REVIEW_PASSES = (
         "Fix verification and test coverage",
         "Recheck previously reported blockers on this head. Inspect changes since the last reviewed "
         "head when available and check whether the tests would catch the original failure and any "
-        "regression introduced by its fix. Review the full PR when the previous head is unavailable or unchanged. "
+        "regression introduced by its fix. "
         "Call out missing coverage for concrete failure cases that matter.",
     ),
 )
@@ -64,6 +70,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
 }
 
 DURATION_RE = re.compile(r"^(\d+)\s*([smh]?)$")
+QUOTA_ERROR_RE = re.compile(
+    r'RESOURCE_EXHAUSTED|quota reached|\bHTTP(?:\s+status)?\s+429\b|"error_code"\s*:\s*"?429', re.I
+)
+QUOTA_RESET_RE = re.compile(r"resets? in\s+((?:\d+\s*[dhms]\s*)+)", re.I)
+DEFAULT_QUOTA_COOLDOWN_SECONDS = 900
+REVIEW_USAGE_FIELDS = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")
+MAX_PR_COMMENT_CHARS = 6000
+MAX_FOLLOWUP_COMMENT_CHARS = 3000
 
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 TICKET_YOUTRACK_RE = re.compile(r"\b(OT-\d+)\b")
@@ -92,10 +106,29 @@ class PullRequest:
     is_draft: bool
     updated_at: str
     url: str
+    merge_sha: str = ""
 
     @property
     def state_key(self) -> str:
         return f"{self.repo.platform}:{self.repo.name}#{self.pr_id}"
+
+
+@dataclasses.dataclass
+class ReviewMetrics:
+    prompt_chars: int = 0
+    model_seconds: float = 0
+    usage: dict[str, int] = dataclasses.field(default_factory=dict)
+
+
+class ReviewQuotaExhausted(RuntimeError):
+    def __init__(self, message: str):
+        super().__init__(message[:1000])
+        reset = QUOTA_RESET_RE.search(message)
+        unit_seconds = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+        self.cooldown_seconds = (
+            max(1, sum(int(n) * unit_seconds[unit] for n, unit in re.findall(r"(\d+)\s*([dhms])", reset[1].lower())))
+            if reset else DEFAULT_QUOTA_COOLDOWN_SECONDS
+        )
 
 
 def log(msg: str) -> None:
@@ -207,26 +240,22 @@ def discover_repos(projects_dir: Path, exclude_repos: list[str]) -> list[RepoInf
     return repos
 
 
-def list_github_prs(repo: RepoInfo) -> list[PullRequest]:
+def list_github_prs(repo: RepoInfo, pr_id: str | None = None) -> list[PullRequest]:
+    selection = ["view", pr_id] if pr_id else ["list", "--state", "open"]
+    fields = "number,title,body,author,headRefName,headRefOid,baseRefName,isDraft,updatedAt,url"
+    if pr_id:
+        fields += ",mergeCommit"
     res = run_cmd(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--json",
-            "number,title,body,author,headRefName,headRefOid,baseRefName,isDraft,updatedAt,url",
-        ],
+        ["gh", "pr", *selection, "--json", fields],
         cwd=repo.path,
         timeout=30,
     )
     if res.returncode != 0:
-        log(f"WARN: gh pr list failed for {repo.name}: {res.stderr.strip()}")
+        log(f"WARN: gh pr lookup failed for {repo.name}: {res.stderr.strip()}")
         return []
     raw = json.loads(res.stdout or "[]")
     prs: list[PullRequest] = []
-    for item in raw:
+    for item in [raw] if pr_id else raw:
         author_obj = item.get("author") or {}
         prs.append(
             PullRequest(
@@ -242,6 +271,7 @@ def list_github_prs(repo: RepoInfo) -> list[PullRequest]:
                 is_draft=bool(item.get("isDraft")),
                 updated_at=item.get("updatedAt") or "",
                 url=item.get("url") or "",
+                merge_sha=(item.get("mergeCommit") or {}).get("oid") or "",
             )
         )
     return prs
@@ -328,6 +358,8 @@ def should_skip_pr(
         return True, "review-limit"
     if targeted:
         return False, REVIEW_PASSES[review_count][0]
+    if review_count:
+        return True, "follow-up-on-demand"
     if config.get("skip_drafts") and pr.is_draft:
         return True, "draft"
     if config.get("skip_self") and gh_user and pr.author_login == gh_user:
@@ -340,11 +372,46 @@ def should_skip_pr(
     return False, REVIEW_PASSES[review_count][0]
 
 
-def fetch_existing_comments_text(pr: PullRequest) -> str:
+def fetch_github_threads(pr: PullRequest) -> list[str]:
+    remote = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", pr.repo.remote_url)
+    if not remote:
+        return []
+    query = """query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $repo) {
+        pullRequest(number: $number) {
+          reviewThreads(first: 100, after: $endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              isResolved path line
+              comments(first: 1) { nodes { body author { login } } }
+            }
+          }
+        }
+      }
+    }"""
+    result = run_cmd(
+        ["gh", "api", "graphql", "--paginate", "--slurp", "-f", f"query={query}", "-f", f"owner={remote[1]}",
+         "-f", f"repo={remote[2]}", "-F", f"number={pr.pr_id}"],
+        cwd=pr.repo.path,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return []
+    parts: list[str] = []
+    for page in json.loads(result.stdout):
+        threads = page["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        for thread in threads:
+            comments = thread["comments"]["nodes"]
+            if thread["isResolved"] or not comments:
+                continue
+            comment = comments[0]
+            who = (comment.get("author") or {}).get("login", "unknown")
+            parts.append(f"[Open thread {thread['path']}:{thread['line']} by {who}]: {comment['body'].strip()}")
+    return parts
+
+
+def fetch_existing_comments_text(pr: PullRequest, followup: bool) -> str:
     if pr.repo.platform == "github":
-        nwo_res = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=pr.repo.path)
-        nwo = nwo_res.stdout.strip() if nwo_res.returncode == 0 else ""
-        parts: list[str] = []
+        parts = fetch_github_threads(pr)
         view_res = run_cmd(["gh", "pr", "view", pr.pr_id, "--json", "comments,reviews"], cwd=pr.repo.path)
         if view_res.returncode == 0 and view_res.stdout.strip():
             data = json.loads(view_res.stdout)
@@ -352,36 +419,33 @@ def fetch_existing_comments_text(pr: PullRequest) -> str:
                 who = (c.get("author") or {}).get("login", "unknown")
                 parts.append(f"[Issue comment by {who}]: {(c.get('body') or '').strip()}")
             for r in data.get("reviews") or []:
+                if r.get("state") == "PENDING":
+                    continue
                 who = (r.get("author") or {}).get("login", "unknown")
                 body = (r.get("body") or "").strip()
                 if body:
                     parts.append(f"[Review by {who} ({r.get('state')})]: {body}")
-        if nwo:
-            inl_res = run_cmd(["gh", "api", f"repos/{nwo}/pulls/{pr.pr_id}/comments", "--paginate"], cwd=pr.repo.path)
-            if inl_res.returncode == 0 and inl_res.stdout.strip():
-                for c in json.loads(inl_res.stdout):
-                    who = (c.get("user") or {}).get("login", "unknown")
-                    parts.append(
-                        f"[Inline {c.get('path')}:{c.get('line') or c.get('original_line')} by {who}]: "
-                        f"{(c.get('body') or '').strip()}"
-                    )
-        return "\n".join(parts) if parts else "None."
+    else:
+        res = run_cmd(["bb", "pullrequest", "comment", "list", "--pullrequest", pr.pr_id, "-o", "json"], cwd=pr.repo.path)
+        raw = json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip() else []
+        parts = []
+        for c in raw if isinstance(raw, list) else []:
+            if c.get("deleted") or c.get("resolution"):
+                continue
+            who = (c.get("user") or {}).get("display_name") or "unknown"
+            inline = c.get("inline") or {}
+            loc = f"{inline.get('path')}:{inline.get('to') or inline.get('from')}" if inline.get("path") else "top-level"
+            body = ((c.get("content") or {}).get("raw") or "").strip()
+            if body:
+                parts.append(f"[{loc} by {who}]: {body}")
 
-    res = run_cmd(["bb", "pullrequest", "comment", "list", "--pullrequest", pr.pr_id, "-o", "json"], cwd=pr.repo.path)
-    if res.returncode != 0 or not res.stdout.strip():
-        return "None."
-    raw = json.loads(res.stdout)
-    parts = []
-    for c in raw if isinstance(raw, list) else []:
-        if c.get("deleted"):
-            continue
-        who = (c.get("user") or {}).get("display_name") or "unknown"
-        inline = c.get("inline") or {}
-        loc = f"{inline.get('path')}:{inline.get('to') or inline.get('from')}" if inline.get("path") else "top-level"
-        body = ((c.get("content") or {}).get("raw") or "").strip()
-        if body:
-            parts.append(f"[{loc} by {who}]: {body}")
-    return "\n".join(parts) if parts else "None."
+    limit = MAX_FOLLOWUP_COMMENT_CHARS if followup else MAX_PR_COMMENT_CHARS
+    # Keep open blockers ahead of general discussion when the budget is tight.
+    parts.sort(key=lambda part: not re.search(r"\[Blocking\]|CHANGES_REQUESTED|Request changes", part, re.I))
+    context = "\n".join(part[:1000] for part in parts)
+    if len(context) > limit:
+        context = context[:limit].rsplit("\n", 1)[0] + "\n(Additional comments omitted.)"
+    return context or "None."
 
 
 MAX_RELATED_TICKET_VIEWS = 8
@@ -416,7 +480,7 @@ def fetch_youtrack_link_ids(ticket_id: str) -> tuple[list[str], list[str]]:
     return linked_ids, parent_ids
 
 
-def fetch_linked_ticket_context(pr: PullRequest) -> str:
+def fetch_linked_ticket_context(pr: PullRequest, include_related: bool) -> str:
     text = f"{pr.title}\n{pr.source_branch}\n{pr.body}"
     sections: list[str] = []
     seen_issues: set[str] = set()
@@ -430,10 +494,15 @@ def fetch_linked_ticket_context(pr: PullRequest) -> str:
                 continue
             seen_issues.add(match)
             yt_projects.add(match.split("-", 1)[0])
-            res = run_cmd([YOUTRACK_BIN, "issue", "view", match, "--comments", "10", "--quiet"], timeout=20)
+            res = run_cmd(
+                [YOUTRACK_BIN, "issue", "view", match, "--comments", "10" if include_related else "2", "--quiet"],
+                timeout=20,
+            )
             if res.returncode == 0 and res.stdout.strip():
                 sections.append(f"### YouTrack {match} (Primary)\n{res.stdout.strip()[:4000]}")
 
+            if not include_related:
+                continue
             linked_ids, parent_ids = fetch_youtrack_link_ids(match)
             for linked_id in linked_ids:
                 if linked_id not in seen_issues and linked_id not in related_candidates:
@@ -456,7 +525,7 @@ def fetch_linked_ticket_context(pr: PullRequest) -> str:
                 sections.append(f"### YouTrack {related_id} (Linked / Sibling)\n{res.stdout.strip()[:2500]}")
                 fetched_related += 1
 
-        for proj in sorted(yt_projects):
+        for proj in sorted(yt_projects) if include_related else []:
             res = run_cmd(
                 [
                     YOUTRACK_BIN,
@@ -481,11 +550,14 @@ def fetch_linked_ticket_context(pr: PullRequest) -> str:
                 continue
             seen_issues.add(match)
             jira_projects.add(match.split("-", 1)[0])
-            res = run_cmd([JIRA_BIN, "issue", "view", match, "--comments", "5", "--plain"], timeout=20)
+            res = run_cmd(
+                [JIRA_BIN, "issue", "view", match, "--comments", "5" if include_related else "2", "--plain"],
+                timeout=20,
+            )
             if res.returncode == 0 and res.stdout.strip():
                 sections.append(f"### Jira {match} (Primary)\n{res.stdout.strip()[:4000]}")
 
-        for proj in sorted(jira_projects):
+        for proj in sorted(jira_projects) if include_related else []:
             res = run_cmd(
                 [
                     JIRA_BIN,
@@ -513,10 +585,12 @@ def fetch_linked_ticket_context(pr: PullRequest) -> str:
     return "\n\n".join(sections) if sections else "No linked YouTrack/Jira ticket detected."
 
 
-def prepare_worktree(pr: PullRequest, git_ssh_env: dict[str, str] | None = None) -> tuple[Path, str, str]:
+def prepare_worktree(
+    pr: PullRequest, git_ssh_env: dict[str, str] | None = None, worktree_root: Path = WORKTREE_ROOT
+) -> tuple[Path, str, str]:
     """Fetch PR refs without touching the working tree and create a detached worktree."""
-    WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
-    wt_path = WORKTREE_ROOT / f"{pr.repo.name}-pr-{pr.pr_id}"
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    wt_path = worktree_root / f"{pr.repo.name}-pr-{pr.pr_id}"
     if wt_path.exists():
         run_cmd(["git", "-C", str(pr.repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
         if wt_path.exists():
@@ -555,11 +629,14 @@ def prepare_worktree(pr: PullRequest, git_ssh_env: dict[str, str] | None = None)
         raise RuntimeError(f"Cannot resolve head ref {head_ref}: {sha_res.stderr.strip()}")
     resolved_sha = sha_res.stdout.strip()
 
+    base_ref = f"{pr.merge_sha}^1" if pr.merge_sha else f"origin/{pr.dest_branch}"
     base_res = run_cmd(
-        ["git", "-C", str(pr.repo.path), "merge-base", f"origin/{pr.dest_branch}", resolved_sha],
+        ["git", "-C", str(pr.repo.path), "merge-base", base_ref, resolved_sha],
         timeout=15,
     )
-    base_sha = base_res.stdout.strip() if base_res.returncode == 0 else f"origin/{pr.dest_branch}"
+    if pr.merge_sha and base_res.returncode:
+        raise RuntimeError(f"Cannot determine pre-merge base: {base_res.stderr.strip()}")
+    base_sha = base_res.stdout.strip() if base_res.returncode == 0 else base_ref
 
     add_res = run_cmd(
         ["git", "-C", str(pr.repo.path), "worktree", "add", "--detach", str(wt_path), resolved_sha],
@@ -623,8 +700,15 @@ def build_review_prompt(
     diff_stat: str,
     review_count: int,
     previous_head: str,
+    review_base: str,
 ) -> str:
     focus, instructions = REVIEW_PASSES[review_count]
+    scope = (
+        "Review the changes since the last reviewed head and verify open blocking findings against the current code. "
+        "Read surrounding files as needed to trace those changes or findings."
+        if review_base != base_sha else
+        "Review the full PR diff through this pass's focus."
+    )
     return f"""Perform a focused code review of this Pull Request in the current workspace.
 
 ## Review Pass {review_count + 1}: {focus}
@@ -644,7 +728,7 @@ def build_review_prompt(
 ## PR Description
 {pr.body or "(empty)"}
 
-## Diff Summary (`git diff --stat {base_sha}..HEAD`)
+## Diff Summary (`git diff --stat {review_base}..HEAD`)
 {diff_stat}
 
 ## Linked & In-Play Ticket Context
@@ -654,7 +738,7 @@ def build_review_prompt(
 {existing_comments}
 
 ## Instructions
-1. Perform a **static code & diff review only** — do NOT run test suites, builds, emulators, or `go test`/`go vet`/`npm` commands. Inspect the PR diff via `git diff {base_sha}..HEAD` (file-by-file if large) and surrounding code via `read_file` (which includes exact 1-indexed line numbers on `HEAD`) or `git grep` / `rg`.
+1. Perform a **static code & diff review only**. {scope} Use `git diff {review_base}..HEAD` and inspect surrounding code with `read_file`, `git grep`, or `rg`. Skip test suites, builds, and emulators.
 2. Check repository conventions (`CLAUDE.md`, `AGENTS.md`, `.agents/skills/`) if present in the repo.
 3. Use the parts of the relevant skills in `~/.agents/skills/` that support this pass:
    - `~/.agents/skills/hexagonal-architecture/SKILL.md` for backend services/handlers/repositories
@@ -662,37 +746,78 @@ def build_review_prompt(
    - `~/.agents/skills/react-typescript-review/SKILL.md` when `.ts`/`.tsx` files changed
 4. Spend most of the review on this pass's focus. On every pass scan the changed entry points and risky paths for clear blockers, including regressions, authorization failures, data loss, and broken contracts. Only raise out-of-focus findings when they are blocking.
 5. Check the linked and in-play tickets before flagging missing logic or partial wiring. For work assigned to another ticket, verify that this PR leaves a safe intermediate state and compatible contracts.
-6. Verify prior findings against this head. If a reported blocker persists, mention its current status in the overview without reposting the same inline comment. Use the previous head to inspect revisions when that commit is available. Anchor all new inline findings to the full PR diff (`RIGHT` = exact 1-indexed line on `HEAD`, `LEFT` = deleted line on `{base_sha}`).
+6. Verify open blocking findings against this head and mention any that persist in the overview. Avoid duplicate inline comments. Use the full PR diff only as needed to validate new comment anchors (`RIGHT` = exact 1-indexed line on `HEAD`, `LEFT` = deleted line on `{base_sha}`).
 7. Scope the overview to this pass. Use `Request changes` for a concrete current blocker and describe it in the overview if there is no suitable new inline anchor. Use `Comment only` for new nonblocking findings, or return `Approve` with an empty `inline_comments` array if there is no actionable feedback. The runner treats that empty result as a completed pass without a posted review.
 8. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.
 """
 
 
-def run_agy_review(prompt: str, wt_path: Path, print_timeout: str) -> dict[str, Any]:
-    subprocess_timeout = parse_duration_seconds(print_timeout) + 300
-    res = run_cmd(
-        [
-            "agy",
-            "-p",
-            prompt,
-            "--settings",
-            str(DEFAULT_SETTINGS_FILE),
-            "--output-format",
-            "json",
-            "--json-schema",
-            str(DEFAULT_SCHEMA_FILE),
-            "--print-timeout",
-            print_timeout,
-        ],
-        cwd=wt_path,
-        timeout=subprocess_timeout,
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"agy failed (exit {res.returncode}): {res.stderr.strip() or res.stdout.strip()}")
+def read_agy_events(stdout: str | bytes | None, metrics: ReviewMetrics) -> dict[str, Any]:
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode(errors="replace")
+    result: dict[str, Any] = {}
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        payload = event.get("result")
+        if isinstance(payload, dict):
+            result = payload
+        else:
+            payload = event.get("step_update")
+        if not isinstance(payload, dict):
+            continue
+        usage = payload.get("usage")
+        if isinstance(usage, dict):
+            # Step counters are cumulative. The final result is authoritative.
+            metrics.usage.update({key: usage[key] for key in REVIEW_USAGE_FIELDS if type(usage.get(key)) is int})
+    return result
 
-    envelope = json.loads(res.stdout)
-    if envelope.get("status") != "SUCCESS":
-        raise RuntimeError(f"agy non-success status {envelope.get('status')}: {envelope.get('error')}")
+
+def run_agy_review(
+    prompt: str, wt_path: Path, print_timeout: str, metrics: ReviewMetrics, *, sandbox: bool = False
+) -> dict[str, Any]:
+    metrics.prompt_chars = len(prompt)
+    started = time.monotonic()
+    try:
+        res = run_cmd(
+            [
+                "agy",
+                "-p",
+                prompt,
+                "--settings",
+                str(DEFAULT_SETTINGS_FILE),
+                "--output-format",
+                "stream-json",
+                "--json-schema",
+                str(DEFAULT_SCHEMA_FILE),
+                "--print-timeout",
+                print_timeout,
+                *(["--sandbox"] if sandbox else []),
+            ],
+            cwd=wt_path,
+            timeout=parse_duration_seconds(print_timeout) + 300,
+        )
+    except subprocess.TimeoutExpired as exc:
+        read_agy_events(exc.stdout, metrics)
+        raise
+    finally:
+        metrics.model_seconds = time.monotonic() - started
+
+    envelope = read_agy_events(res.stdout, metrics)
+    if res.returncode != 0 or envelope.get("status") != "SUCCESS":
+        error = envelope.get("error") or ""
+        if isinstance(error, dict):
+            error = json.dumps(error)
+        details = f"{error} {res.stderr.strip()}".strip()
+        if QUOTA_ERROR_RE.search(details):
+            raise ReviewQuotaExhausted(details)
+        status = envelope.get("status", "missing result")
+        raise RuntimeError(f"agy failed (exit {res.returncode}, {status}): {details[:1000]}")
+
     structured = envelope.get("structured_output")
     if isinstance(structured, dict):
         return structured
@@ -713,14 +838,87 @@ def run_agy_review(prompt: str, wt_path: Path, print_timeout: str) -> dict[str, 
     )
 
 
+def read_codex_events(stdout: str | bytes | None, metrics: ReviewMetrics) -> tuple[str, str]:
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode(errors="replace")
+    message = ""
+    errors: list[str] = []
+    usage_aliases = {
+        "input_tokens": "input_tokens",
+        "output_tokens": "output_tokens",
+        "cached_input_tokens": "cache_read_tokens",
+        "reasoning_output_tokens": "thinking_tokens",
+    }
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.completed":
+            usage = event.get("usage") or {}
+            metrics.usage.update(
+                {name: usage[key] for key, name in usage_aliases.items() if type(usage.get(key)) is int}
+            )
+            if type(usage.get("total_tokens")) is int:
+                metrics.usage["total_tokens"] = usage["total_tokens"]
+            elif "input_tokens" in metrics.usage and "output_tokens" in metrics.usage:
+                metrics.usage["total_tokens"] = metrics.usage["input_tokens"] + metrics.usage["output_tokens"]
+        elif event.get("type") == "item.completed":
+            item = event.get("item") or {}
+            if item.get("type") == "agent_message":
+                message = item.get("text") or ""
+        elif event.get("type") in ("error", "turn.failed"):
+            error = event.get("error") or event.get("message")
+            if error:
+                errors.append(json.dumps(error) if isinstance(error, dict) else str(error))
+    return message, " ".join(errors)
+
+
+def run_codex_review(
+    prompt: str, wt_path: Path, print_timeout: str, metrics: ReviewMetrics
+) -> dict[str, Any]:
+    metrics.prompt_chars = len(prompt)
+    started = time.monotonic()
+    try:
+        res = run_cmd(
+            [
+                "codex", "-a", "never", "exec", "--ignore-user-config", "--sandbox", "read-only",
+                "--ephemeral", "--json", "--model", CODEX_REVIEW_MODEL,
+                "-c", f'model_reasoning_effort="{CODEX_REVIEW_EFFORT}"',
+                "--output-schema", str(DEFAULT_SCHEMA_FILE), "-",
+            ],
+            cwd=wt_path,
+            input_text=prompt,
+            timeout=parse_duration_seconds(print_timeout),
+        )
+    except subprocess.TimeoutExpired as exc:
+        read_codex_events(exc.stdout, metrics)
+        raise
+    finally:
+        metrics.model_seconds = time.monotonic() - started
+    message, errors = read_codex_events(res.stdout, metrics)
+    if res.returncode or not message:
+        details = errors or res.stderr.strip()
+        if QUOTA_ERROR_RE.search(details) or "usage limit" in details.lower():
+            raise ReviewQuotaExhausted(details)
+        raise RuntimeError(f"codex review failed (exit {res.returncode}): {details[:1000]}")
+    review = json.loads(message)
+    if not isinstance(review, dict) or not {"overview", "recommended_verdict", "inline_comments"} <= review.keys():
+        raise RuntimeError("codex returned an incomplete structured review")
+    return review
+
+
 def format_summary_body(
     overview: str,
     recommended_verdict: str,
     fallback_notes: list[str],
     focus: str,
+    reviewer: str,
 ) -> str:
     lines = [
-        "**Automated PR Review** (`Gemini 4 Carbon · High`)",
+        f"**Automated PR Review** (`{REVIEWER_LABELS[reviewer]}`)",
         "",
         f"**Review focus:** {focus}",
         f"**Recommended Verdict:** {recommended_verdict}",
@@ -742,6 +940,7 @@ def post_github_review(
     review: dict[str, Any],
     hunks: dict[str, dict[str, set[int]]],
     focus: str,
+    reviewer: str,
 ) -> tuple[int, int]:
     inline_payload: list[dict[str, Any]] = []
     fallback_notes: list[str] = []
@@ -756,7 +955,7 @@ def post_github_review(
         else:
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
 
-    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus)
+    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer)
     nwo_res = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=pr.repo.path)
     if nwo_res.returncode != 0:
         raise RuntimeError(f"gh repo view failed: {nwo_res.stderr.strip()}")
@@ -781,7 +980,7 @@ def post_github_review(
         log(f"WARN: bundled GitHub review failed ({api_res.stderr.strip()}); folding inline comments into summary")
         for item in inline_payload:
             fallback_notes.append(f"- `{item['path']}:{item['line']}` — {item['body']}")
-        summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus)
+        summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer)
 
     rev_res = run_cmd(
         ["gh", "pr", "review", pr.pr_id, "--comment", "--body-file", "-"],
@@ -799,6 +998,7 @@ def post_bitbucket_review(
     review: dict[str, Any],
     hunks: dict[str, dict[str, set[int]]],
     focus: str,
+    reviewer: str,
 ) -> tuple[int, int]:
     posted_inline = 0
     fallback_notes: list[str] = []
@@ -840,7 +1040,7 @@ def post_bitbucket_review(
             log(f"WARN: bb inline comment failed on {path}:{line}: {res.stderr.strip()}")
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
 
-    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus)
+    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer)
     sum_res = run_cmd(
         [
             "bb",
@@ -866,28 +1066,18 @@ def review_single_pr(
     pr: PullRequest,
     config: dict[str, Any],
     state: dict[str, Any],
-) -> None:
+    metrics: ReviewMetrics,
+    reviewer: str,
+) -> str:
     previous = state["prs"].get(pr.state_key) or {}
     review_count = get_review_count(previous)
     focus, _ = REVIEW_PASSES[review_count]
     git_ssh_env = build_git_ssh_env(config)
     wt_path, base_sha, head_sha = prepare_worktree(pr, git_ssh_env=git_ssh_env)
     try:
-        stat_res = run_cmd(["git", "-C", str(wt_path), "diff", "--stat", f"{base_sha}..HEAD"], timeout=30)
-        diff_stat = stat_res.stdout.strip() or "(no diff)"
-        existing_comments = fetch_existing_comments_text(pr)
-        ticket_context = fetch_linked_ticket_context(pr)
-        prompt = build_review_prompt(
-            pr,
-            base_sha,
-            head_sha,
-            existing_comments,
-            ticket_context,
-            diff_stat,
-            review_count=review_count,
-            previous_head=last_reviewed_head(previous),
-        )
-        review = run_agy_review(prompt, wt_path, str(config.get("print_timeout", "25m")))
+        prompt = prepare_review_prompt(pr, wt_path, base_sha, head_sha, review_count, last_reviewed_head(previous))
+        run_review = run_codex_review if reviewer == "codex" else run_agy_review
+        review = run_review(prompt, wt_path, str(config.get("print_timeout", "25m")), metrics)
         verdict = review["recommended_verdict"]
         has_findings = bool(review["inline_comments"]) or verdict == "Request changes"
         entry = {
@@ -896,6 +1086,7 @@ def review_single_pr(
             "status": "review_complete" if has_findings else "checked_no_findings",
             "review_count": review_count + 1,
             "review_focus": focus,
+            "reviewer": reviewer,
             "verdict": verdict,
             "title": pr.title,
         }
@@ -904,31 +1095,101 @@ def review_single_pr(
         save_state(state)
         if not has_findings:
             log(f"Completed review {review_count + 1} on {pr.state_key} ({focus}): no findings to post.")
-            return
+            return "no-findings"
 
         hunks = collect_diff_hunk_lines(wt_path, base_sha)
         if pr.repo.platform == "github":
-            posted_inline, folded = post_github_review(pr, head_sha, review, hunks, focus)
+            posted_inline, folded = post_github_review(pr, head_sha, review, hunks, focus, reviewer)
         else:
-            posted_inline, folded = post_bitbucket_review(pr, review, hunks, focus)
+            posted_inline, folded = post_bitbucket_review(pr, review, hunks, focus, reviewer)
         entry.update(status="reviewed", inline_count=posted_inline, folded_count=folded)
         save_state(state)
         log(
             f"Posted review {review_count + 1} on {pr.state_key} ({focus}): "
             f"verdict={verdict}, inline={posted_inline}, folded={folded}"
         )
+        return "posted"
     finally:
         cleanup_worktree(pr.repo.path, wt_path)
 
 
-def collect_all_prs(config: dict[str, Any]) -> list[PullRequest]:
+def prepare_review_prompt(
+    pr: PullRequest, wt_path: Path, base_sha: str, head_sha: str, review_count: int, previous_head: str,
+    *, include_comments: bool = True,
+) -> str:
+    review_base = base_sha
+    if previous_head and previous_head != head_sha:
+        check = run_cmd(["git", "cat-file", "-e", f"{previous_head}^{{commit}}"], cwd=wt_path, timeout=15)
+        if check.returncode == 0:
+            review_base = previous_head
+    stat_res = run_cmd(["git", "diff", "--stat", f"{review_base}..HEAD"], cwd=wt_path, timeout=30)
+    return build_review_prompt(
+        pr, base_sha, head_sha,
+        fetch_existing_comments_text(pr, followup=bool(review_count)) if include_comments else "None.",
+        fetch_linked_ticket_context(pr, include_related=review_count == 0),
+        stat_res.stdout.strip() or "(no diff)",
+        review_count, previous_head, review_base,
+    )
+
+
+def quota_key(reviewer: str) -> str:
+    return "codex_quota_resume_at" if reviewer == "codex" else "quota_resume_at"
+
+
+def compare_reviewers(
+    pr: PullRequest, config: dict[str, Any], state: dict[str, Any], report_path: Path, expected_head: str | None
+) -> int:
+    # Comparisons have their own worktree and never enter the posting or pass-count path.
+    with tempfile.TemporaryDirectory(prefix="pr-review-compare-") as worktree_root:
+        wt_path, base_sha, head_sha = prepare_worktree(
+            pr, git_ssh_env=build_git_ssh_env(config), worktree_root=Path(worktree_root),
+        )
+        try:
+            if expected_head and head_sha != expected_head:
+                raise RuntimeError(f"PR head moved from {expected_head} to {head_sha}")
+            if not re.fullmatch(r"[0-9a-f]{40,64}", base_sha) or base_sha == head_sha:
+                raise RuntimeError("Cannot compare without a distinct, pinned PR base commit")
+            prompt = prepare_review_prompt(pr, wt_path, base_sha, head_sha, 0, "", include_comments=False)
+            report: dict[str, Any] = {
+                "pr": pr.state_key, "url": pr.url, "title": pr.title, "head_sha": head_sha,
+                "base_sha": base_sha, "focus": REVIEW_PASSES[0][0],
+                "prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(), "results": {},
+            }
+            with report_path.open("x", encoding="utf-8") as report_file:
+                report_file.write(json.dumps(report, indent=2) + "\n")
+            timeout = str(config.get("print_timeout", "25m"))
+            for name in ("codex", "agy"):
+                metrics = ReviewMetrics()
+                result: dict[str, Any] = {"model": REVIEWER_LABELS[name], "metrics": metrics}
+                report["results"][name] = result
+                log(f"Comparing {name} on {pr.state_key} ({head_sha[:10]}).")
+                try:
+                    if state.get(quota_key(name), 0) > time.time():
+                        raise RuntimeError("reviewer is in a quota cooldown")
+                    if name == "codex":
+                        result["review"] = run_codex_review(prompt, wt_path, timeout, metrics)
+                    else:
+                        result["review"] = run_agy_review(prompt, wt_path, timeout, metrics, sandbox=True)
+                except Exception as exc:
+                    result["error"] = str(exc)[:1000]
+                    log(f"Comparison error for {name} on {pr.state_key}: {result['error']}")
+                finally:
+                    result["metrics"] = dataclasses.asdict(metrics)
+                    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+                    log(f"Saved {name} comparison result for {pr.state_key} to {report_path}.")
+            return int(any("error" in result for result in report["results"].values()))
+        finally:
+            cleanup_worktree(pr.repo.path, wt_path)
+
+
+def project_repos(config: dict[str, Any]) -> list[RepoInfo]:
     project_dirs = [config["projects_dir"], *(config.get("additional_projects_dirs") or [])]
     roots = dict.fromkeys(Path(directory).expanduser().resolve() for directory in project_dirs)
-    all_prs: list[PullRequest] = []
-    for root in roots:
-        for repo in discover_repos(root, config.get("exclude_repos") or []):
-            all_prs.extend(list_open_prs(repo))
-    return all_prs
+    return [repo for root in roots for repo in discover_repos(root, config.get("exclude_repos") or [])]
+
+
+def collect_all_prs(config: dict[str, Any]) -> list[PullRequest]:
+    return [pr for repo in project_repos(config) for pr in list_open_prs(repo)]
 
 
 def cmd_list(config: dict[str, Any], state: dict[str, Any]) -> int:
@@ -969,6 +1230,14 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
         if not (args.repo and args.pr):
             log("ERROR: --repo and --pr must be provided together.")
             return 2
+    cooldown_key = quota_key(args.reviewer)
+    quota_resume_at = state.get(cooldown_key, 0)
+    if quota_resume_at > time.time():
+        reset_at = dt.datetime.fromtimestamp(quota_resume_at).astimezone().isoformat(timespec="seconds")
+        log(f"{args.reviewer} quota cooldown until {reset_at}.")
+        if not args.dry_run:
+            return 0
+    if targeted:
         candidates = [p for p in collect_all_prs(config) if p.repo.name == args.repo and p.pr_id == str(args.pr)]
         if not candidates:
             log(f"ERROR: open PR #{args.pr} not found in repo {args.repo}")
@@ -987,15 +1256,33 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
             continue
         eligible += 1
         if args.dry_run:
-            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}, {reason}): {pr.title}")
+            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}, {reason}, {args.reviewer}): {pr.title}")
             continue
 
         log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}, {reason}): {pr.title}")
+        metrics = ReviewMetrics()
+        started = time.monotonic()
+        outcome = "failed"
         try:
-            review_single_pr(pr, config, state)
+            outcome = review_single_pr(pr, config, state, metrics, args.reviewer)
+        except ReviewQuotaExhausted as exc:
+            outcome = "quota-exhausted"
+            failures += 1
+            state[cooldown_key] = time.time() + exc.cooldown_seconds
+            save_state(state)
+            log(f"ERROR reviewing {pr.state_key}: {exc}")
+            log(f"Stopping the batch. Model review resumes after a {exc.cooldown_seconds}s quota cooldown.")
+            break
         except Exception as exc:
             failures += 1
             log(f"ERROR reviewing {pr.state_key}: {exc}")
+        finally:
+            tokens = " ".join(f"{name}={metrics.usage.get(name, 'unavailable')}" for name in REVIEW_USAGE_FIELDS)
+            log(
+                f"Review metrics {pr.state_key} ({pr.head_sha[:10]}): reviewer={args.reviewer} outcome={outcome} "
+                f"elapsed_seconds={time.monotonic() - started:.2f} model_seconds={metrics.model_seconds:.2f} "
+                f"prompt_chars={metrics.prompt_chars} {tokens}"
+            )
 
     if not eligible and not targeted:
         log("No new or updated PRs eligible for automated review.")
@@ -1003,13 +1290,24 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Auto-review GitHub and Bitbucket PRs with agy.")
-    parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without running agy.")
+    parser = argparse.ArgumentParser(description="Auto-review GitHub and Bitbucket PRs with Codex.")
+    parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without running a model.")
     parser.add_argument("--list", action="store_true", help="Show the next review focus or skip reason for every open PR.")
     parser.add_argument("--seed", action="store_true", help="Mark all currently-open PRs as seen without reviewing.")
     parser.add_argument("--repo", help="Target repository directory name (requires --pr).")
     parser.add_argument("--pr", help="Target PR ID/number for the next available pass (requires --repo).")
-    return parser.parse_args()
+    parser.add_argument("--reviewer", choices=REVIEWER_LABELS, help="Override the default Codex reviewer for one PR.")
+    parser.add_argument("--compare-output", type=Path, help="Compare both reviewers without posting and save a JSON report.")
+    parser.add_argument("--head", help="Expected full PR head SHA for a comparison.")
+    args = parser.parse_args()
+    if (args.reviewer or args.compare_output) and not (args.repo and args.pr):
+        parser.error("--reviewer and comparisons require both --repo and --pr.")
+    if args.compare_output and (args.dry_run or args.list or args.seed or args.reviewer):
+        parser.error("--compare-output runs both reviewers and cannot be combined with other modes.")
+    if args.head and not args.compare_output:
+        parser.error("--head requires --compare-output.")
+    args.reviewer = args.reviewer or DEFAULT_REVIEWER
+    return args
 
 
 def main() -> int:
@@ -1017,6 +1315,21 @@ def main() -> int:
     config = load_config()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
 
+    if args.compare_output:
+        candidates = []
+        for repo in project_repos(config):
+            if repo.name != args.repo:
+                continue
+            prs = list_github_prs(repo, pr_id=args.pr) if repo.platform == "github" else list_open_prs(repo)
+            candidates.extend(p for p in prs if p.pr_id == args.pr)
+        if len(candidates) != 1:
+            log(f"ERROR: expected one PR #{args.pr} in {args.repo}, found {len(candidates)}.")
+            return 1
+        try:
+            return compare_reviewers(candidates[0], config, load_state(), args.compare_output, args.head)
+        except Exception as exc:
+            log(f"ERROR comparing {candidates[0].state_key}: {exc}")
+            return 1
     if args.list:
         return cmd_list(config, load_state())
     if args.dry_run:

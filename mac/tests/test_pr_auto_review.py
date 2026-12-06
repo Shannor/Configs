@@ -4,6 +4,8 @@ import argparse
 import dataclasses
 import importlib.machinery
 import importlib.util
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,17 +32,21 @@ class AutoReviewTests(unittest.TestCase):
         state_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(auto_review, "STATE_DIR", state_dir))
         self.enterContext(patch.object(auto_review, "STATE_FILE", state_dir / "state.json"))
-        self.enterContext(patch.object(auto_review, "log"))
+        self.log = self.enterContext(patch.object(auto_review, "log"))
         self.enterContext(patch.object(auto_review, "build_git_ssh_env"))
         self.enterContext(
             patch.object(auto_review, "prepare_worktree", side_effect=lambda pr, **kw: (state_dir, "base", pr.head_sha))
         )
         self.enterContext(patch.object(auto_review, "cleanup_worktree"))
-        self.enterContext(patch.object(auto_review, "run_cmd"))
+        self.command = self.enterContext(
+            patch.object(auto_review, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", ""))
+        )
         self.enterContext(patch.object(auto_review, "collect_diff_hunk_lines", return_value={}))
         self.enterContext(patch.object(auto_review, "fetch_existing_comments_text", return_value="[Blocking] Missing auth"))
         self.enterContext(patch.object(auto_review, "fetch_linked_ticket_context", return_value="Ticket context"))
+        self.run_agy_review = auto_review.run_agy_review
         self.model = self.enterContext(patch.object(auto_review, "run_agy_review", return_value=CLEAN_REVIEW))
+        self.codex = self.enterContext(patch.object(auto_review, "run_codex_review", return_value=CLEAN_REVIEW))
         self.github = self.enterContext(patch.object(auto_review, "post_github_review", return_value=(0, 0)))
         self.bitbucket = self.enterContext(patch.object(auto_review, "post_bitbucket_review", return_value=(0, 0)))
         self.config = dict(auto_review.DEFAULT_CONFIG)
@@ -59,11 +65,12 @@ class AutoReviewTests(unittest.TestCase):
             url="",
         )
 
-    def run_review(self, *, targeted: bool = False, dry_run: bool = False) -> int:
+    def run_review(self, *, targeted: bool = False, dry_run: bool = False, reviewer: str = "agy") -> int:
         args = argparse.Namespace(
             repo=self.pr.repo.name if targeted else None,
             pr=self.pr.pr_id if targeted else None,
             dry_run=dry_run,
+            reviewer=reviewer,
         )
         with patch.object(auto_review, "collect_all_prs", return_value=[self.pr]):
             return auto_review.cmd_run(args, self.config, auto_review.load_state())
@@ -78,6 +85,7 @@ class AutoReviewTests(unittest.TestCase):
 
         self.pr = dataclasses.replace(self.pr, head_sha="head-2")
         self.assertEqual(self.run_review(), 0)
+        self.assertEqual(self.model.call_count, 1)
         self.assertEqual(self.run_review(targeted=True), 0)
         self.pr = dataclasses.replace(self.pr, head_sha="head-3")
         self.assertEqual(self.run_review(), 0)
@@ -88,6 +96,7 @@ class AutoReviewTests(unittest.TestCase):
         prompts = [call.args[0] for call in self.model.call_args_list]
         self.assertIn("Correctness and safety", prompts[0])
         self.assertIn("Architecture and performance", prompts[1])
+        self.assertIn("git diff head-1..HEAD", prompts[1])
         self.assertIn("Fix verification and test coverage", prompts[2])
         self.assertIn("Last reviewed head: head-2", prompts[2])
         entry = auto_review.load_state()["prs"][self.pr.state_key]
@@ -116,7 +125,111 @@ class AutoReviewTests(unittest.TestCase):
         auto_review.save_state(state)
         self.model.return_value = BLOCKING_REVIEW
 
-        self.assertEqual(self.run_review(), 0)
+        self.assertEqual(self.run_review(targeted=True), 0)
         self.assertIn("Last reviewed head: old-head", self.model.call_args.args[0])
-        self.bitbucket.assert_called_once_with(self.pr, BLOCKING_REVIEW, {}, "Architecture and performance")
+        self.bitbucket.assert_called_once_with(self.pr, BLOCKING_REVIEW, {}, "Architecture and performance", "agy")
         self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["review_count"], 2)
+
+    def test_quota_cooldown_stops_batch_and_persists_for_next_process(self) -> None:
+        next_pr = dataclasses.replace(self.pr, pr_id="43")
+        quota_event = {"event": "result", "result": {
+            "status": "ERROR",
+            "error": {"error_code": 429, "message": "Resets in 1m21s."},
+        }}
+
+        def quota_failure(prompt, worktree, timeout, metrics):
+            self.command.return_value = subprocess.CompletedProcess([], 3, json.dumps(quota_event), "")
+            return self.run_agy_review(prompt, worktree, timeout, metrics)
+
+        self.model.side_effect = quota_failure
+        with (
+            patch.object(auto_review, "collect_all_prs", return_value=[self.pr, next_pr]) as collect,
+            patch.object(auto_review.time, "time", return_value=1000) as clock,
+        ):
+            args = argparse.Namespace(repo=None, pr=None, dry_run=False, reviewer="agy")
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 1)
+            self.model.assert_called_once()
+            state = auto_review.load_state()
+            self.assertEqual(state["quota_resume_at"], 1081)
+            self.assertEqual(state["prs"], {})
+
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 0)
+            collect.assert_called_once()
+            self.model.assert_called_once()
+            clock.return_value = 1082
+            self.model.side_effect = None
+            self.assertEqual(self.run_review(), 0)
+            self.assertEqual(self.model.call_count, 2)
+
+    def test_metrics_include_final_usage_when_publishing_fails(self) -> None:
+        events = [
+            {"event": "step_update", "step_update": {"usage": {"input_tokens": 10, "total_tokens": 15}}},
+            {"event": "result", "result": {
+                "status": "SUCCESS",
+                "structured_output": BLOCKING_REVIEW,
+                "usage": {"input_tokens": 70, "output_tokens": 30, "total_tokens": 100},
+            }},
+        ]
+
+        def run_review_model(prompt, worktree, timeout, metrics):
+            self.command.return_value = subprocess.CompletedProcess(
+                [], 0, "\n".join(json.dumps(event) for event in events), ""
+            )
+            return self.run_agy_review(prompt, worktree, timeout, metrics)
+
+        self.model.side_effect = run_review_model
+        self.github.side_effect = RuntimeError("post failed")
+        self.assertEqual(self.run_review(), 1)
+        metrics_log = self.log.call_args.args[0]
+        self.assertIn("outcome=failed", metrics_log)
+        self.assertIn("elapsed_seconds=", metrics_log)
+        self.assertIn("model_seconds=", metrics_log)
+        self.assertIn("input_tokens=70", metrics_log)
+        self.assertIn("output_tokens=30", metrics_log)
+        self.assertIn("total_tokens=100", metrics_log)
+        self.assertIn("thinking_tokens=unavailable", metrics_log)
+
+    def test_targeted_codex_review_keeps_its_own_quota_and_labels_its_findings(self) -> None:
+        auto_review.save_state({"prs": {}, "quota_resume_at": 9999999999})
+        self.codex.return_value = BLOCKING_REVIEW
+        self.assertEqual(self.run_review(targeted=True, reviewer="codex"), 0)
+        self.model.assert_not_called()
+        self.github.assert_called_once_with(self.pr, self.pr.head_sha, BLOCKING_REVIEW, {}, "Correctness and safety", "codex")
+        self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["review_count"], 1)
+
+    def test_scheduled_run_defaults_to_codex(self) -> None:
+        with patch.object(sys, "argv", ["pr-auto-review"]):
+            args = auto_review.parse_args()
+        with patch.object(auto_review, "collect_all_prs", return_value=[self.pr]):
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 0)
+        self.codex.assert_called_once()
+        self.model.assert_not_called()
+
+    def test_comparison_uses_same_prompt_without_posting_or_advancing_state(self) -> None:
+        report = self.pr.repo.path / "comparison.json"
+        self.pr = dataclasses.replace(self.pr, head_sha="b" * 40)
+        state = {"prs": {self.pr.state_key: {"review_count": 3}}}
+        with patch.object(auto_review, "prepare_worktree", return_value=(self.pr.repo.path, "a" * 40, self.pr.head_sha)):
+            self.assertEqual(auto_review.compare_reviewers(self.pr, self.config, state, report, self.pr.head_sha), 0)
+        self.assertEqual(self.codex.call_args.args[0], self.model.call_args.args[0])
+        self.assertTrue(self.model.call_args.kwargs["sandbox"])
+        self.assertEqual(json.loads(report.read_text())["head_sha"], self.pr.head_sha)
+        self.assertEqual(state["prs"][self.pr.state_key]["review_count"], 3)
+        self.assertEqual(auto_review.load_state()["prs"], {})
+        self.github.assert_not_called()
+        self.bitbucket.assert_not_called()
+
+    def test_codex_usage_counts_cached_and_reasoning_as_subsets(self) -> None:
+        events = [
+            {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(CLEAN_REVIEW)}},
+            {"type": "turn.completed", "usage": {
+                "input_tokens": 100, "cached_input_tokens": 75, "output_tokens": 20, "reasoning_output_tokens": 8,
+            }},
+        ]
+        metrics = auto_review.ReviewMetrics()
+        message, error = auto_review.read_codex_events("\n".join(json.dumps(event) for event in events), metrics)
+        self.assertEqual(json.loads(message), CLEAN_REVIEW)
+        self.assertEqual(error, "")
+        self.assertEqual(metrics.usage, {
+            "input_tokens": 100, "cache_read_tokens": 75, "output_tokens": 20, "thinking_tokens": 8, "total_tokens": 120,
+        })

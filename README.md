@@ -19,9 +19,9 @@ Linked into `~/.local/bin/` via `mac/install.sh`:
   - `clean-servers --all` (or `-y`) — stop all running dev servers immediately
   - `clean-servers --stale -y` — stop all worktree / `~/.air` / orphaned dev servers, keeping `main` checkouts running
   - `clean-servers --older-than 4h -y` — stop dev servers running longer than 4 hours
-- `pr-auto-review` polls GitHub and Bitbucket PRs every 5 minutes and uses up to three focused review passes per PR. [Setup and reviewer focuses](mac/launchd/README.md)
+- `pr-auto-review` polls GitHub and Bitbucket PRs every 15 minutes and runs one automatic review per PR with GPT-6.2 Sol at medium effort, with up to two follow-up passes on demand. [Setup and reviewer focuses](mac/launchd/README.md)
   - `pr-auto-review --list` — show open PRs with the next review focus or skip reason
-  - `pr-auto-review --dry-run` — show which pass would run without calling `agy`
+  - `pr-auto-review --dry-run` — show which pass would run without calling a model
   - `pr-auto-review --seed` — mark all currently-open PRs as seen without reviewing
   - `pr-auto-review --repo <name> --pr <id>` — run the next available pass on a specific PR
 - `eventx-ui-harness`: deterministic state-machine CLI for EventX Webapp (`webapp`, Jira `EX-*`, Bitbucket `bb`) enforcing worktree isolation, Jira in-play context, typecheck/lint/unit tests + UI hygiene scans, tethered Vite preview, headless Chrome console/network/screenshot verification, and a git-fingerprint-locked `gate` before `handoff`.

@@ -1,6 +1,6 @@
 # Background PR Auto-Review (`launchd`)
 
-Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 5 minutes. It checks out new or updated PRs in an isolated detached worktree and runs `agy` with [the review settings](../../ai/pr-auto-review-settings.json) to post findings as inline and summary comments.
+Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 15 minutes. It runs Codex with GPT-6.2 Sol at medium effort in an isolated detached worktree and posts findings as inline and summary comments.
 
 ## Review Passes
 
@@ -10,13 +10,31 @@ Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents
 | 2 | Architecture and performance, using the relevant Go, React/TypeScript, and hexagonal architecture skills |
 | 3 | Fix verification and test coverage, including rechecking prior blockers and inspecting changes since the last reviewed commit |
 
-Every pass checks for clear blockers. Each completed pass uses one of the PR's three slots, including when there are no findings to post or when publishing fails. Existing review counts carry forward, and failed model runs can retry the same pass.
+Every pass checks for clear blockers. Scheduled runs complete at most one pass per PR. Use `--repo <name> --pr <id>` for a second or third pass. Follow-up reviews focus on changes since the previous reviewed commit and recheck open blockers. On the same commit, or if the previous commit is unavailable, they review the full diff through the new focus.
 
-Scheduled runs advance on new PR commits. A targeted run can use a remaining slot on the current commit. After the limit is reached, both scheduled and targeted runs skip the PR. Set `max_reviews_per_pr` to `1` or `2` to use fewer passes.
+Each completed pass uses one of the PR's three slots, including when there are no findings or when publishing fails. Existing counts carry forward and failed model runs can retry the same pass. Set `max_reviews_per_pr` to `1` or `2` to use fewer passes.
+
+A model quota error ends the batch for that provider. Reviews with that provider pause until the reported reset time, or for 15 minutes if the model provides no reset time.
+
+## On-demand Agy and comparisons
+
+Use `--reviewer agy` to run Gemini 4 Carbon High on a specific PR. It shares the same pass budget and posting workflow. [Agy settings](../../ai/pr-auto-review-settings.json)
+
+```bash
+pr-auto-review --repo oneTrickUI --pr 79 --reviewer agy
+```
+
+Use `--compare-output` to run both reviewers against one pinned PR revision with the same prompt. This mode saves both sets of findings locally and leaves PR comments and review counts untouched. It uses the correctness and safety focus and withholds existing review comments so both reviewers can find issues independently. GitHub comparisons support merged PRs and use the pre-merge base for those revisions.
+
+```bash
+pr-auto-review --repo oneTrickUI --pr 79 \
+  --head c27b24925f4a380b5707cff050c09c2bf0b21ea0 \
+  --compare-output /tmp/onetrickui-79-review.json
+```
 
 ## Setup Steps (New Machine)
 
-1. Ensure `agy`, `gh`, `bb`, `git`, and `python3` are installed and authenticated (`gh auth status`, `bb pr list`, `agy` signed in).
+1. Install `codex`, `gh`, `bb`, `git`, and `python3`. Check authentication with `codex login status`, `gh auth status`, and `bb pr list`. Install and sign in to `agy` for targeted Agy reviews and comparisons.
 2. Link the CLI utility and `launchd` plist (also handled by [`mac/install.sh`](../install.sh)):
    ```bash
    mkdir -p ~/.local/bin ~/Library/LaunchAgents ~/.local/state/pr-auto-review
@@ -42,7 +60,7 @@ launchctl print "gui/$(id -u)/com.shannortrotty.pr-auto-review"
 # Inspect open PRs and tracked review state
 pr-auto-review --list
 
-# Preview what would be reviewed next without running agy
+# Preview what would be reviewed next without running a model
 pr-auto-review --dry-run
 
 # Run the next available pass on one PR
@@ -77,3 +95,7 @@ launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
 - State file: `~/.local/state/pr-auto-review/state.json`
 - Lock file: `~/.local/state/pr-auto-review/run.lock`
 - Logs: `~/.local/state/pr-auto-review/launchd.log` and `~/.local/state/pr-auto-review/launchd.err.log`
+
+Each attempted PR has a `Review metrics` log line with the outcome, total elapsed time, model time, prompt length, and provider-reported input, output, thinking, cache-read, and total tokens. Counters the provider does not report appear as `unavailable`.
+
+Codex includes cached input in its input count. Agy reports cache reads separately from its input count. Compare uncached input, cached reads, and output separately when evaluating usage across providers.

@@ -36,9 +36,11 @@
             "description": "Direct, constructive review comment explaining why it matters and how to fix it."
           }
         },
+        "additionalProperties": false,
         "required": ["path", "line", "side", "severity", "body"]
       }
     }
   },
+  "additionalProperties": false,
   "required": ["overview", "recommended_verdict", "inline_comments"]
 }
