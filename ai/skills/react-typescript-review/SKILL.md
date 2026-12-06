@@ -165,3 +165,5 @@ Refactoring bloat out of a route component by dumping 150–250+ lines of fetche
   - `~/.server/*` imports inside `app/components/*`, magic numbers in validation or business logic, missing named exports on route/UI components, or dev-only UI missing `import.meta.env.DEV` tree-shaking guards.
 - **[Nit / Question]**:
   - Redundant pass-through type aliases, minor helper naming, magic numbers in dev-only fixture files, or small styling/breakpoint polish.
+
+- **Scope & Tickets in Play**: Before flagging partial UI/backend wiring, unconsumed hooks/fields, or big-picture omissions as missing logic, check linked, parent/sibling, and unresolved tickets in play (`youtrack issue link list` / `youtrack issue list --query "project: <PROJ> #Unresolved"` or `jira issue list`). If a follow-up ticket owns that work, verify the current slice doesn't expose dead/broken UI controls and leaves a clean contract rather than pulling follow-up scope into this PR.

@@ -117,10 +117,11 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
      ```bash
      git push -u origin <branch-name>
      ```
-   - Create the Pull Request using `gh pr create` (or `bb pr create` for Bitbucket) with:
+   - Create the Pull Request using `gh pr create` (or `bb pr create` for Bitbucket) following `make-pr`, including:
      - **Summary** (what & why)
      - **Changes** (grouped by concern)
      - **How to Test** (including the local preview URL pattern and demo user steps)
+     - **Follow-Up Work & Known Gaps** (when applicable: list any critical gaps or deferred end-to-end work and link directly to the follow-up tickets covering them)
      - **Ticket reference** (`Closes <TICKET_ID>`, e.g. `Closes OT-12`)
    - For YouTrack (`OT-*`) tickets, move the Kanban `Stage` to `In Review` once the PR is opened:
      ```bash

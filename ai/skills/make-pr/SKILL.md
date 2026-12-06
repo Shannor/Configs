@@ -42,16 +42,30 @@ Squash all commits on the current feature/bugfix branch into one well-crafted co
    - **GitHub**: Run `which gh` — if not found, inform the user to install it (`brew install gh`) and HALT.
    - **Bitbucket**: Run `which bb` — if not found, inform the user to install it and HALT.
 
-### 1.3 Extract Ticket Number
+### 1.3 Extract Ticket Number & Map Follow-Up Tickets in Play
 
-1. Inspect the branch name for a ticket/issue pattern. Common patterns:
+1. Inspect the branch name and commits for a ticket/issue pattern. Common patterns:
    - `<PREFIX>-<NUMBER>` (e.g., `ot-12`, `ex-11`, `JIRA-1234`)
    - `feat/<PREFIX>-<NUMBER>-description`
    - `feature/<PREFIX>-<NUMBER>-description`
    - `bugfix/<PREFIX>-<NUMBER>-description`
    - `fix/<PREFIX>-<NUMBER>-description`
-2. If found, store it as `TICKET_ID` (e.g., `EX-11`). It will be prepended to the commit message and PR title.
-3. If no ticket pattern is found, that is fine — proceed without one.
+2. If found, store it as `TICKET_ID` (e.g., `OT-12`, `EX-11`). It will be appended to the commit message and PR title.
+3. Inspect the ticket and any related/in-play tickets so you know what work belongs to future follow-up tickets:
+   - **YouTrack (`OT-*`)**:
+     ```bash
+     /opt/homebrew/bin/youtrack issue view <TICKET-ID> --comments 10 --quiet
+     /opt/homebrew/bin/youtrack issue link list <TICKET-ID> --quiet
+     /opt/homebrew/bin/youtrack issue list --query "project: <PROJECT> #Unresolved" --fields "idReadable,Stage,Subsystem,summary" --quiet
+     ```
+     If `<TICKET-ID>` is a subtask of a parent/epic ticket, run `youtrack issue link list <PARENT-ID> --quiet` to identify sibling/follow-up tickets too.
+   - **Jira (`EX-*`)**:
+     ```bash
+     /opt/homebrew/bin/jira issue view <TICKET-ID> --comments 5 --plain
+     /opt/homebrew/bin/jira issue list -p <PROJECT> -s "To Do" -s "In Progress" -s "In Review" --plain
+     ```
+4. Note any **critical gaps, partial wiring, or intentionally deferred work** in this PR (e.g., backend support awaiting a UI follow-up, pending cron/teardown jobs, or cross-repo changes) and match each to its future ticket ID and URL. If a critical gap has no follow-up ticket yet, flag it to the user and offer to create/link one via `youtrack` or `jira` before opening the PR.
+5. If no ticket pattern is found, proceed without a primary `TICKET_ID` (still note any known follow-up tickets if applicable).
 
 ### 1.4 Find and Read the Plan (if one exists)
 
@@ -177,6 +191,12 @@ Example: `Fix form validation (ABC-123)`
 
 <Brief instructions for reviewers to verify the changes>
 
+## Follow-Up Work & Known Gaps
+
+<Include this section whenever this PR leaves critical gaps, partial end-to-end wiring, or intentionally deferred work that will land in future tickets. Link directly to each ticket so reviewers have full context.>
+
+- **<Critical gap or deferred piece>** — <Impact / current safe intermediate state in this PR>. Tracked in [<FOLLOWUP-TICKET-ID>](<ticket-url>) (<short summary>).
+
 ## Ticket
 
 Closes <TICKET_ID>
@@ -187,6 +207,7 @@ Closes <TICKET_ID>
 - **Write from the plan's perspective** if a plan was used. The plan captures intent — translate it into reviewer-friendly language.
 - **Focus on why before how**. Reviewers need to understand the motivation before the implementation.
 - **Group by feature/concern**, not by file. A reviewer should understand what changed conceptually.
+- **Document critical gaps & follow-up tickets**. Explicitly call out any incomplete end-to-end wiring, temporary shims, or intentionally deferred work under `## Follow-Up Work & Known Gaps` and link each item to the future ticket(s) covering it (e.g., `[OT-76](https://gruntt.youtrack.cloud/issue/OT-76)` or `<jira-base-url>/browse/<KEY>`). Omit the section only when the PR is completely self-contained with no follow-up work.
 - **Keep it scannable**. Use headings, bullets, and short paragraphs. No walls of text.
 - **Include testing instructions**. Even brief ones help reviewers verify.
 
@@ -290,3 +311,4 @@ Present the options:
 - **Avoid reading the full diff for large changesets** — use `--stat` first, then targeted reads. Full diffs on 30+ files can blow up context.
 - **Always run `--help` on the platform CLI** if a command fails with an unknown flag error, then retry with the correct syntax.
 - **Always include `Closes: <TICKET_ID>`** in commit footer and `Closes <TICKET_ID>` in PR body to auto-close tickets when merged.
+- **Link future tickets for critical gaps** — post any intentionally deferred work, partial wiring, or known gaps under `## Follow-Up Work & Known Gaps` with clickable links to the follow-up tickets so reviewers know what is tracked next.

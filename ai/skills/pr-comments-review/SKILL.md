@@ -81,6 +81,21 @@ Fetch all comments including inline file/line comments, parent IDs, and resoluti
   }' -F owner=':owner' -F repo=':repo' -F pr=<PR-NUMBER>
   ```
 
+### 1.4 Check Linked & In-Play Tickets
+Before triaging comments about "missing logic" or broader system behavior, inspect the PR's ticket and all related tickets currently in play:
+- **YouTrack (`OT-*`)**:
+  ```bash
+  /opt/homebrew/bin/youtrack issue view <TICKET-ID> --comments 10 --quiet
+  /opt/homebrew/bin/youtrack issue link list <TICKET-ID> --quiet
+  /opt/homebrew/bin/youtrack issue list --query "project: <PROJECT> #Unresolved" --fields "idReadable,Stage,Subsystem,summary" --quiet
+  ```
+  If `<TICKET-ID>` has a parent/epic link, inspect sibling subtasks via `youtrack issue link list <PARENT-ID> --quiet`.
+- **Jira (`EX-*`)**:
+  ```bash
+  /opt/homebrew/bin/jira issue view <TICKET-ID> --comments 5 --plain
+  /opt/homebrew/bin/jira issue list -p <PROJECT> -s "To Do" -s "In Progress" -s "In Review" --plain
+  ```
+
 ---
 
 ## Phase 2: Initial Survey & Triage (Read-Only)
@@ -99,7 +114,7 @@ For each item, summarize:
 - The file & line number.
 - The reviewer.
 - A concise 2-sentence explanation of what is happening.
-- The proposed solution or trade-offs.
+- Whether the requested logic or big-picture concern is already covered by another linked/in-play follow-up ticket (`<TICKET-ID>`), along with the proposed solution or trade-offs.
 
 ---
 
@@ -111,7 +126,8 @@ Go through comments **one at a time**:
 1. Show the code context using `read` or file view.
 2. Present the choices clearly:
    - **Option A / Option B**: Proposed code changes.
-   - **Defer / Log to Issue Tracker (YouTrack / Jira)**: If it belongs in a follow-up ticket (e.g., background cron reaper, broader refactor), create or comment on a YouTrack ticket via `youtrack` (`youtrack issue create --project OT ...` / `youtrack issue comment create <KEY> --text "..."`, see `youtrack-cli` skill) — or `jira` CLI on Jira projects.
+   - **Already Scoped to Follow-Up Ticket in Play (`<TICKET-ID>`)**: If an existing linked, sibling, or open ticket in play already owns the requested logic or big-picture piece (and the current PR leaves a safe intermediate state/contract for it), reply referencing `<TICKET-ID>` instead of pulling that work into this PR or creating a duplicate ticket.
+   - **Defer / Log to Issue Tracker (YouTrack / Jira)**: If it belongs in a *new* follow-up ticket (not yet tracked in play), create or comment on a YouTrack ticket via `youtrack` (`youtrack issue create --project OT ...` / `youtrack issue comment create <KEY> --text "..."`, see `youtrack-cli` skill) — or `jira` CLI on Jira projects — and link it to the current ticket.
    - **Covered in Stacked / Follow-up PR**: If a stacked feature branch already supersedes or refactors this area.
    - **Skip / Intended**: If the existing code is intentional or based on external constraints.
 3. **Wait for user decision.**
@@ -199,7 +215,7 @@ For every parent comment thread addressed:
 - [ ] All comments triaged and discussed with user.
 - [ ] Code changes verified with automated tests passing 100%.
 - [ ] New unit tests added for edge cases uncovered by reviews.
-- [ ] Follow-up tasks or deferrals tracked in YouTrack / Jira.
+- [ ] Follow-up tasks or deferrals verified against existing tickets in play and tracked in YouTrack / Jira.
 - [ ] Changes committed and pushed to remote branch.
 - [ ] Every parent comment thread replied to and marked resolved.
 - [ ] Stacked downstream branches rebased and updated (if applicable).

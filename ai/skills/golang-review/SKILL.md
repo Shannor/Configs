@@ -163,3 +163,5 @@ Keep review comments constructive, specific, and proportional:
   - Java/TypeScript patterns (`IFooService` / `FooServiceImpl`, `GetX()` accessors, allocating `Map`/`Filter` helpers, `map[string]any` instead of structs) that hurt clarity or performance.
 - **[Nit / Question]**:
   - Minor package/type naming stutter, small stdlib simplifications (`maps.Clone`, `slices.DeleteFunc`, `errors.Join`), or questions about expected upper bounds on collection sizes when a loop looks bounded.
+
+- **Scope & Tickets in Play**: Before flagging an unconsumed field/endpoint, partial workflow, or big-picture omission as missing logic, check linked, parent/sibling, and unresolved tickets in play (`youtrack issue link list` / `youtrack issue list --query "project: <PROJ> #Unresolved"` or `jira issue list`). If a follow-up ticket owns that work, verify the current slice leaves a safe, non-breaking contract rather than demanding follow-up scope here.

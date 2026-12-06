@@ -63,18 +63,36 @@ Fetch the PR details and any existing review threads so you do not duplicate fee
   ```
   Also fetch existing inline review threads via GraphQL if needed so you know what has already been flagged.
 
-### 1.4 Check Linked Ticket & Project Instructions
-1. **Ticket Context**: If the PR title, description, or branch name references a YouTrack ticket (e.g., `OT-12`) or Jira ticket (e.g., `EX-305`):
+### 1.4 Check Linked Ticket, Tickets in Play & Project Instructions
+1. **Primary Ticket Context**: If the PR title, description, commits, or branch name references a YouTrack ticket (e.g., `OT-12`) or Jira ticket (e.g., `EX-305`), inspect the ticket and its links:
    - **YouTrack (`OT-*`)**:
      ```bash
-     /opt/homebrew/bin/youtrack issue view <TICKET-ID> --comments 10
+     /opt/homebrew/bin/youtrack issue view <TICKET-ID> --comments 10 --quiet
+     /opt/homebrew/bin/youtrack issue link list <TICKET-ID> --quiet
      ```
    - **Jira (`EX-*`)**:
      ```bash
-     /opt/homebrew/bin/jira issue view <TICKET-ID>
+     /opt/homebrew/bin/jira issue view <TICKET-ID> --comments 5 --plain
      ```
    Use the ticket description and acceptance criteria to verify the PR solves the right problem completely.
-2. **Project Conventions**: Check `AGENTS.md` / `CLAUDE.md` and `.agents/skills/` in the repository so the review enforces repo-specific architecture and style standards.
+2. **Follow-Up, Sibling & In-Play Tickets (Big-Picture Context)**:
+   Before assuming any apparently missing logic, partial wiring, or unconsumed endpoint/UI hook is an oversight, check the other tickets currently in play to see if that piece is scoped to a follow-up or sibling ticket:
+   - **Follow explicit ticket links & parent/epic trees**:
+     - On **YouTrack**, view `Relates`, `Depend` (`is required for` / `depends on`), and `Subtask` (`parent for` / `subtask of`) tickets returned by `youtrack issue link list <TICKET-ID> --quiet`. If `<TICKET-ID>` is a subtask of a parent/epic ticket, run `youtrack issue link list <PARENT-ID> --quiet` to discover sibling/follow-up subtasks too, and read relevant ones with `youtrack issue view <OTHER-ID> --comments 10 --quiet`.
+     - On **Jira**, check linked issues, subtasks, and sibling issues under the same parent/epic (`jira issue list -p <PROJECT> --parent <PARENT-KEY> --plain`).
+   - **Scan unresolved / in-play tickets in the project** (even when links haven't been added yet):
+     - **YouTrack**:
+       ```bash
+       /opt/homebrew/bin/youtrack issue list --query "project: <PROJECT> #Unresolved" --fields "idReadable,Stage,Subsystem,summary" --quiet
+       ```
+       Read any open tickets (`Backlog`, `Ready`, `In Progress`, `In Review`) touching the same feature, API, or UI flow.
+     - **Jira**:
+       ```bash
+       /opt/homebrew/bin/jira issue list -p <PROJECT> -s "To Do" -s "In Progress" -s "In Review" --plain
+       /opt/homebrew/bin/jira sprint list --state active --plain
+       ```
+   - **Companion / stacked open PRs**: When work spans multiple repos (e.g., `Backend` + `UI`) or stacked branches, inspect open PRs (`bb pr list -o json` / `gh pr list ...`) referenced by those tickets.
+3. **Project Conventions**: Check `AGENTS.md` / `CLAUDE.md` and `.agents/skills/` in the repository so the review enforces repo-specific architecture and style standards.
 
 ### 1.5 Fetch Branches & Inspect the Diff Safely
 Fetch the source and destination branches from `origin` without switching the current working branch:
@@ -132,8 +150,12 @@ Evaluate the changes across six dimensions:
 5. **Tests & Verification**
    - Are happy paths, failure paths, and authorization boundaries tested?
    - Do tests assert meaningful behavior rather than tautologies?
-6. **Alignment with Ticket / Scope**
-   - Does the implementation fulfill the ticket's acceptance criteria?
+6. **Alignment with Ticket, Follow-Ups & Big-Picture Scope**
+   - Does the implementation fulfill **this ticket's** acceptance criteria cleanly without creeping into or duplicating sibling tickets?
+   - **Check tickets in play before flagging "missing logic" or big-picture gaps**:
+     - Whenever something appears missing, half-wired, or incomplete in the broader end-to-end flow (e.g., a backend flag/endpoint without a UI consumer yet, a schema/hook without the cron/teardown job, or an unimplemented follow-up step), verify against linked, parent/sibling, and unresolved tickets in play whether that piece belongs to **another follow-up ticket**.
+     - **If covered by a follow-up ticket in play**: Do **not** flag the missing feature as a `[Blocking]` defect or ask to pull that follow-up ticket's scope into this PR. Instead, verify the current PR leaves a safe intermediate state (nothing broken or misleading in production) and compatible contracts/extension points for the follow-up ticket, and reference the follow-up ticket ID (e.g., in the overview or a non-blocking `[Nit / Question]`) if clarifying the boundary helps readers.
+     - **If NOT covered by any ticket in play**: Flag the gap appropriately (`[Blocking]` if merging as-is breaks runtime behavior or data integrity; `[Suggestion]` if it is a missing edge case or warrants creating/linking a follow-up ticket).
    - Are migrations, config changes, or backwards-compatibility concerns accounted for?
 
 ### Severity Classification
@@ -151,7 +173,7 @@ Classify each finding so the user can quickly prioritize:
 ### 3.1 Present the Review Overview
 Show the user a clear, scannable report:
 
-1. **PR Overview**: PR ID, title, author, branch (`source -> dest`), linked ticket, and a 2-3 sentence summary of what the PR does.
+1. **PR Overview**: PR ID, title, author, branch (`source -> dest`), linked ticket (plus any related/follow-up tickets in play), and a 2-3 sentence summary of what the PR does.
 2. **Recommended Verdict**: `Approve`, `Approve with comments`, `Comment only`, or `Request changes`.
 3. **Draft Summary Comment** (optional top-level PR comment summarizing the review).
 4. **Draft Inline Comments**: Number each proposed inline comment (`#1`, `#2`, ...) with:
@@ -283,7 +305,7 @@ After posting, display a clean summary to the user:
 ## Checklist Before Completing
 
 - [ ] Target PR metadata, diff, and existing comments fetched without dirtying the working tree.
-- [ ] Linked YouTrack / Jira ticket and repo conventions (`AGENTS.md` / skills) checked.
+- [ ] Linked YouTrack / Jira ticket, related/follow-up tickets in play, and repo conventions (`AGENTS.md` / skills) checked.
 - [ ] Every inline comment line number verified against `origin/<source-branch>:<file>`.
 - [ ] All draft comments and the review verdict reviewed and approved by the user before posting.
 - [ ] Comments and verdict posted via `bb` or `gh` CLI and confirmed with returned IDs/URLs.

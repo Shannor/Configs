@@ -90,15 +90,18 @@ def run_cmd(
     env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
     if extra_env:
         env.update(extra_env)
-    return subprocess.run(
-        args,
-        cwd=str(cwd) if cwd else None,
-        input=input_text,
-        text=True,
-        capture_output=True,
-        timeout=timeout,
-        env=env,
-    )
+    run_kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd else None,
+        "text": True,
+        "capture_output": True,
+        "timeout": timeout,
+        "env": env,
+    }
+    if input_text is None:
+        run_kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        run_kwargs["input"] = input_text
+    return subprocess.run(args, **run_kwargs)
 
 
 def parse_duration_seconds(value: str, fallback: int = 1500) -> int:
@@ -332,26 +335,131 @@ def fetch_existing_comments_text(pr: PullRequest) -> str:
     return "\n".join(parts) if parts else "None."
 
 
+MAX_RELATED_TICKET_VIEWS = 8
+
+
+def fetch_youtrack_link_ids(ticket_id: str) -> tuple[list[str], list[str]]:
+    """Return (linked_issue_ids, parent_issue_ids) for a YouTrack issue."""
+    res = run_cmd([YOUTRACK_BIN, "issue", "link", "list", ticket_id, "--json", "--quiet"], timeout=20)
+    if res.returncode != 0 or not res.stdout.strip():
+        return [], []
+    try:
+        links = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return [], []
+    if not isinstance(links, list):
+        return [], []
+
+    linked_ids: list[str] = []
+    parent_ids: list[str] = []
+    for entry in links:
+        if not isinstance(entry, dict):
+            continue
+        link_type = entry.get("linkType") or {}
+        is_parent_link = link_type.get("name") == "Subtask" and entry.get("direction") == "INWARD"
+        for issue in entry.get("issues") or []:
+            issue_id = (issue.get("idReadable") or "").strip()
+            if not issue_id:
+                continue
+            linked_ids.append(issue_id)
+            if is_parent_link:
+                parent_ids.append(issue_id)
+    return linked_ids, parent_ids
+
+
 def fetch_linked_ticket_context(pr: PullRequest) -> str:
     text = f"{pr.title}\n{pr.source_branch}\n{pr.body}"
     sections: list[str] = []
-    seen: set[str] = set()
+    seen_issues: set[str] = set()
+    yt_projects: set[str] = set()
+    jira_projects: set[str] = set()
+    related_candidates: list[str] = []
 
-    for match in TICKET_YOUTRACK_RE.findall(text):
-        if match in seen or not Path(YOUTRACK_BIN).exists():
-            continue
-        seen.add(match)
-        res = run_cmd([YOUTRACK_BIN, "issue", "view", match, "--comments", "10"], timeout=20)
-        if res.returncode == 0 and res.stdout.strip():
-            sections.append(f"### YouTrack {match}\n{res.stdout.strip()[:4000]}")
+    if Path(YOUTRACK_BIN).exists():
+        for match in TICKET_YOUTRACK_RE.findall(text):
+            if match in seen_issues:
+                continue
+            seen_issues.add(match)
+            yt_projects.add(match.split("-", 1)[0])
+            res = run_cmd([YOUTRACK_BIN, "issue", "view", match, "--comments", "10", "--quiet"], timeout=20)
+            if res.returncode == 0 and res.stdout.strip():
+                sections.append(f"### YouTrack {match} (Primary)\n{res.stdout.strip()[:4000]}")
 
-    for match in TICKET_JIRA_RE.findall(text):
-        if match in seen or not Path(JIRA_BIN).exists():
-            continue
-        seen.add(match)
-        res = run_cmd([JIRA_BIN, "issue", "view", match], timeout=20)
-        if res.returncode == 0 and res.stdout.strip():
-            sections.append(f"### Jira {match}\n{res.stdout.strip()[:4000]}")
+            linked_ids, parent_ids = fetch_youtrack_link_ids(match)
+            for linked_id in linked_ids:
+                if linked_id not in seen_issues and linked_id not in related_candidates:
+                    related_candidates.append(linked_id)
+            for parent_id in parent_ids:
+                sibling_ids, _ = fetch_youtrack_link_ids(parent_id)
+                for sibling_id in sibling_ids:
+                    if sibling_id not in seen_issues and sibling_id not in related_candidates:
+                        related_candidates.append(sibling_id)
+
+        fetched_related = 0
+        for related_id in related_candidates:
+            if fetched_related >= MAX_RELATED_TICKET_VIEWS:
+                break
+            if related_id in seen_issues:
+                continue
+            seen_issues.add(related_id)
+            res = run_cmd([YOUTRACK_BIN, "issue", "view", related_id, "--comments", "5", "--quiet"], timeout=20)
+            if res.returncode == 0 and res.stdout.strip():
+                sections.append(f"### YouTrack {related_id} (Linked / Sibling)\n{res.stdout.strip()[:2500]}")
+                fetched_related += 1
+
+        for proj in sorted(yt_projects):
+            res = run_cmd(
+                [
+                    YOUTRACK_BIN,
+                    "issue",
+                    "list",
+                    "--query",
+                    f"project: {proj} #Unresolved",
+                    "--fields",
+                    "idReadable,Stage,Subsystem,summary",
+                    "--limit",
+                    "50",
+                    "--quiet",
+                ],
+                timeout=20,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                sections.append(f"### YouTrack {proj} Unresolved Tickets in Play\n{res.stdout.strip()[:4000]}")
+
+    if Path(JIRA_BIN).exists():
+        for match in TICKET_JIRA_RE.findall(text):
+            if match in seen_issues:
+                continue
+            seen_issues.add(match)
+            jira_projects.add(match.split("-", 1)[0])
+            res = run_cmd([JIRA_BIN, "issue", "view", match, "--comments", "5", "--plain"], timeout=20)
+            if res.returncode == 0 and res.stdout.strip():
+                sections.append(f"### Jira {match} (Primary)\n{res.stdout.strip()[:4000]}")
+
+        for proj in sorted(jira_projects):
+            res = run_cmd(
+                [
+                    JIRA_BIN,
+                    "issue",
+                    "list",
+                    "-p",
+                    proj,
+                    "-s",
+                    "To Do",
+                    "-s",
+                    "In Progress",
+                    "-s",
+                    "In Review",
+                    "--plain",
+                    "--paginate",
+                    "0:50",
+                ],
+                timeout=20,
+            )
+            if res.returncode != 0 or not res.stdout.strip():
+                res = run_cmd([JIRA_BIN, "issue", "list", "-p", proj, "--plain", "--paginate", "0:30"], timeout=20)
+            if res.returncode == 0 and res.stdout.strip():
+                sections.append(f"### Jira {proj} Tickets in Play\n{res.stdout.strip()[:4000]}")
 
     return "\n\n".join(sections) if sections else "No linked YouTrack/Jira ticket detected."
 
@@ -483,7 +591,7 @@ def build_review_prompt(
 ## Diff Summary (`git diff --stat {base_sha}..HEAD`)
 {diff_stat}
 
-## Linked Ticket Context
+## Linked & In-Play Ticket Context
 {ticket_context}
 
 ## Existing PR Comments (do NOT duplicate issues already raised here)
@@ -496,7 +604,7 @@ def build_review_prompt(
    - `~/.agents/skills/hexagonal-architecture/SKILL.md` for backend services/handlers/repositories
    - `~/.agents/skills/golang-review/SKILL.md` when `.go` files changed
    - `~/.agents/skills/react-typescript-review/SKILL.md` when `.ts`/`.tsx` files changed
-4. Evaluate correctness/bugs/edge cases, performance/complexity/memory, architecture & conventions, security/authz, test coverage, and ticket alignment.
+4. Evaluate correctness/bugs/edge cases, performance/complexity/memory, architecture & conventions, security/authz, test coverage, and ticket alignment. Before flagging missing logic, partial wiring, or big-picture omissions, check the linked, parent/sibling, and unresolved in-play tickets above to verify whether that work belongs to another follow-up ticket. If it is covered by another ticket in play, do not ask to implement that follow-up ticket here—instead verify this PR leaves a safe intermediate state and compatible contract, and note the follow-up ticket ID if helpful.
 5. Focus on real issues and high-signal feedback; avoid noisy nitpicks unless clearly helpful.
 6. Every inline comment MUST anchor to an exact 1-indexed line number inside the diff hunk (`RIGHT` = line number on `HEAD`, `LEFT` = deleted line number on `{base_sha}`).
 7. Do NOT attempt to post comments or modify files — return ONLY the structured JSON matching the schema.
