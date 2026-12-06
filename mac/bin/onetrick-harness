@@ -1,0 +1,774 @@
+#!/usr/bin/env python3
+"""Deterministic full-stack verification and workflow harness for OneTrick (Go + UI)."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+CONFIGS_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(CONFIGS_REPO / "mac" / "lib"))
+
+import harness_core as hc  # noqa: E402
+
+OT_RE = re.compile(r"\b(OT-\d+)\b", re.IGNORECASE)
+DEFAULT_BACKEND_CANDIDATES = (
+    Path.home() / "Documents" / "projects" / "oneTrick",
+    Path.home() / "Documents" / "projects" / "OneTrick",
+)
+DEFAULT_UI_CANDIDATES = (
+    Path.home() / "Documents" / "projects" / "OneTrickUI",
+    Path.home() / "Documents" / "projects" / "onetrick-ui",
+    Path.home() / "Documents" / "projects" / "oneTrickUI",
+)
+DEFAULT_DEMO_USER_ID = "TTXWDT9pzDEA0XiO1iAc"
+DEFAULT_DEMO_CHAR_ID = "2305843009261519028"
+YOUTRACK_ISSUE_BASE_URL = "https://gruntt.youtrack.cloud/issue"
+
+
+def is_backend_repo(path: Path) -> bool:
+    return (path / "go.mod").is_file()
+
+
+def is_ui_repo(path: Path) -> bool:
+    return (path / "package.json").is_file() and (path / "app").is_dir()
+
+
+def find_existing_repo(candidates: tuple[Path, ...], predicate: Any) -> Path | None:
+    for cand in candidates:
+        if cand.is_dir():
+            root = hc.git_repo_root(cand)
+            if root and predicate(root):
+                return root
+    return None
+
+
+def resolve_repos(args: argparse.Namespace) -> tuple[str, dict[str, Path]]:
+    cwd_root = hc.git_repo_root(Path.cwd())
+    backend_dir: Path | None = None
+    ui_dir: Path | None = None
+
+    if getattr(args, "backend_dir", None):
+        backend_dir = hc.git_repo_root(Path(args.backend_dir).expanduser().resolve())
+        if not backend_dir or not is_backend_repo(backend_dir):
+            raise RuntimeError(f"Invalid OneTrick backend repo: {args.backend_dir}")
+    elif cwd_root and is_backend_repo(cwd_root):
+        backend_dir = cwd_root
+
+    if getattr(args, "ui_dir", None):
+        ui_dir = hc.git_repo_root(Path(args.ui_dir).expanduser().resolve())
+        if not ui_dir or not is_ui_repo(ui_dir):
+            raise RuntimeError(f"Invalid OneTrick UI repo: {args.ui_dir}")
+    elif cwd_root and is_ui_repo(cwd_root):
+        ui_dir = cwd_root
+
+    scope = getattr(args, "scope", "auto")
+    if scope == "auto":
+        if backend_dir and ui_dir:
+            scope = "fullstack"
+        elif backend_dir:
+            scope = "backend"
+        elif ui_dir:
+            scope = "ui"
+        else:
+            backend_dir = find_existing_repo(DEFAULT_BACKEND_CANDIDATES, is_backend_repo)
+            ui_dir = find_existing_repo(DEFAULT_UI_CANDIDATES, is_ui_repo)
+            if backend_dir and ui_dir:
+                scope = "fullstack"
+            elif backend_dir:
+                scope = "backend"
+            elif ui_dir:
+                scope = "ui"
+            else:
+                raise RuntimeError("Could not locate OneTrick backend or UI repo. Pass --backend-dir / --ui-dir.")
+
+    repos: dict[str, Path] = {}
+    if scope in ("backend", "fullstack"):
+        if not backend_dir:
+            backend_dir = find_existing_repo(DEFAULT_BACKEND_CANDIDATES, is_backend_repo)
+        if not backend_dir:
+            raise RuntimeError("Backend scope selected but OneTrick Go repo not found. Pass --backend-dir.")
+        repos["backend"] = backend_dir
+    if scope in ("ui", "fullstack"):
+        if not ui_dir:
+            ui_dir = find_existing_repo(DEFAULT_UI_CANDIDATES, is_ui_repo)
+        if not ui_dir:
+            raise RuntimeError("UI scope selected but OneTrickUI repo not found. Pass --ui-dir.")
+        repos["ui"] = ui_dir
+
+    return scope, repos
+
+
+def infer_ticket(repos: dict[str, Path], explicit: str | None) -> str | None:
+    if explicit:
+        return explicit.upper()
+    for repo in repos.values():
+        m = OT_RE.search(hc.git_current_branch(repo))
+        if m:
+            return m.group(1).upper()
+    return None
+
+
+def emit(payload: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return
+    for key, val in payload.items():
+        if isinstance(val, (dict, list)):
+            print(f"{key}: {json.dumps(val, indent=2)}")
+        else:
+            print(f"{key}: {val}")
+
+
+def read_package_scripts(repo: Path) -> dict[str, str]:
+    pkg = json.loads((repo / "package.json").read_text(encoding="utf-8"))
+    scripts = pkg.get("scripts") or {}
+    return {str(k): str(v) for k, v in scripts.items()}
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    scope, repos = resolve_repos(args)
+    branches: dict[str, str] = {}
+    for role, repo in repos.items():
+        ok, msg = hc.ensure_feature_branch(repo, allow_main=args.allow_main)
+        if not ok:
+            emit({"passed": False, "error": msg}, args.json)
+            return 1
+        branches[role] = msg
+
+    ticket_id = infer_ticket(repos, args.ticket)
+    ticket_ctx = hc.fetch_youtrack_ticket_context(ticket_id, project="OT")
+    fp = hc.combined_fingerprint(repos)
+
+    state_path = hc.state_file_for("onetrick", repos)
+    state = hc.load_state(state_path)
+    state["harness"] = "onetrick"
+    state["scope"] = scope
+    state["repos"] = {k: str(v) for k, v in repos.items()}
+    state["branches"] = branches
+    state["ticket_id"] = ticket_id
+    state["ticket_context"] = ticket_ctx
+
+    details = {
+        "scope": scope,
+        "repos": {k: str(v) for k, v in repos.items()},
+        "branches": branches,
+        "ticket_id": ticket_id,
+        "youtrack_available": ticket_ctx["available"],
+    }
+    hc.record_stage(state, "preflight", True, fp, details)
+    hc.save_state(state_path, state)
+
+    emit(
+        {
+            "passed": True,
+            "stage": "preflight",
+            "fingerprint": fp,
+            "ticket_context": ticket_ctx,
+            "details": details,
+        },
+        args.json,
+    )
+    return 0
+
+
+def run_backend_checks(repo: Path, with_escape: bool) -> tuple[bool, list[dict[str, Any]], list[str]]:
+    steps: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    ok_all = True
+
+    for name, cmd in (
+        ("go_vet", ["go", "vet", "./..."]),
+        ("go_test_race", ["go", "test", "-race", "-count=1", "./..."]),
+    ):
+        res = hc.run_cmd(cmd, cwd=repo, timeout=600)
+        ok = res.returncode == 0
+        if not ok:
+            ok_all = False
+        steps.append(
+            {
+                "name": name,
+                "cmd": " ".join(cmd),
+                "passed": ok,
+                "returncode": res.returncode,
+                "duration_secs": res.duration_secs,
+                "output_tail": "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-30:]),
+            }
+        )
+        if not ok:
+            break
+
+    if ok_all and with_escape:
+        esc = hc.run_cmd(["go", "build", "-gcflags=-m", "./..."], cwd=repo, timeout=300)
+        escape_lines = [
+            line for line in (esc.stdout + "\n" + esc.stderr).splitlines() if "escapes to heap" in line or "moved to heap" in line
+        ]
+        steps.append(
+            {
+                "name": "go_escape_summary",
+                "cmd": "go build -gcflags=-m ./...",
+                "passed": esc.returncode == 0,
+                "returncode": esc.returncode,
+                "duration_secs": esc.duration_secs,
+                "escape_count": len(escape_lines),
+                "sample": escape_lines[:15],
+            }
+        )
+
+    changed = hc.git_changed_files(repo)
+    if "openapi.yaml" in changed and not any(p.startswith("api/") for p in changed):
+        warnings.append("Backend openapi.yaml changed without corresponding api/ generated files in diff.")
+
+    return ok_all, steps, warnings
+
+
+def run_ui_checks(repo: Path, strict_changelog: bool, strict_hygiene: bool) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    scripts = read_package_scripts(repo)
+    steps: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    ok_all = True
+
+    cmds: list[tuple[str, list[str]]] = []
+    if "typecheck" in scripts:
+        cmds.append(("ui_typecheck", ["npm", "run", "typecheck"]))
+    elif (repo / "tsconfig.json").is_file():
+        cmds.append(("ui_typecheck", ["npx", "tsc", "--noEmit"]))
+
+    if "lint" in scripts:
+        cmds.append(("ui_lint", ["npm", "run", "lint"]))
+
+    if "test" in scripts:
+        test_cmd = scripts["test"]
+        if "vitest" in test_cmd and "--run" not in test_cmd:
+            cmds.append(("ui_tests", ["npm", "test", "--", "--run"]))
+        else:
+            cmds.append(("ui_tests", ["npm", "test"]))
+    elif (repo / "vitest.config.ts").is_file():
+        cmds.append(("ui_tests", ["npx", "vitest", "run"]))
+
+    for name, cmd in cmds:
+        res = hc.run_cmd(cmd, cwd=repo, timeout=600)
+        ok = res.returncode == 0
+        if not ok:
+            ok_all = False
+        steps.append(
+            {
+                "name": name,
+                "cmd": " ".join(cmd),
+                "passed": ok,
+                "returncode": res.returncode,
+                "duration_secs": res.duration_secs,
+                "output_tail": "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-30:]),
+            }
+        )
+        if not ok:
+            break
+
+    changed = hc.git_changed_files(repo)
+    if (repo / "app" / "data" / "changelog.ts").is_file() and "app/data/changelog.ts" not in changed:
+        msg = "UI changes do not include an update to app/data/changelog.ts."
+        warnings.append(msg)
+        if strict_changelog:
+            ok_all = False
+
+    hygiene = hc.scan_ui_hygiene(
+        repo,
+        changed,
+        check_server_boundary=True,
+        check_dev_mock_guard=True,
+    )
+    if strict_hygiene and hygiene:
+        ok_all = False
+
+    return ok_all, steps, hygiene, warnings
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    scope, repos = resolve_repos(args)
+    fp = hc.combined_fingerprint(repos)
+    state_path = hc.state_file_for("onetrick", repos)
+    state = hc.load_state(state_path)
+
+    all_steps: list[dict[str, Any]] = []
+    all_warnings: list[str] = []
+    hygiene_findings: list[dict[str, Any]] = []
+    all_passed = True
+
+    if "backend" in repos:
+        b_ok, b_steps, b_warn = run_backend_checks(repos["backend"], args.with_escape)
+        all_steps.extend(b_steps)
+        all_warnings.extend(b_warn)
+        if not b_ok:
+            all_passed = False
+
+    if "ui" in repos:
+        u_ok, u_steps, u_hygiene, u_warn = run_ui_checks(
+            repos["ui"],
+            strict_changelog=args.strict_changelog,
+            strict_hygiene=args.strict_hygiene,
+        )
+        all_steps.extend(u_steps)
+        hygiene_findings.extend(u_hygiene)
+        all_warnings.extend(u_warn)
+        if not u_ok:
+            all_passed = False
+
+    if "backend" in repos and "ui" in repos:
+        b_changed = hc.git_changed_files(repos["backend"])
+        u_changed = hc.git_changed_files(repos["ui"])
+        if "openapi.yaml" in b_changed and not any(p.endswith("types.gen.ts") for p in u_changed):
+            all_warnings.append(
+                "Backend openapi.yaml changed while OneTrickUI generated OpenAPI client (types.gen.ts) was not regenerated."
+            )
+            if args.strict_contract:
+                all_passed = False
+
+    details = {
+        "scope": scope,
+        "steps": all_steps,
+        "hygiene_findings": hygiene_findings,
+        "warnings": all_warnings,
+    }
+    hc.record_stage(state, "checks", all_passed, fp, details)
+    hc.save_state(state_path, state)
+
+    emit({"passed": all_passed, "stage": "checks", "fingerprint": fp, **details}, args.json)
+    return 0 if all_passed else 1
+
+
+def ensure_ui_preview(ui_repo: Path, state: dict[str, Any], port: int | None) -> dict[str, Any]:
+    preview = state.get("preview") or {}
+    existing_url = preview.get("ui_url")
+    existing_pid = preview.get("ui_pid")
+    if existing_url and hc.is_pid_alive(existing_pid) and hc.is_http_ready(existing_url):
+        return preview
+
+    target_port = port or hc.resolve_branch_port(ui_repo, fallback=5173)
+    url = f"http://localhost:{target_port}"
+    if hc.is_http_ready(url):
+        preview.update({"ui_url": url, "ui_port": target_port, "ui_external": True})
+        state["preview"] = preview
+        return preview
+
+    log_path = Path(f"/tmp/onetrick-ui-{target_port}-dev.log")
+    proc_info = hc.start_tethered_process(
+        ["npm", "run", "dev", "--", "--port", str(target_port), "--strictPort"],
+        cwd=ui_repo,
+        log_path=log_path,
+        health_url=url,
+        timeout_secs=45,
+    )
+    preview.update(
+        {
+            "ui_url": url,
+            "ui_port": target_port,
+            "ui_pid": proc_info["pid"],
+            "ui_log_file": proc_info["log_file"],
+        }
+    )
+    state["preview"] = preview
+    return preview
+
+
+def ensure_backend_preview(backend_repo: Path, state: dict[str, Any], backend_port: int) -> dict[str, Any]:
+    preview = state.get("preview") or {}
+    url = f"http://localhost:{backend_port}"
+    existing_pid = preview.get("backend_pid")
+    if hc.is_pid_alive(existing_pid) and hc.is_http_ready(url):
+        return preview
+    if hc.is_http_ready(url):
+        preview.update({"backend_url": url, "backend_port": backend_port, "backend_external": True})
+        state["preview"] = preview
+        return preview
+
+    log_path = Path(f"/tmp/onetrick-backend-{backend_port}-dev.log")
+    proc_info = hc.start_tethered_process(
+        ["go", "run", "."],
+        cwd=backend_repo,
+        log_path=log_path,
+        health_url=url,
+        timeout_secs=45,
+    )
+    preview.update(
+        {
+            "backend_url": url,
+            "backend_port": backend_port,
+            "backend_pid": proc_info["pid"],
+            "backend_log_file": proc_info["log_file"],
+        }
+    )
+    state["preview"] = preview
+    return preview
+
+
+def build_demo_urls(ui_url: str, user_id: str, character_id: str, routes: list[str]) -> list[str]:
+    base = ui_url.rstrip("/")
+    urls: list[str] = []
+    for route in routes:
+        normalized = route if route.startswith("/") else f"/{route}"
+        urls.append(f"{base}/action/dev-login?userId={user_id}&redirectTo={normalized}")
+    if not urls:
+        urls.append(
+            f"{base}/action/dev-login?userId={user_id}&redirectTo=/profile/{user_id}/c/{character_id}/loadouts"
+        )
+    return urls
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    scope, repos = resolve_repos(args)
+    state_path = hc.state_file_for("onetrick", repos)
+    state = hc.load_state(state_path)
+
+    if args.stop:
+        preview = state.get("preview") or {}
+        stopped_ui = hc.stop_process(preview.get("ui_pid"))
+        stopped_backend = hc.stop_process(preview.get("backend_pid"))
+        state["preview"] = {}
+        hc.save_state(state_path, state)
+        emit({"stopped_ui": stopped_ui, "stopped_backend": stopped_backend}, args.json)
+        return 0
+
+    if "backend" in repos and args.start_backend:
+        ensure_backend_preview(repos["backend"], state, args.backend_port)
+
+    demo_urls: list[str] = []
+    if "ui" in repos:
+        preview = ensure_ui_preview(repos["ui"], state, args.port)
+        demo_urls = build_demo_urls(preview["ui_url"], args.user_id, args.character_id, args.route or [])
+
+    hc.save_state(state_path, state)
+    emit(
+        {
+            "passed": True,
+            "stage": "preview",
+            "scope": scope,
+            "preview": state.get("preview") or {},
+            "demo_urls": demo_urls,
+        },
+        args.json,
+    )
+    return 0
+
+
+def check_evlog_errors(repos: dict[str, Path]) -> list[dict[str, Any]]:
+    errors: list[dict[str, Any]] = []
+    for role, repo in repos.items():
+        log_dir = repo / ".evlog" / "logs"
+        if not log_dir.is_dir():
+            continue
+        files = sorted(log_dir.glob("*.ndjson"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]
+        for file_path in files:
+            for line in file_path.read_text(encoding="utf-8", errors="replace").splitlines()[-200:]:
+                if not line.strip():
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                status = evt.get("status") or evt.get("statusCode") or 0
+                level = str(evt.get("level") or "").lower()
+                if level == "error" or (isinstance(status, int) and status >= 500):
+                    errors.append({"repo": role, "file": file_path.name, "event": evt})
+    return errors
+
+
+def cmd_browser(args: argparse.Namespace) -> int:
+    scope, repos = resolve_repos(args)
+    if "ui" not in repos:
+        emit({"passed": False, "error": "browser verification requires UI or fullstack scope (--ui-dir)."}, args.json)
+        return 1
+
+    fp = hc.combined_fingerprint(repos)
+    state_path = hc.state_file_for("onetrick", repos)
+    state = hc.load_state(state_path)
+
+    if "backend" in repos and args.start_backend:
+        ensure_backend_preview(repos["backend"], state, args.backend_port)
+
+    preview = ensure_ui_preview(repos["ui"], state, args.port)
+    hc.save_state(state_path, state)
+
+    screenshot_dir = (
+        Path(args.screenshot_dir).expanduser().resolve()
+        if args.screenshot_dir
+        else (hc.STATE_ROOT / "onetrick" / "screenshots" / fp)
+    )
+    allow_statuses = set(args.allow_status or [])
+
+    auth_template = "{base_url}/action/dev-login?userId=" + args.user_id + "&redirectTo={redirect_to}"
+    auth_result = hc.run_aeroxy_browser_gate(
+        routes=args.route,
+        base_url=preview["ui_url"],
+        screenshot_dir=screenshot_dir / "auth",
+        wait_for=args.wait_for,
+        viewports=args.viewport,
+        allow_statuses=allow_statuses,
+        auth_redirect_template=auth_template,
+        run_perf=args.perf,
+        mcp_repo=repos["ui"],
+    )
+
+    public_result: dict[str, Any] | None = None
+    if args.public_route:
+        public_result = hc.run_aeroxy_browser_gate(
+            routes=args.public_route,
+            base_url=preview["ui_url"],
+            screenshot_dir=screenshot_dir / "public",
+            wait_for=args.wait_for,
+            viewports=args.viewport,
+            allow_statuses=allow_statuses,
+        )
+
+    evlog_errors = check_evlog_errors(repos) if args.check_logs else []
+    passed = bool(auth_result["passed"]) and (public_result is None or bool(public_result["passed"])) and not evlog_errors
+
+    details = {
+        "scope": scope,
+        "preview_url": preview["ui_url"],
+        "demo_urls": build_demo_urls(preview["ui_url"], args.user_id, args.character_id, args.route),
+        "screenshot_dir": str(screenshot_dir),
+        "auth": auth_result,
+        "public": public_result,
+        "evlog_errors": evlog_errors,
+        "passed": passed,
+    }
+    hc.record_stage(state, "browser", passed, fp, details)
+    hc.save_state(state_path, state)
+
+    emit({"stage": "browser", "fingerprint": fp, **details}, args.json)
+    return 0 if passed else 1
+
+
+def evaluate_all_gates(scope: str, repos: dict[str, Path], state: dict[str, Any]) -> dict[str, Any]:
+    fp = hc.combined_fingerprint(repos)
+    branches = {k: hc.git_current_branch(v) for k, v in repos.items()}
+    stages: dict[str, Any] = {}
+    all_ok = True
+
+    pre_entry = (state.get("stages") or {}).get("preflight")
+    if not isinstance(pre_entry, dict):
+        pre_status = "PENDING"
+    elif pre_entry.get("status") != "pass":
+        pre_status = "FAIL"
+    else:
+        pre_details = pre_entry.get("details") or {}
+        if pre_details.get("branches") != branches or pre_details.get("scope") != scope:
+            pre_status = "STALE"
+        else:
+            pre_status = "PASS"
+    if pre_status != "PASS":
+        all_ok = False
+    stages["preflight"] = {
+        "status": pre_status,
+        "updated_at": pre_entry.get("updated_at") if isinstance(pre_entry, dict) else None,
+        "recorded_fingerprint": pre_entry.get("fingerprint") if isinstance(pre_entry, dict) else None,
+    }
+
+    required = ["checks"]
+    if scope in ("ui", "fullstack"):
+        required.append("browser")
+
+    for name in required:
+        status, entry = hc.evaluate_stage(state, name, fp)
+        if status != "PASS":
+            all_ok = False
+        stages[name] = {
+            "status": status,
+            "updated_at": entry.get("updated_at") if entry else None,
+            "recorded_fingerprint": entry.get("fingerprint") if entry else None,
+        }
+
+    return {
+        "passed": all_ok,
+        "scope": scope,
+        "repos": {k: str(v) for k, v in repos.items()},
+        "branches": branches,
+        "current_fingerprint": fp,
+        "stages": stages,
+    }
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    scope, repos = resolve_repos(args)
+    state_path = hc.state_file_for("onetrick", repos)
+    state = hc.load_state(state_path)
+    report = evaluate_all_gates(scope, repos, state)
+    emit(report, args.json)
+    return 0 if report["passed"] else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    return cmd_gate(args)
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    scope, repos = resolve_repos(args)
+    state_path = hc.state_file_for("onetrick", repos)
+    state = hc.load_state(state_path)
+    gate = evaluate_all_gates(scope, repos, state)
+    if not gate["passed"]:
+        emit({"passed": False, "error": "Gate not satisfied; run missing or stale stages first.", "gate": gate}, args.json)
+        return 1
+
+    checks_details = ((state.get("stages") or {}).get("checks") or {}).get("details") or {}
+    browser_details = ((state.get("stages") or {}).get("browser") or {}).get("details") or {}
+    ticket_ctx = state.get("ticket_context") or {}
+    ticket_id = state.get("ticket_id") or "<TICKET-ID>"
+    linked_map = ticket_ctx.get("linked") or {}
+    in_play = (ticket_ctx.get("in_play") or "").strip()
+
+    lines = [
+        f"## Verification Evidence ({ticket_id} · `{scope}`)",
+        f"- **Fingerprint:** `{gate['current_fingerprint']}`",
+        f"- **Branches:** `{json.dumps(gate['branches'])}`",
+    ]
+    if browser_details.get("preview_url"):
+        lines.append(f"- **UI Preview URL:** {browser_details['preview_url']}")
+    for demo_url in browser_details.get("demo_urls") or []:
+        lines.append(f"- **Demo Login URL:** {demo_url}")
+
+    lines.extend(["", "### Automated Checks"])
+    for step in checks_details.get("steps") or []:
+        mark = "PASS" if step.get("passed") else "FAIL"
+        lines.append(f"- [{mark}] `{step.get('cmd')}` ({step.get('duration_secs')}s)")
+
+    if checks_details.get("warnings"):
+        lines.extend(["", "### Warnings"])
+        for warn in checks_details["warnings"]:
+            lines.append(f"- {warn}")
+
+    if browser_details:
+        lines.extend(["", "### Browser Verification (Headless Chrome)"])
+        for chk in (browser_details.get("auth") or {}).get("checks") or []:
+            lines.append(f"- [auth] `{chk.get('route')}` @ `{chk.get('viewport')}` -> `{chk.get('screenshot')}`")
+        for chk in (browser_details.get("public") or {}).get("checks") or []:
+            lines.append(f"- [public] `{chk.get('route')}` @ `{chk.get('viewport')}` -> `{chk.get('screenshot')}`")
+
+    lines.extend(["", "## Follow-Up Work & Known Gaps"])
+    if linked_map:
+        for rel_id in sorted(linked_map):
+            summary_line = linked_map[rel_id].splitlines()[0] if linked_map[rel_id] else rel_id
+            lines.append(
+                f"- **Related/Follow-up:** [{rel_id}]({YOUTRACK_ISSUE_BASE_URL}/{rel_id}) — {summary_line[:120]}"
+            )
+    elif in_play:
+        lines.append("```text")
+        lines.append(in_play[:1500])
+        lines.append("```")
+    else:
+        lines.append("- None (verify against `youtrack issue list` before opening PR).")
+
+    if ticket_id != "<TICKET-ID>":
+        lines.extend(
+            [
+                "",
+                "### YouTrack Transition (After Opening PR)",
+                "```bash",
+                f'/opt/homebrew/bin/youtrack issue field set {ticket_id} Stage --value "In Review"',
+                "```",
+            ]
+        )
+
+    md = "\n".join(lines) + "\n"
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+
+    if args.json:
+        emit({"passed": True, "markdown": md, "gate": gate}, True)
+    else:
+        print(md)
+    return 0
+
+
+def add_common_repo_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--scope", choices=("auto", "backend", "ui", "fullstack"), default="auto")
+    parser.add_argument("--backend-dir", help="Path to OneTrick Go repo/worktree.")
+    parser.add_argument("--ui-dir", help="Path to OneTrickUI repo/worktree.")
+    parser.add_argument("--json", action="store_true")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Deterministic full-stack harness for OneTrick (UI + Backend).")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_pre = sub.add_parser("preflight", help="Verify worktree isolation and YouTrack OT-* + in-play tickets.")
+    add_common_repo_args(p_pre)
+    p_pre.add_argument("--ticket", help="Explicit YouTrack ticket ID (e.g. OT-75).")
+    p_pre.add_argument("--allow-main", action="store_true", help="Allow running on main/master.")
+
+    p_chk = sub.add_parser("check", help="Run Go vet/race tests, UI typecheck/tests, OpenAPI contract sync, and hygiene.")
+    add_common_repo_args(p_chk)
+    p_chk.add_argument("--with-escape", action="store_true", help="Run go build -gcflags=-m heap escape scan.")
+    p_chk.add_argument("--strict-changelog", action="store_true", help="Fail if UI diff omits app/data/changelog.ts.")
+    p_chk.add_argument("--strict-hygiene", action="store_true", help="Fail on UI static hygiene findings.")
+    p_chk.add_argument("--strict-contract", action="store_true", help="Fail if openapi.yaml changed without types.gen.ts.")
+
+    p_prev = sub.add_parser("preview", help="Start or stop tethered Backend/UI preview servers and print dev-login URLs.")
+    add_common_repo_args(p_prev)
+    p_prev.add_argument("--port", type=int, help="UI dev port override.")
+    p_prev.add_argument("--backend-port", type=int, default=8080)
+    p_prev.add_argument("--start-backend", action="store_true", help="Also start tethered Go backend if not running.")
+    p_prev.add_argument("--user-id", default=DEFAULT_DEMO_USER_ID)
+    p_prev.add_argument("--character-id", default=DEFAULT_DEMO_CHAR_ID)
+    p_prev.add_argument("--route", action="append", help="Route(s) to generate /action/dev-login URLs for.")
+    p_prev.add_argument("--stop", action="store_true")
+
+    p_brw = sub.add_parser("browser", help="Run headless Chrome verification via /action/dev-login and public routes.")
+    add_common_repo_args(p_brw)
+    p_brw.add_argument("--route", action="append", required=True, help="Authenticated route(s) via /action/dev-login.")
+    p_brw.add_argument("--public-route", action="append", help="Unauthenticated/public route(s) to verify.")
+    p_brw.add_argument("--wait-for", help="Text to wait for after navigation.")
+    p_brw.add_argument("--viewport", action="append", help="Viewport WxH (repeatable; default 1440x900 & 390x844).")
+    p_brw.add_argument("--allow-status", action="append", type=int)
+    p_brw.add_argument("--port", type=int)
+    p_brw.add_argument("--backend-port", type=int, default=8080)
+    p_brw.add_argument("--start-backend", action="store_true")
+    p_brw.add_argument("--user-id", default=DEFAULT_DEMO_USER_ID)
+    p_brw.add_argument("--character-id", default=DEFAULT_DEMO_CHAR_ID)
+    p_brw.add_argument("--perf", action="store_true", help="Run Fast 3G DevTools MCP performance trace.")
+    p_brw.add_argument("--check-logs", action="store_true", help="Check .evlog/logs/*.ndjson for errors/5xx.")
+    p_brw.add_argument("--screenshot-dir")
+
+    for name, help_text in (
+        ("gate", "Verify all required stages passed on the current git tree."),
+        ("status", "Show current harness stage status."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        add_common_repo_args(p)
+
+    p_hnd = sub.add_parser("handoff", help="Generate deterministic PR evidence, dev-login URLs, and follow-up ticket links.")
+    add_common_repo_args(p_hnd)
+    p_hnd.add_argument("--out", help="Write Markdown handoff to file.")
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    handlers = {
+        "preflight": cmd_preflight,
+        "check": cmd_check,
+        "preview": cmd_preview,
+        "browser": cmd_browser,
+        "gate": cmd_gate,
+        "status": cmd_status,
+        "handoff": cmd_handoff,
+    }
+    try:
+        return handlers[args.command](args)
+    except Exception as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"passed": False, "error": str(exc)}))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

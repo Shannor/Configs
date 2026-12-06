@@ -24,6 +24,10 @@ Linked into `~/.local/bin/` via `mac/install.sh`:
   - `pr-auto-review --dry-run` — show pending PRs without running `agy`
   - `pr-auto-review --seed` — mark all currently-open PRs as seen without reviewing
   - `pr-auto-review --repo <name> --pr <id>` — review a specific PR immediately
+- `eventx-ui-harness`: deterministic state-machine CLI for EventX Webapp (`webapp`, Jira `EX-*`, Bitbucket `bb`) enforcing worktree isolation, Jira in-play context, typecheck/lint/unit tests + UI hygiene scans, tethered Vite preview, headless Chrome console/network/screenshot verification, and a git-fingerprint-locked `gate` before `handoff`.
+  - `eventx-ui-harness preflight` -> `check` -> `browser --route /...` -> `gate` -> `handoff`
+- `onetrick-harness`: deterministic full-stack CLI for OneTrick (`oneTrick` Go + `OneTrickUI`, YouTrack `OT-*`, GitHub `gh`) enforcing worktree isolation, YouTrack linked/in-play ticket lookup, `go vet`/`go test -race`, OpenAPI contract sync, UI typecheck/tests/changelog/hygiene, tethered preview servers, headless Chrome `/action/dev-login` verification, and fingerprint-locked `gate` before `handoff`.
+  - `onetrick-harness preflight --scope <auto|backend|ui|fullstack>` -> `check` -> `browser --route /...` -> `gate` -> `handoff`
 
 ## AI agent skills
 

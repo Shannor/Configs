@@ -1,0 +1,255 @@
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+CONFIGS_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(CONFIGS_REPO / "mac" / "lib"))
+
+import harness_core as hc  # noqa: E402
+
+
+def load_cli_module(name: str, rel_path: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(CONFIGS_REPO / rel_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def init_git_repo(path: Path, branch: str = "feat/ex-100-demo") -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=path, check=True, capture_output=True)
+    (path / "README.md").write_text("init\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=path, check=True, capture_output=True)
+    if branch != "main":
+        subprocess.run(["git", "checkout", "-b", branch], cwd=path, check=True, capture_output=True)
+
+
+class HarnessCoreTests(unittest.TestCase):
+    def test_fingerprint_and_stale_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_git_repo(repo, branch="feat/ex-1-test")
+
+            fp1 = hc.git_tree_fingerprint(repo)
+            state: dict = {"stages": {}}
+            hc.record_stage(state, "checks", True, fp1, {})
+            self.assertEqual(hc.evaluate_stage(state, "checks", fp1)[0], "PASS")
+
+            (repo / "new_file.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            fp2 = hc.git_tree_fingerprint(repo)
+            self.assertNotEqual(fp1, fp2)
+            self.assertEqual(hc.evaluate_stage(state, "checks", fp2)[0], "STALE")
+
+    def test_feature_branch_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            init_git_repo(repo, branch="main")
+            ok, msg = hc.ensure_feature_branch(repo, allow_main=False)
+            self.assertFalse(ok)
+            self.assertIn("main", msg)
+            ok_allow, _ = hc.ensure_feature_branch(repo, allow_main=True)
+            self.assertTrue(ok_allow)
+
+    def test_ui_hygiene_scanner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "ui"
+            init_git_repo(repo, branch="feat/ot-1-ui")
+            comp = repo / "app" / "components" / "BadCard.tsx"
+            comp.parent.mkdir(parents=True, exist_ok=True)
+            comp.write_text(
+                "\n".join(
+                    [
+                        'import type { Secret } from "~/.server/auth";',
+                        "export default function BadCard() {",
+                        "  console.log('debug');",
+                        '  return <div>\U0001F680 {devMockScenario && "mock"}</div>;',
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            findings = hc.scan_ui_hygiene(
+                repo,
+                ["app/components/BadCard.tsx"],
+                check_server_boundary=True,
+                check_dev_mock_guard=True,
+            )
+            rules = {f["rule"] for f in findings}
+            self.assertEqual(
+                rules,
+                {"server-boundary", "no-console-log", "no-emoji-ui", "dev-mock-guard", "named-exports"},
+            )
+
+            test_file = repo / "app" / "components" / "BadCard.test.tsx"
+            test_file.write_text(
+                "\n".join(
+                    [
+                        "vi.spyOn(globalThis, 'fetch');",
+                        "fireEvent.click(button);",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            test_findings = hc.scan_ui_hygiene(repo, ["app/components/BadCard.test.tsx"])
+            self.assertEqual(
+                {f["rule"] for f in test_findings},
+                {"prefer-msw-over-mock", "user-over-fireevents"},
+            )
+
+
+class EventxUiHarnessTests(unittest.TestCase):
+    def test_preflight_check_and_gate_invalidation(self) -> None:
+        eventx = load_cli_module("eventx_ui_harness", "mac/bin/eventx-ui-harness")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            orig_state_root = hc.STATE_ROOT
+            hc.STATE_ROOT = tmp_path / "state"
+            try:
+                repo = tmp_path / "webapp"
+                init_git_repo(repo, branch="feat/ex-42-filters")
+                (repo / "package.json").write_text(
+                    json.dumps(
+                        {
+                            "name": "webapp",
+                            "scripts": {
+                                "typecheck": "true",
+                                "lint": "true",
+                                "test": "true",
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "add pkg"], cwd=repo, check=True, capture_output=True)
+
+                rc_pre = eventx.cmd_preflight(
+                    type("Args", (), {"repo": str(repo), "ticket": None, "project": "EX", "allow_main": False, "json": True})()
+                )
+                self.assertEqual(rc_pre, 0)
+
+                rc_chk = eventx.cmd_check(
+                    type(
+                        "Args",
+                        (),
+                        {"repo": str(repo), "with_build": False, "with_e2e": False, "strict_hygiene": True, "json": True},
+                    )()
+                )
+                self.assertEqual(rc_chk, 0)
+
+                # Browser stage hasn't run yet -> gate must fail
+                rc_gate = eventx.cmd_gate(type("Args", (), {"repo": str(repo), "json": True})())
+                self.assertEqual(rc_gate, 1)
+
+                # Simulate passing browser stage on current fingerprint
+                state_path = hc.state_file_for("eventx-ui", {"ui": repo})
+                state = hc.load_state(state_path)
+                fp = hc.git_tree_fingerprint(repo)
+                hc.record_stage(state, "browser", True, fp, {"checks": [], "preview_url": "http://localhost:5173"})
+                hc.save_state(state_path, state)
+
+                self.assertEqual(eventx.cmd_gate(type("Args", (), {"repo": str(repo), "json": True})()), 0)
+                self.assertEqual(eventx.cmd_handoff(type("Args", (), {"repo": str(repo), "out": None, "json": True})()), 0)
+
+                # Mutate file -> preflight stays PASS on same branch, checks & browser go STALE
+                (repo / "README.md").write_text("edited\n", encoding="utf-8")
+                report = eventx.evaluate_all_gates(repo, hc.load_state(state_path))
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["stages"]["preflight"]["status"], "PASS")
+                self.assertEqual(report["stages"]["checks"]["status"], "STALE")
+                self.assertEqual(report["stages"]["browser"]["status"], "STALE")
+            finally:
+                hc.STATE_ROOT = orig_state_root
+
+
+class OneTrickHarnessTests(unittest.TestCase):
+    def test_fullstack_contract_and_changelog_detection(self) -> None:
+        onetrick = load_cli_module("onetrick_harness", "mac/bin/onetrick-harness")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            orig_state_root = hc.STATE_ROOT
+            hc.STATE_ROOT = tmp_path / "state"
+            try:
+                be = tmp_path / "oneTrick"
+                ui = tmp_path / "OneTrickUI"
+                init_git_repo(be, branch="feat/ot-99-api")
+                init_git_repo(ui, branch="feat/ot-99-ui")
+
+                (be / "go.mod").write_text("module example.com/onetrick\n\ngo 1.22\n", encoding="utf-8")
+                (be / "main.go").write_text("package main\nfunc main() {}\n", encoding="utf-8")
+                (be / "openapi.yaml").write_text("openapi: 3.0.0\n", encoding="utf-8")
+                subprocess.run(["git", "add", "."], cwd=be, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "be base"], cwd=be, check=True, capture_output=True)
+
+                (ui / "app" / "data").mkdir(parents=True, exist_ok=True)
+                (ui / "app" / "data" / "changelog.ts").write_text("export const changelog = [];\n", encoding="utf-8")
+                (ui / "package.json").write_text(
+                    json.dumps({"name": "onetrick-ui", "scripts": {"typecheck": "true", "test": "true"}}),
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", "."], cwd=ui, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", "ui base"], cwd=ui, check=True, capture_output=True)
+
+                # Modify backend openapi.yaml without updating UI types.gen.ts or changelog.ts
+                (be / "openapi.yaml").write_text("openapi: 3.0.3\n", encoding="utf-8")
+
+                rc_chk = onetrick.cmd_check(
+                    type(
+                        "Args",
+                        (),
+                        {
+                            "scope": "fullstack",
+                            "backend_dir": str(be),
+                            "ui_dir": str(ui),
+                            "with_escape": False,
+                            "strict_changelog": True,
+                            "strict_hygiene": True,
+                            "strict_contract": True,
+                            "json": True,
+                        },
+                    )()
+                )
+                self.assertEqual(rc_chk, 1)
+
+                # Update both types.gen.ts and changelog.ts -> check passes
+                (ui / "app" / "api").mkdir(parents=True, exist_ok=True)
+                (ui / "app" / "api" / "types.gen.ts").write_text("export type Ok = true;\n", encoding="utf-8")
+                (ui / "app" / "data" / "changelog.ts").write_text("export const changelog = ['ot-99'];\n", encoding="utf-8")
+
+                rc_chk_ok = onetrick.cmd_check(
+                    type(
+                        "Args",
+                        (),
+                        {
+                            "scope": "fullstack",
+                            "backend_dir": str(be),
+                            "ui_dir": str(ui),
+                            "with_escape": False,
+                            "strict_changelog": True,
+                            "strict_hygiene": True,
+                            "strict_contract": True,
+                            "json": True,
+                        },
+                    )()
+                )
+                self.assertEqual(rc_chk_ok, 0)
+            finally:
+                hc.STATE_ROOT = orig_state_root
+
+
+if __name__ == "__main__":
+    unittest.main()

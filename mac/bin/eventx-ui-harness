@@ -1,0 +1,448 @@
+#!/usr/bin/env python3
+"""Deterministic verification and workflow harness for EventX Webapp UI."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+CONFIGS_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(CONFIGS_REPO / "mac" / "lib"))
+
+import harness_core as hc  # noqa: E402
+
+JIRA_RE = re.compile(r"\b([A-Z][A-Z0-9]+-\d+)\b")
+DEFAULT_WEBAPP_DIR = Path.home() / "Documents" / "projects" / "webapp"
+
+
+def resolve_repo(raw_repo: str | None) -> Path:
+    if raw_repo:
+        candidate = Path(raw_repo).expanduser().resolve()
+    else:
+        cwd_root = hc.git_repo_root(Path.cwd())
+        candidate = cwd_root if cwd_root else DEFAULT_WEBAPP_DIR
+    root = hc.git_repo_root(candidate)
+    if not root:
+        raise RuntimeError(f"Not a git repository: {candidate}")
+    if not (root / "package.json").is_file():
+        raise RuntimeError(f"Expected package.json in EventX UI repo: {root}")
+    return root
+
+
+def read_package_scripts(repo: Path) -> dict[str, str]:
+    pkg = json.loads((repo / "package.json").read_text(encoding="utf-8"))
+    scripts = pkg.get("scripts") or {}
+    return {str(k): str(v) for k, v in scripts.items()}
+
+
+def infer_ticket(branch: str, explicit: str | None) -> str | None:
+    if explicit:
+        return explicit.upper()
+    m = JIRA_RE.search(branch.upper())
+    return m.group(1) if m else None
+
+
+def emit(payload: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return
+    for key, val in payload.items():
+        if isinstance(val, (dict, list)):
+            print(f"{key}: {json.dumps(val, indent=2)}")
+        else:
+            print(f"{key}: {val}")
+
+
+def cmd_preflight(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    ok_branch, branch_msg = hc.ensure_feature_branch(repo, allow_main=args.allow_main)
+    if not ok_branch:
+        emit({"passed": False, "error": branch_msg}, args.json)
+        return 1
+
+    scripts = read_package_scripts(repo)
+    ticket_id = infer_ticket(branch_msg, args.ticket)
+    ticket_ctx = hc.fetch_jira_ticket_context(ticket_id, project=args.project)
+
+    fp = hc.git_tree_fingerprint(repo)
+    state_path = hc.state_file_for("eventx-ui", {"ui": repo})
+    state = hc.load_state(state_path)
+    state["harness"] = "eventx-ui"
+    state["repo"] = str(repo)
+    state["branch"] = branch_msg
+    state["ticket_id"] = ticket_id
+    state["ticket_context"] = ticket_ctx
+    state["scripts"] = sorted(scripts.keys())
+
+    details = {
+        "repo": str(repo),
+        "branch": branch_msg,
+        "ticket_id": ticket_id,
+        "jira_available": ticket_ctx["available"],
+        "scripts": sorted(scripts.keys()),
+    }
+    hc.record_stage(state, "preflight", True, fp, details)
+    hc.save_state(state_path, state)
+
+    payload = {
+        "passed": True,
+        "stage": "preflight",
+        "fingerprint": fp,
+        "ticket_context": ticket_ctx,
+        "details": details,
+    }
+    emit(payload, args.json)
+    return 0
+
+
+def build_check_commands(repo: Path, scripts: dict[str, str], args: argparse.Namespace) -> list[tuple[str, list[str]]]:
+    cmds: list[tuple[str, list[str]]] = []
+
+    if "typecheck" in scripts:
+        cmds.append(("typecheck", ["npm", "run", "typecheck"]))
+    elif (repo / "tsconfig.json").is_file():
+        cmds.append(("typecheck", ["npx", "tsc", "--noEmit"]))
+
+    if "lint" in scripts:
+        cmds.append(("lint", ["npm", "run", "lint"]))
+
+    if "test" in scripts:
+        test_script = scripts["test"]
+        if "vitest" in test_script and "--run" not in test_script:
+            cmds.append(("unit_tests", ["npm", "test", "--", "--run"]))
+        else:
+            cmds.append(("unit_tests", ["npm", "test"]))
+    elif (repo / "vitest.config.ts").is_file():
+        cmds.append(("unit_tests", ["npx", "vitest", "run"]))
+
+    if args.with_build and "build" in scripts:
+        cmds.append(("build", ["npm", "run", "build"]))
+
+    if args.with_e2e:
+        if "e2e" in scripts:
+            cmds.append(("e2e", ["npm", "run", "e2e"]))
+        elif (repo / "playwright.config.ts").is_file():
+            cmds.append(("e2e", ["npx", "playwright", "test"]))
+
+    return cmds
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    scripts = read_package_scripts(repo)
+    fp = hc.git_tree_fingerprint(repo)
+    state_path = hc.state_file_for("eventx-ui", {"ui": repo})
+    state = hc.load_state(state_path)
+
+    step_results: list[dict[str, Any]] = []
+    all_passed = True
+
+    for name, cmd in build_check_commands(repo, scripts, args):
+        res = hc.run_cmd(cmd, cwd=repo, timeout=600)
+        ok = res.returncode == 0
+        if not ok:
+            all_passed = False
+        step_results.append(
+            {
+                "name": name,
+                "cmd": " ".join(cmd),
+                "passed": ok,
+                "returncode": res.returncode,
+                "duration_secs": res.duration_secs,
+                "output_tail": "\n".join((res.stdout + "\n" + res.stderr).splitlines()[-30:]),
+            }
+        )
+        if not ok:
+            break
+
+    changed_files = hc.git_changed_files(repo)
+    hygiene_findings = hc.scan_ui_hygiene(repo, changed_files)
+    if args.strict_hygiene and hygiene_findings:
+        all_passed = False
+
+    details = {
+        "steps": step_results,
+        "changed_files_count": len(changed_files),
+        "hygiene_findings": hygiene_findings,
+    }
+    hc.record_stage(state, "checks", all_passed, fp, details)
+    hc.save_state(state_path, state)
+
+    emit({"passed": all_passed, "stage": "checks", "fingerprint": fp, **details}, args.json)
+    return 0 if all_passed else 1
+
+
+def ensure_preview_running(repo: Path, state: dict[str, Any], port: int | None) -> dict[str, Any]:
+    preview = state.get("preview") or {}
+    existing_url = preview.get("url")
+    existing_pid = preview.get("pid")
+    if existing_url and hc.is_pid_alive(existing_pid) and hc.is_http_ready(existing_url):
+        return preview
+
+    target_port = port or hc.resolve_branch_port(repo, fallback=5173)
+    url = f"http://localhost:{target_port}"
+    if hc.is_http_ready(url):
+        info = {"url": url, "port": target_port, "external": True}
+        state["preview"] = info
+        return info
+
+    log_path = Path(f"/tmp/eventx-ui-{target_port}-dev.log")
+    info = hc.start_tethered_process(
+        ["npm", "run", "dev", "--", "--port", str(target_port), "--strictPort"],
+        cwd=repo,
+        log_path=log_path,
+        health_url=url,
+        timeout_secs=45,
+    )
+    info["url"] = url
+    info["port"] = target_port
+    state["preview"] = info
+    return info
+
+
+def cmd_preview(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    state_path = hc.state_file_for("eventx-ui", {"ui": repo})
+    state = hc.load_state(state_path)
+
+    if args.stop:
+        pid = (state.get("preview") or {}).get("pid")
+        stopped = hc.stop_process(pid)
+        state["preview"] = {}
+        hc.save_state(state_path, state)
+        emit({"stopped": stopped, "pid": pid}, args.json)
+        return 0
+
+    info = ensure_preview_running(repo, state, args.port)
+    hc.save_state(state_path, state)
+    emit({"passed": True, "stage": "preview", **info}, args.json)
+    return 0
+
+
+def cmd_browser(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    fp = hc.git_tree_fingerprint(repo)
+    state_path = hc.state_file_for("eventx-ui", {"ui": repo})
+    state = hc.load_state(state_path)
+
+    preview = ensure_preview_running(repo, state, args.port)
+    hc.save_state(state_path, state)
+
+    screenshot_dir = (
+        Path(args.screenshot_dir).expanduser().resolve()
+        if args.screenshot_dir
+        else (hc.STATE_ROOT / "eventx-ui" / "screenshots" / fp)
+    )
+    allow_statuses = set(args.allow_status or [])
+
+    browser_result = hc.run_aeroxy_browser_gate(
+        routes=args.route,
+        base_url=preview["url"],
+        screenshot_dir=screenshot_dir,
+        wait_for=args.wait_for,
+        viewports=args.viewport,
+        allow_statuses=allow_statuses,
+        run_perf=args.perf,
+        mcp_repo=repo,
+    )
+
+    details = {
+        "preview_url": preview["url"],
+        "screenshot_dir": str(screenshot_dir),
+        **browser_result,
+    }
+    hc.record_stage(state, "browser", bool(browser_result["passed"]), fp, details)
+    hc.save_state(state_path, state)
+
+    emit({"stage": "browser", "fingerprint": fp, **details}, args.json)
+    return 0 if browser_result["passed"] else 1
+
+
+def evaluate_all_gates(repo: Path, state: dict[str, Any]) -> dict[str, Any]:
+    fp = hc.git_tree_fingerprint(repo)
+    branch = hc.git_current_branch(repo)
+    stages: dict[str, Any] = {}
+    all_ok = True
+
+    pre_entry = (state.get("stages") or {}).get("preflight")
+    if not isinstance(pre_entry, dict):
+        pre_status = "PENDING"
+    elif pre_entry.get("status") != "pass":
+        pre_status = "FAIL"
+    elif (pre_entry.get("details") or {}).get("branch") != branch:
+        pre_status = "STALE"
+    else:
+        pre_status = "PASS"
+    if pre_status != "PASS":
+        all_ok = False
+    stages["preflight"] = {
+        "status": pre_status,
+        "updated_at": pre_entry.get("updated_at") if isinstance(pre_entry, dict) else None,
+        "recorded_fingerprint": pre_entry.get("fingerprint") if isinstance(pre_entry, dict) else None,
+    }
+
+    for name in ("checks", "browser"):
+        status, entry = hc.evaluate_stage(state, name, fp)
+        if status != "PASS":
+            all_ok = False
+        stages[name] = {
+            "status": status,
+            "updated_at": entry.get("updated_at") if entry else None,
+            "recorded_fingerprint": entry.get("fingerprint") if entry else None,
+        }
+    return {
+        "passed": all_ok,
+        "repo": str(repo),
+        "branch": branch,
+        "current_fingerprint": fp,
+        "stages": stages,
+    }
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    state_path = hc.state_file_for("eventx-ui", {"ui": repo})
+    state = hc.load_state(state_path)
+    report = evaluate_all_gates(repo, state)
+    emit(report, args.json)
+    return 0 if report["passed"] else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    return cmd_gate(args)
+
+
+def cmd_handoff(args: argparse.Namespace) -> int:
+    repo = resolve_repo(args.repo)
+    state_path = hc.state_file_for("eventx-ui", {"ui": repo})
+    state = hc.load_state(state_path)
+    gate = evaluate_all_gates(repo, state)
+    if not gate["passed"]:
+        emit({"passed": False, "error": "Gate not satisfied; run missing or stale stages first.", "gate": gate}, args.json)
+        return 1
+
+    checks_details = ((state.get("stages") or {}).get("checks") or {}).get("details") or {}
+    browser_details = ((state.get("stages") or {}).get("browser") or {}).get("details") or {}
+    ticket_id = state.get("ticket_id") or "<TICKET-ID>"
+    in_play = ((state.get("ticket_context") or {}).get("in_play") or "").strip()
+
+    lines = [
+        f"## Verification Evidence ({ticket_id})",
+        f"- **Branch:** `{gate['branch']}` (`{gate['current_fingerprint']}`)",
+        f"- **Preview URL:** {browser_details.get('preview_url', '')}",
+        "",
+        "### Automated Checks",
+    ]
+    for step in checks_details.get("steps") or []:
+        mark = "PASS" if step.get("passed") else "FAIL"
+        lines.append(f"- [{mark}] `{step.get('cmd')}` ({step.get('duration_secs')}s)")
+
+    lines.extend(["", "### Browser Verification (Headless Chrome)"])
+    for chk in browser_details.get("checks") or []:
+        lines.append(f"- `{chk.get('route')}` @ `{chk.get('viewport')}` -> screenshot: `{chk.get('screenshot')}`")
+
+    lines.extend(
+        [
+            "",
+            "## Follow-Up Work & Known Gaps",
+            "<!-- Verify against tickets in play before opening the Bitbucket PR (`make-pr`) -->",
+        ]
+    )
+    if in_play:
+        lines.append("```text")
+        lines.append(in_play[:1500])
+        lines.append("```")
+    else:
+        lines.append("- None (or link follow-up EX-* tickets here).")
+
+    md = "\n".join(lines) + "\n"
+    if args.out:
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(md, encoding="utf-8")
+
+    if args.json:
+        emit({"passed": True, "markdown": md, "gate": gate}, True)
+    else:
+        print(md)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Deterministic UI verification harness for EventX Webapp.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_pre = sub.add_parser("preflight", help="Verify worktree isolation, package scripts, and Jira ticket context.")
+    p_pre.add_argument("--repo", help="Path to EventX webapp repo/worktree.")
+    p_pre.add_argument("--ticket", help="Explicit Jira ticket key (e.g. EX-305).")
+    p_pre.add_argument("--project", help="Jira project key override.")
+    p_pre.add_argument("--allow-main", action="store_true", help="Allow running on main/master branch.")
+    p_pre.add_argument("--json", action="store_true")
+
+    p_chk = sub.add_parser("check", help="Run typecheck, lint, unit tests, and UI static hygiene scan.")
+    p_chk.add_argument("--repo")
+    p_chk.add_argument("--with-build", action="store_true", help="Also run production build.")
+    p_chk.add_argument("--with-e2e", action="store_true", help="Also run Playwright E2E suite.")
+    p_chk.add_argument("--strict-hygiene", action="store_true", help="Fail gate on UI hygiene findings.")
+    p_chk.add_argument("--json", action="store_true")
+
+    p_prev = sub.add_parser("preview", help="Start or stop tethered Vite preview server.")
+    p_prev.add_argument("--repo")
+    p_prev.add_argument("--port", type=int)
+    p_prev.add_argument("--stop", action="store_true")
+    p_prev.add_argument("--json", action="store_true")
+
+    p_brw = sub.add_parser("browser", help="Run headless Chrome console/network/screenshot verification.")
+    p_brw.add_argument("--repo")
+    p_brw.add_argument("--route", action="append", required=True, help="Route path to verify (repeatable).")
+    p_brw.add_argument("--wait-for", help="Text to wait for after navigation.")
+    p_brw.add_argument("--viewport", action="append", help="Viewport WxH (repeatable; default 1440x900 & 390x844).")
+    p_brw.add_argument("--allow-status", action="append", type=int, help="HTTP status >= 400 to allow.")
+    p_brw.add_argument("--port", type=int)
+    p_brw.add_argument("--perf", action="store_true", help="Run Fast 3G DevTools MCP performance trace.")
+    p_brw.add_argument("--screenshot-dir")
+    p_brw.add_argument("--json", action="store_true")
+
+    for name, help_text in (
+        ("gate", "Verify all required stages passed on the current git tree."),
+        ("status", "Show current harness stage status."),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("--repo")
+        p.add_argument("--json", action="store_true")
+
+    p_hnd = sub.add_parser("handoff", help="Generate deterministic PR evidence & follow-up ticket handoff.")
+    p_hnd.add_argument("--repo")
+    p_hnd.add_argument("--out", help="Write Markdown handoff to file.")
+    p_hnd.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    handlers = {
+        "preflight": cmd_preflight,
+        "check": cmd_check,
+        "preview": cmd_preview,
+        "browser": cmd_browser,
+        "gate": cmd_gate,
+        "status": cmd_status,
+        "handoff": cmd_handoff,
+    }
+    try:
+        return handlers[args.command](args)
+    except Exception as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"passed": False, "error": str(exc)}))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

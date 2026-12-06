@@ -56,3 +56,7 @@ fabric.properties
 
 # macOS
 .DS_Store
+
+# Python
+__pycache__/
+*.pyc
