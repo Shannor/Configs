@@ -4,6 +4,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_DIR="$SCRIPT_DIR/skills"
 OVERRIDES_DIR="$SCRIPT_DIR/overrides"
+# Junie CLI and Junie in the IDE load this hub directly. Do not also link
+# ~/.junie/skills, or the same skill is discovered twice.
 HUB_DIR="$HOME/.agents/skills"
 
 DRY_RUN=0
@@ -35,8 +37,10 @@ Usage: $(basename "$0") [OPTIONS]
 
 Sync shared skills (ai/skills) to ~/.agents/skills/ (preserving third-party
 skills installed there), then symlink/copy all skills to supported AI agents
-(Claude, Codex, Pi, Copilot CLI, OpenCode, Antigravity). Per-agent overrides in
-ai/overrides/<agent>/skills/<skill> replace the shared skill for that agent.
+(Claude, Codex, Pi, Copilot CLI, OpenCode, Antigravity). Junie CLI and Junie in
+the IDE load that hub directly, so do not also copy skills into ~/.junie/skills.
+Per-agent overrides in ai/overrides/<agent>/skills/<skill> replace the shared
+skill for that agent.
 
 Options:
   -n, --dry-run   Show changes without modifying files

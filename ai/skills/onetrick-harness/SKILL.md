@@ -31,7 +31,7 @@ Follow the deterministic CLI state machine at `~/.local/bin/onetrick-harness` in
      ```
 
 2. **Step 2 — Implement**
-   - **Backend (`oneTrick`)**: Follow `hexagonal-architecture` (plain value domain structs, consumer-defined `Store`/`Gateway` ports, thin HTTP adapters) and `golang-review` (`[]T` over `[]*T`, `O(n)` maps, return results without mutating caller data). Update `openapi.yaml` and generated Go bindings when API contracts change.
+   - **Backend (`oneTrick`)**: Follow `hexagonal-architecture` (plain value domain structs, consumer-defined `Store`/`Gateway` ports, thin HTTP adapters), `use-modern-go` (Modern Go Guidelines CLI for the module's Go version), and `golang-review` (`[]T` over `[]*T`, `O(n)` maps, return results without mutating caller data). Update `openapi.yaml` and generated Go bindings when API contracts change.
    - **UI (`OneTrickUI`)**: Regenerate `~/api/types.gen.ts` if `openapi.yaml` changed, follow [`ui-development`](../ui-development/SKILL.md) (composition, React best practices, `userEvent` + MSW tests, Web Design Guidelines), [`react-typescript-review`](../react-typescript-review/SKILL.md), and [`no-emoji-ui`](../no-emoji-ui/SKILL.md), and add a user-facing entry to `app/data/changelog.ts`.
 
 3. **Step 3 — Deterministic Backend, Contract Sync & UI Gate**

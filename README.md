@@ -31,7 +31,8 @@ Linked into `~/.local/bin/` via `mac/install.sh`:
 
 ## AI agent skills
 
-- `ai/skills/<name>/SKILL.md`: shared skills, used by every agent (Claude, Codex, Pi, Copilot CLI, OpenCode, Antigravity/agy).
+- `ai/skills/<name>/SKILL.md`: shared skills, used by every agent (Claude, Codex, Pi, Copilot CLI, OpenCode, Antigravity/agy). Junie also loads the synced `~/.agents/skills` hub, so these apply in every project.
+- `ai/skills/use-modern-go`: recommend the [Modern Go Guidelines](https://github.com/JetBrains/go-modern-guidelines) CLI before writing or reviewing Go in any project.
 - `ai/overrides/<agent>/skills/<name>/`: optional per-agent replacement of a shared skill (see `ai/overrides/README.md`).
 - `ai/setup-skills.sh [-n|--dry-run] [-f|--force]`: syncs shared skills to `~/.agents/skills` and links/copies them into each agent's skills directory.
 

@@ -6,11 +6,14 @@ description: >
   translated into Go, unnecessary pointer usage and heap escapes (`[]*T` vs `[]T`, `*string`),
   GC allocation churn, and O(n^2) or N+1 complexity traps. Use whenever reviewing Go code,
   auditing Go services/packages, or running `pr-review` on a repository containing `.go` files.
+  For version-specific modern idioms, also follow `use-modern-go`.
 ---
 
 # Idiomatic & Performance-Conscious Go Review Skill
 
 Review Go code with the mindset of an experienced Go systems engineer. Prioritize **idiomatic Go simplicity**, **low Garbage Collector (GC) pressure through value semantics**, and **linear algorithmic scaling** over patterns imported from Java or TypeScript.
+
+Before reviewing or recommending Go style, follow **`use-modern-go`** (`../use-modern-go/SKILL.md`). Query the Modern Go Guidelines CLI for the module's Go version and treat its guidelines as authoritative for version-specific idioms. This skill still owns pointer, GC, and complexity review; a modern idiom must not reintroduce `[]*T`, hidden mutation, or `O(n^2)` work.
 
 ---
 

@@ -50,7 +50,7 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
 2. **Implement & Test**:
    - Check the repository's `AGENTS.md` first, and apply relevant architecture/language skills:
      - **Backend / Service changes**: Follow the **`hexagonal-architecture`** skill (`../hexagonal-architecture/SKILL.md`) for Ports & Adapters boundaries, service-owned orchestration, plain value domain models, consumer-defined driven ports, and Boy-Scout migration rules.
-     - **Go (`.go`) changes**: Follow the **`golang-review`** skill (`../golang-review/SKILL.md`) for idiomatic Go, pointer/GC discipline, and `O(n)` collection patterns.
+     - **Go (`.go`) changes**: Follow the **`use-modern-go`** skill (`../use-modern-go/SKILL.md`) and query the Modern Go Guidelines CLI before editing, then follow **`golang-review`** (`../golang-review/SKILL.md`) for pointer/GC discipline and `O(n)` collection patterns.
    - Make the required code changes inside the worktree directory.
    - Add or update unit/component/adapter tests covering the acceptance criteria.
 3. **Add Changes to the Changelog (`app/data/changelog.ts`, UI repos)**:
