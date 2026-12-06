@@ -29,12 +29,34 @@ WORKTREE_ROOT = Path("/tmp/pr-auto-review-worktrees")
 YOUTRACK_BIN = "/opt/homebrew/bin/youtrack"
 JIRA_BIN = "/opt/homebrew/bin/jira"
 
+REVIEW_PASSES = (
+    (
+        "Correctness and safety",
+        "Trace the changed behavior against the ticket's acceptance criteria. Prioritize regressions, "
+        "authorization and tenant isolation, data integrity, partial failures, retries, and compatibility "
+        "for existing callers and data.",
+    ),
+    (
+        "Architecture and performance",
+        "Focus on API contracts, service and module boundaries, project conventions, and concrete "
+        "performance costs such as N+1 I/O, unbounded scans, or production bundle growth. "
+        "Use the applicable Go, React/TypeScript, and hexagonal architecture skills for these checks.",
+    ),
+    (
+        "Fix verification and test coverage",
+        "Recheck previously reported blockers on this head. Inspect changes since the last reviewed "
+        "head when available and check whether the tests would catch the original failure and any "
+        "regression introduced by its fix. Review the full PR when the previous head is unavailable or unchanged. "
+        "Call out missing coverage for concrete failure cases that matter.",
+    ),
+)
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "projects_dir": str(Path.home() / "Documents" / "projects"),
     "skip_drafts": False,
     "skip_self": False,
     "rereview_on_new_commit": True,
-    "max_reviews_per_pr": 3,
+    "max_reviews_per_pr": len(REVIEW_PASSES),
     "exclude_repos": [],
     "print_timeout": "25m",
     "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
@@ -144,7 +166,7 @@ def load_state() -> dict[str, Any]:
     with STATE_FILE.open("r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict) or not isinstance(data.get("prs"), dict):
-        return {"prs": {}}
+        raise ValueError(f"Invalid review state in {STATE_FILE}")
     return data
 
 
@@ -275,17 +297,21 @@ def get_current_user_login(platform: str) -> str:
 
 def get_review_count(entry: dict[str, Any]) -> int:
     if "review_count" in entry:
-        return int(entry["review_count"] or 0)
+        return max(0, int(entry["review_count"] or 0))
     return 1 if entry.get("status") == "reviewed" else 0
 
 
-def is_blocking_only_pass(entry: dict[str, Any] | None, config: dict[str, Any]) -> bool:
-    if not entry:
-        return False
-    max_reviews = config.get("max_reviews_per_pr", 3)
-    if isinstance(max_reviews, int) and not isinstance(max_reviews, bool) and max_reviews > 0:
-        return get_review_count(entry) >= max_reviews
-    return False
+def last_reviewed_head(entry: dict[str, Any]) -> str:
+    if entry.get("status") == "seeded":
+        return entry.get("last_reviewed_head") or ""
+    return entry.get("head_sha") or ""
+
+
+def review_limit(config: dict[str, Any]) -> int:
+    configured_limit = config.get("max_reviews_per_pr")
+    if type(configured_limit) is int and configured_limit > 0:
+        return min(configured_limit, len(REVIEW_PASSES))
+    return len(REVIEW_PASSES)
 
 
 def should_skip_pr(
@@ -293,20 +319,24 @@ def should_skip_pr(
     state: dict[str, Any],
     config: dict[str, Any],
     gh_user: str,
+    targeted: bool = False,
 ) -> tuple[bool, str]:
+    entry = state["prs"].get(pr.state_key) or {}
+    review_count = get_review_count(entry)
+    if review_count >= review_limit(config):
+        return True, "review-limit"
+    if targeted:
+        return False, REVIEW_PASSES[review_count][0]
     if config.get("skip_drafts") and pr.is_draft:
         return True, "draft"
     if config.get("skip_self") and gh_user and pr.author_login == gh_user:
         return True, "self-authored"
-    entry = state["prs"].get(pr.state_key)
     if entry:
         if not config.get("rereview_on_new_commit", True):
             return True, "already-reviewed"
         if entry.get("head_sha") == pr.head_sha:
             return True, "head-unchanged"
-        if is_blocking_only_pass(entry, config):
-            return False, "pending-blocking-only"
-    return False, "pending"
+    return False, REVIEW_PASSES[review_count][0]
 
 
 def fetch_existing_comments_text(pr: PullRequest) -> str:
@@ -590,19 +620,14 @@ def build_review_prompt(
     existing_comments: str,
     ticket_context: str,
     diff_stat: str,
-    blocking_only: bool = False,
-    prev_review_count: int = 0,
+    review_count: int,
+    previous_head: str,
 ) -> str:
-    mode_section = ""
-    if blocking_only:
-        mode_section = f"""
-## Review Mode: Blocking Bugs Only ({prev_review_count} reviews already posted)
-- This PR has already received {prev_review_count} automated review passes.
-- Only flag genuine **Blocking** bugs (correctness bugs, regressions, data loss, crashes, security/authz gaps, or broken contract assumptions).
-- Let all **Suggestion** and **Nit** items go — do NOT include `Suggestion` or `Nit` entries in `inline_comments`.
-- If there are no `Blocking` bugs, return `inline_comments: []` and set `recommended_verdict` to `"Approve"` (only use `"Request changes"` when a genuine `Blocking` bug remains).
-"""
-    return f"""Perform a thorough, high-signal code review of this Pull Request in the current workspace.
+    focus, instructions = REVIEW_PASSES[review_count]
+    return f"""Perform a focused code review of this Pull Request in the current workspace.
+
+## Review Pass {review_count + 1}: {focus}
+{instructions}
 
 ## PR Details
 - Platform: {pr.repo.platform}
@@ -612,6 +637,7 @@ def build_review_prompt(
 - Branch: {pr.source_branch} -> {pr.dest_branch}
 - Base commit: {base_sha}
 - Head commit: {head_sha}
+- Last reviewed head: {previous_head or "(unknown)"}
 - URL: {pr.url}
 
 ## PR Description
@@ -625,18 +651,19 @@ def build_review_prompt(
 
 ## Existing PR Comments (do NOT duplicate issues already raised here)
 {existing_comments}
-{mode_section}
+
 ## Instructions
 1. Perform a **static code & diff review only** — do NOT run test suites, builds, emulators, or `go test`/`go vet`/`npm` commands. Inspect the PR diff via `git diff {base_sha}..HEAD` (file-by-file if large) and surrounding code via `read_file` (which includes exact 1-indexed line numbers on `HEAD`) or `git grep` / `rg`.
 2. Check repository conventions (`CLAUDE.md`, `AGENTS.md`, `.agents/skills/`) if present in the repo.
-3. Read and apply relevant skills in `~/.agents/skills/` based on what changed:
+3. Use the parts of the relevant skills in `~/.agents/skills/` that support this pass:
    - `~/.agents/skills/hexagonal-architecture/SKILL.md` for backend services/handlers/repositories
    - `~/.agents/skills/golang-review/SKILL.md` when `.go` files changed
    - `~/.agents/skills/react-typescript-review/SKILL.md` when `.ts`/`.tsx` files changed
-4. Evaluate correctness/bugs/edge cases, performance/complexity/memory, architecture & conventions, security/authz, test coverage, and ticket alignment. Before flagging missing logic, partial wiring, or big-picture omissions, check the linked, parent/sibling, and unresolved in-play tickets above to verify whether that work belongs to another follow-up ticket. If it is covered by another ticket in play, do not ask to implement that follow-up ticket here—instead verify this PR leaves a safe intermediate state and compatible contract, and note the follow-up ticket ID if helpful.
-5. Focus on real issues and high-signal feedback; avoid noisy nitpicks unless clearly helpful.
-6. Every inline comment MUST anchor to an exact 1-indexed line number inside the diff hunk (`RIGHT` = line number on `HEAD`, `LEFT` = deleted line number on `{base_sha}`).
-7. Do NOT attempt to post comments or modify files — return ONLY the structured JSON matching the schema.
+4. Spend most of the review on this pass's focus. On every pass scan the changed entry points and risky paths for clear blockers, including regressions, authorization failures, data loss, and broken contracts. Only raise out-of-focus findings when they are blocking.
+5. Check the linked and in-play tickets before flagging missing logic or partial wiring. For work assigned to another ticket, verify that this PR leaves a safe intermediate state and compatible contracts.
+6. Verify prior findings against this head. If a reported blocker persists, mention its current status in the overview without reposting the same inline comment. Use the previous head to inspect revisions when that commit is available. Anchor all new inline findings to the full PR diff (`RIGHT` = exact 1-indexed line on `HEAD`, `LEFT` = deleted line on `{base_sha}`).
+7. Scope the overview to this pass. Use `Request changes` for a concrete current blocker and describe it in the overview if there is no suitable new inline anchor. Use `Comment only` for new nonblocking findings, or return `Approve` with an empty `inline_comments` array if there is no actionable feedback. The runner treats that empty result as a completed pass without a posted review.
+8. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.
 """
 
 
@@ -689,10 +716,12 @@ def format_summary_body(
     overview: str,
     recommended_verdict: str,
     fallback_notes: list[str],
+    focus: str,
 ) -> str:
     lines = [
         "**Automated PR Review** (`Gemini 4 Carbon · High`)",
         "",
+        f"**Review focus:** {focus}",
         f"**Recommended Verdict:** {recommended_verdict}",
         "",
         overview.strip(),
@@ -711,6 +740,7 @@ def post_github_review(
     head_sha: str,
     review: dict[str, Any],
     hunks: dict[str, dict[str, set[int]]],
+    focus: str,
 ) -> tuple[int, int]:
     inline_payload: list[dict[str, Any]] = []
     fallback_notes: list[str] = []
@@ -725,7 +755,7 @@ def post_github_review(
         else:
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
 
-    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes)
+    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus)
     nwo_res = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=pr.repo.path)
     if nwo_res.returncode != 0:
         raise RuntimeError(f"gh repo view failed: {nwo_res.stderr.strip()}")
@@ -750,7 +780,7 @@ def post_github_review(
         log(f"WARN: bundled GitHub review failed ({api_res.stderr.strip()}); folding inline comments into summary")
         for item in inline_payload:
             fallback_notes.append(f"- `{item['path']}:{item['line']}` — {item['body']}")
-        summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes)
+        summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus)
 
     rev_res = run_cmd(
         ["gh", "pr", "review", pr.pr_id, "--comment", "--body-file", "-"],
@@ -767,6 +797,7 @@ def post_bitbucket_review(
     pr: PullRequest,
     review: dict[str, Any],
     hunks: dict[str, dict[str, set[int]]],
+    focus: str,
 ) -> tuple[int, int]:
     posted_inline = 0
     fallback_notes: list[str] = []
@@ -808,7 +839,7 @@ def post_bitbucket_review(
             log(f"WARN: bb inline comment failed on {path}:{line}: {res.stderr.strip()}")
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
 
-    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes)
+    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus)
     sum_res = run_cmd(
         [
             "bb",
@@ -830,23 +861,14 @@ def post_bitbucket_review(
     return posted_inline, len(fallback_notes)
 
 
-def filter_blocking_review(review: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    blocking_comments = [
-        c for c in (review.get("inline_comments") or [])
-        if c.get("severity") == "Blocking"
-    ]
-    has_blocking = bool(blocking_comments) or review.get("recommended_verdict") == "Request changes"
-    filtered = dict(review)
-    filtered["inline_comments"] = blocking_comments
-    return filtered, has_blocking
-
-
 def review_single_pr(
     pr: PullRequest,
     config: dict[str, Any],
-    blocking_only: bool = False,
-    prev_review_count: int = 0,
-) -> tuple[bool, int, int, str]:
+    state: dict[str, Any],
+) -> None:
+    previous = state["prs"].get(pr.state_key) or {}
+    review_count = get_review_count(previous)
+    focus, _ = REVIEW_PASSES[review_count]
     git_ssh_env = build_git_ssh_env(config)
     wt_path, base_sha, head_sha = prepare_worktree(pr, git_ssh_env=git_ssh_env)
     try:
@@ -854,7 +876,6 @@ def review_single_pr(
         diff_stat = stat_res.stdout.strip() or "(no diff)"
         existing_comments = fetch_existing_comments_text(pr)
         ticket_context = fetch_linked_ticket_context(pr)
-        hunks = collect_diff_hunk_lines(wt_path, base_sha)
         prompt = build_review_prompt(
             pr,
             base_sha,
@@ -862,21 +883,39 @@ def review_single_pr(
             existing_comments,
             ticket_context,
             diff_stat,
-            blocking_only=blocking_only,
-            prev_review_count=prev_review_count,
+            review_count=review_count,
+            previous_head=last_reviewed_head(previous),
         )
         review = run_agy_review(prompt, wt_path, str(config.get("print_timeout", "25m")))
+        verdict = review["recommended_verdict"]
+        has_findings = bool(review["inline_comments"]) or verdict == "Request changes"
+        entry = {
+            "head_sha": head_sha,
+            "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "status": "review_complete" if has_findings else "checked_no_findings",
+            "review_count": review_count + 1,
+            "review_focus": focus,
+            "verdict": verdict,
+            "title": pr.title,
+        }
+        # Record the completed model run before publishing, which can fail partway.
+        state["prs"][pr.state_key] = entry
+        save_state(state)
+        if not has_findings:
+            log(f"Completed review {review_count + 1} on {pr.state_key} ({focus}): no findings to post.")
+            return
 
-        if blocking_only:
-            review, has_blocking = filter_blocking_review(review)
-            if not has_blocking:
-                return False, 0, 0, review["recommended_verdict"]
-
+        hunks = collect_diff_hunk_lines(wt_path, base_sha)
         if pr.repo.platform == "github":
-            posted_inline, folded = post_github_review(pr, head_sha, review, hunks)
+            posted_inline, folded = post_github_review(pr, head_sha, review, hunks, focus)
         else:
-            posted_inline, folded = post_bitbucket_review(pr, review, hunks)
-        return True, posted_inline, folded, review["recommended_verdict"]
+            posted_inline, folded = post_bitbucket_review(pr, review, hunks, focus)
+        entry.update(status="reviewed", inline_count=posted_inline, folded_count=folded)
+        save_state(state)
+        log(
+            f"Posted review {review_count + 1} on {pr.state_key} ({focus}): "
+            f"verdict={verdict}, inline={posted_inline}, folded={folded}"
+        )
     finally:
         cleanup_worktree(pr.repo.path, wt_path)
 
@@ -912,6 +951,7 @@ def cmd_seed(config: dict[str, Any], state: dict[str, Any]) -> int:
             "reviewed_at": now,
             "status": "seeded",
             "review_count": get_review_count(prev_entry),
+            "last_reviewed_head": last_reviewed_head(prev_entry),
             "title": pr.title,
         }
     save_state(state)
@@ -920,90 +960,52 @@ def cmd_seed(config: dict[str, Any], state: dict[str, Any]) -> int:
 
 
 def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, Any]) -> int:
-    if args.repo or args.pr:
+    targeted = bool(args.repo or args.pr)
+    gh_user = ""
+    if targeted:
         if not (args.repo and args.pr):
             log("ERROR: --repo and --pr must be provided together.")
             return 2
-        prs = [p for p in collect_all_prs(config) if p.repo.name == args.repo and p.pr_id == str(args.pr)]
-        if not prs:
+        candidates = [p for p in collect_all_prs(config) if p.repo.name == args.repo and p.pr_id == str(args.pr)]
+        if not candidates:
             log(f"ERROR: open PR #{args.pr} not found in repo {args.repo}")
             return 1
-        targets = prs
     else:
         gh_user = get_current_user_login("github") if config.get("skip_self") else ""
-        targets = []
-        for pr in collect_all_prs(config):
-            skip, _ = should_skip_pr(pr, state, config, gh_user)
-            if not skip:
-                targets.append(pr)
-
-    if not targets:
-        log("No new or updated PRs to review.")
-        return 0
+        candidates = collect_all_prs(config)
 
     failures = 0
-    for pr in targets:
-        prev_entry = state["prs"].get(pr.state_key) or {}
-        prev_count = get_review_count(prev_entry)
-        blocking_only = is_blocking_only_pass(prev_entry, config)
-        next_review_count = prev_count + 1
-        mode_label = "blocking-only" if blocking_only else f"pass {next_review_count}"
+    eligible = 0
+    for pr in candidates:
+        skip, reason = should_skip_pr(pr, state, config, gh_user, targeted=targeted)
+        if skip:
+            if targeted:
+                log(f"Skipping {pr.state_key}: automated review limit reached.")
+            continue
+        eligible += 1
         if args.dry_run:
-            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}, {mode_label}): {pr.title}")
+            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}, {reason}): {pr.title}")
             continue
 
-        log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}, {mode_label}): {pr.title}")
+        log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}, {reason}): {pr.title}")
         try:
-            posted, posted_inline, folded, verdict = review_single_pr(
-                pr,
-                config,
-                blocking_only=blocking_only,
-                prev_review_count=prev_count,
-            )
-            if posted:
-                state["prs"][pr.state_key] = {
-                    "head_sha": pr.head_sha,
-                    "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "status": "reviewed",
-                    "review_count": next_review_count,
-                    "verdict": verdict,
-                    "inline_count": posted_inline,
-                    "folded_count": folded,
-                    "title": pr.title,
-                }
-                save_state(state)
-                log(
-                    f"Posted review on {pr.state_key}: pass={next_review_count}, "
-                    f"verdict={verdict}, inline={posted_inline}, folded={folded}"
-                )
-            else:
-                state["prs"][pr.state_key] = {
-                    "head_sha": pr.head_sha,
-                    "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "status": "checked_no_blocking",
-                    "review_count": prev_count,
-                    "verdict": verdict,
-                    "title": pr.title,
-                }
-                save_state(state)
-                log(
-                    f"Checked {pr.state_key} (blocking-only after {prev_count} reviews): "
-                    "no blocking bugs found; letting nits go."
-                )
+            review_single_pr(pr, config, state)
         except Exception as exc:
             failures += 1
             log(f"ERROR reviewing {pr.state_key}: {exc}")
 
+    if not eligible and not targeted:
+        log("No new or updated PRs eligible for automated review.")
     return 1 if failures else 0
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Auto-review GitHub and Bitbucket PRs with agy.")
     parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without running agy.")
-    parser.add_argument("--list", action="store_true", help="Show all open PRs and their review state.")
+    parser.add_argument("--list", action="store_true", help="Show the next review focus or skip reason for every open PR.")
     parser.add_argument("--seed", action="store_true", help="Mark all currently-open PRs as seen without reviewing.")
     parser.add_argument("--repo", help="Target repository directory name (requires --pr).")
-    parser.add_argument("--pr", help="Target PR ID/number to review immediately (requires --repo).")
+    parser.add_argument("--pr", help="Target PR ID/number for the next available pass (requires --repo).")
     return parser.parse_args()
 
 

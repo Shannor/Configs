@@ -1,6 +1,18 @@
 # Background PR Auto-Review (`launchd`)
 
-Polls main GitHub (`gh`) and Bitbucket (`bb`) repositories in `~/Documents/projects` every 5 minutes, checks out new or updated PRs in an isolated detached worktree, runs `agy` with `Gemini 4 Carbon (High)` using [`ai/pr-auto-review-settings.json`](../../ai/pr-auto-review-settings.json), and posts inline + summary `COMMENT` reviews back to the PR. After `max_reviews_per_pr` (default `3`) reviews on a PR, subsequent pushes still run in blocking-only mode—posting only if a `Blocking` bug is found and letting suggestions/nits go.
+Polls main GitHub (`gh`) and Bitbucket (`bb`) repositories in `~/Documents/projects` every 5 minutes. It checks out new or updated PRs in an isolated detached worktree and runs `agy` with [the review settings](../../ai/pr-auto-review-settings.json) to post findings as inline and summary comments.
+
+## Review Passes
+
+| Pass | Focus |
+| --- | --- |
+| 1 | Correctness and safety, including ticket acceptance criteria, authorization, data integrity, and backward compatibility |
+| 2 | Architecture and performance, using the relevant Go, React/TypeScript, and hexagonal architecture skills |
+| 3 | Fix verification and test coverage, including rechecking prior blockers and inspecting changes since the last reviewed commit |
+
+Every pass checks for clear blockers. Each completed pass uses one of the PR's three slots, including when there are no findings to post or when publishing fails. Existing review counts carry forward, and failed model runs can retry the same pass.
+
+Scheduled runs advance on new PR commits. A targeted run can use a remaining slot on the current commit. After the limit is reached, both scheduled and targeted runs skip the PR. Set `max_reviews_per_pr` to `1` or `2` to use fewer passes.
 
 ## Setup Steps (New Machine)
 
@@ -33,7 +45,7 @@ pr-auto-review --list
 # Preview what would be reviewed next without running agy
 pr-auto-review --dry-run
 
-# Force an immediate review on one PR
+# Run the next available pass on one PR
 pr-auto-review --repo backend --pr 447
 
 # Reload after editing the plist

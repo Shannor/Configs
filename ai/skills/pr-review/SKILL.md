@@ -13,6 +13,8 @@ description: >
 
 Perform a structured, high-signal code review on an existing Pull Request across Bitbucket (`bb`) or GitHub (`gh`), curate the findings interactively with the user, and post inline comments, summary feedback, and review status (`approve` / `request-changes` / `comment`).
 
+When a PR has comments from `pr-auto-review`, read them as findings from individual focused passes. Verify earlier blockers against the current PR head, avoid duplicate comments, and cover all applicable review dimensions before recommending a verdict. Requested manual reviews are independent of the automated runner's three-pass limit.
+
 ---
 
 ## Core Philosophy

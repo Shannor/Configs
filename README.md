@@ -19,11 +19,11 @@ Linked into `~/.local/bin/` via `mac/install.sh`:
   - `clean-servers --all` (or `-y`) — stop all running dev servers immediately
   - `clean-servers --stale -y` — stop all worktree / `~/.air` / orphaned dev servers, keeping `main` checkouts running
   - `clean-servers --older-than 4h -y` — stop dev servers running longer than 4 hours
-- `pr-auto-review`: polls GitHub (`gh`) and Bitbucket (`bb`) repos under `~/Documents/projects` every 5 minutes (via `mac/launchd/com.shannortrotty.pr-auto-review.plist`; see [setup steps](mac/launchd/README.md)) and runs `agy` with `ai/pr-auto-review-settings.json` (`Gemini 4 Carbon (High)`) to post inline and summary `COMMENT` reviews.
-  - `pr-auto-review --list` — list all discovered open PRs and tracked review state
-  - `pr-auto-review --dry-run` — show pending PRs without running `agy`
+- `pr-auto-review` polls GitHub and Bitbucket PRs every 5 minutes and uses up to three focused review passes per PR. [Setup and reviewer focuses](mac/launchd/README.md)
+  - `pr-auto-review --list` — show open PRs with the next review focus or skip reason
+  - `pr-auto-review --dry-run` — show which pass would run without calling `agy`
   - `pr-auto-review --seed` — mark all currently-open PRs as seen without reviewing
-  - `pr-auto-review --repo <name> --pr <id>` — review a specific PR immediately
+  - `pr-auto-review --repo <name> --pr <id>` — run the next available pass on a specific PR
 - `eventx-ui-harness`: deterministic state-machine CLI for EventX Webapp (`webapp`, Jira `EX-*`, Bitbucket `bb`) enforcing worktree isolation, Jira in-play context, typecheck/lint/unit tests + UI hygiene scans, tethered Vite preview, headless Chrome console/network/screenshot verification, and a git-fingerprint-locked `gate` before `handoff`.
   - `eventx-ui-harness preflight` -> `check` -> `browser --route /...` -> `gate` -> `handoff`
 - `onetrick-harness`: deterministic full-stack CLI for OneTrick (`oneTrick` Go + `OneTrickUI`, YouTrack `OT-*`, GitHub `gh`) enforcing worktree isolation, YouTrack linked/in-play ticket lookup, `go vet`/`go test -race`, OpenAPI contract sync, UI typecheck/tests/changelog/hygiene, tethered preview servers, headless Chrome `/action/dev-login` verification, and fingerprint-locked `gate` before `handoff`.
