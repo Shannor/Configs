@@ -1,0 +1,181 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #211a2e;
+  background: #fcfbfd;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  min-height: 320px;
+  height: 100dvh;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px clamp(16px, 3vw, 32px);
+  border-bottom: 1px solid #ebe7f0;
+  background: #fff;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(17px, 3vw, 22px);
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  overflow-wrap: anywhere;
+}
+
+.downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+button {
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+button:focus-visible {
+  outline: 2px solid #7950d5;
+  outline-offset: 2px;
+}
+
+header button {
+  padding: 8px 13px;
+  border: 1px solid #ded2f5;
+  border-radius: 8px;
+  background: #f7f2ff;
+  color: #542aa1;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+header button:hover:enabled,
+.zoom-controls button:hover:enabled {
+  background: #f0e8fd;
+}
+
+[role='alert'] {
+  margin: 0;
+  padding: 8px 16px;
+  background: #fff1ee;
+  color: #8b2e1a;
+}
+
+.canvas {
+  position: relative;
+  grid-row: 3;
+  min-width: 0;
+}
+
+.react-flow__node-default {
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  width: 180px;
+  min-height: 62px;
+  padding: 12px 14px;
+  border: 1px solid #ded6ea;
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 3px 8px rgb(38 20 62 / 7%);
+  color: #211a2e;
+  font-size: 15px;
+  font-weight: 680;
+  overflow-wrap: anywhere;
+}
+
+.react-flow__node-default.selected,
+.react-flow__node-default:focus-visible {
+  outline: 2px solid #7950d5;
+  outline-offset: 3px;
+}
+
+.react-flow__handle {
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border: 1.5px solid #7950d5;
+  background: #fff;
+}
+
+.react-flow__edge-path {
+  stroke: #7950d5;
+  stroke-width: 1.6px;
+  stroke-dasharray: 5 3;
+}
+
+.react-flow__edge-text {
+  fill: #542aa1;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.react-flow__edge-textbg {
+  fill: #fcfbfd;
+}
+
+.zoom-controls,
+.react-flow__minimap {
+  overflow: hidden;
+  border: 1px solid #e5dced;
+  border-radius: 10px;
+  background: #fff;
+}
+
+.zoom-controls {
+  display: flex;
+  align-items: center;
+  padding: 3px;
+  overflow: visible;
+}
+
+.zoom-controls button {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+
+.zoom-controls button:last-child {
+  margin-left: 4px;
+  border-left: 1px solid #ebe7f0;
+  font-size: 13px;
+}
+
+.zoom-controls span {
+  min-width: 4ch;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: #544965;
+}
+
+.react-flow__minimap svg {
+  display: block;
+}
+
+@media (max-width: 540px) {
+  .react-flow__minimap {
+    display: none;
+  }
+}

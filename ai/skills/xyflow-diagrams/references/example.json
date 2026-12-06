@@ -1,0 +1,15 @@
+{
+  "title": "Document publishing workflow",
+  "direction": "LR",
+  "nodes": [
+    { "id": "draft", "label": "Draft document", "x": 0, "y": 100 },
+    { "id": "review", "label": "Review", "x": 280, "y": 100 },
+    { "id": "publish", "label": "Publish", "x": 560, "y": 0 },
+    { "id": "revise", "label": "Revise draft", "x": 560, "y": 200 }
+  ],
+  "edges": [
+    { "id": "submit", "source": "draft", "target": "review" },
+    { "id": "approve", "source": "review", "target": "publish", "label": "Approved" },
+    { "id": "request-changes", "source": "review", "target": "revise", "label": "Changes requested" }
+  ]
+}
