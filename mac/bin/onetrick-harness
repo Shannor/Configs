@@ -13,6 +13,7 @@ CONFIGS_REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CONFIGS_REPO / "mac" / "lib"))
 
 import harness_core as hc  # noqa: E402
+import onetrick_firestore as firestore  # noqa: E402
 
 OT_RE = re.compile(r"\b(OT-\d+)\b", re.IGNORECASE)
 DEFAULT_BACKEND_CANDIDATES = (
@@ -403,8 +404,20 @@ def ensure_backend_preview(backend_repo: Path, state: dict[str, Any], backend_po
             return url
         raise RuntimeError("Stop the harness-managed backend with preview --stop before switching ports.")
 
+    firestore_config = state.get("firestore")
     if hc.is_http_ready(f"{url}/openapi"):
+        if firestore_config:
+            raise RuntimeError(f"Backend port {backend_port} is in use. Choose a free --backend-port for the Firestore preview.")
         return url
+
+    env = {"PORT": str(backend_port)}
+    if firestore_config:
+        env.update(firestore.backend_env(firestore_config))
+        if firestore_config["source"] == "fixture":
+            env.update({
+                "D2_API_KEY": "local-preview", "D2_CLIENT_ID": "local-preview", "D2_CLIENT_SECRET": "local-preview",
+                "ENVIRONMENT": "dev",
+            })
 
     log_path = Path(f"/tmp/onetrick-backend-{backend_port}-dev.log")
     proc_info = hc.start_tethered_process(
@@ -413,7 +426,7 @@ def ensure_backend_preview(backend_repo: Path, state: dict[str, Any], backend_po
         log_path=log_path,
         health_url=f"{url}/openapi",
         timeout_secs=45,
-        extra_env={"PORT": str(backend_port)},
+        extra_env=env,
     )
     preview.update(
         {
@@ -427,11 +440,27 @@ def ensure_backend_preview(backend_repo: Path, state: dict[str, Any], backend_po
     return url
 
 
-def resolve_preview_backend(args: argparse.Namespace, repos: dict[str, Path], state: dict[str, Any]) -> str | None:
+def resolve_preview_backend(
+    args: argparse.Namespace, repos: dict[str, Path], state: dict[str, Any], state_path: Path
+) -> str | None:
+    if (args.firestore or args.firestore_export or args.emulator_port) and not args.start_backend:
+        raise RuntimeError("Firestore preview flags require --start-backend and backend or fullstack scope.")
+    if (args.firestore_export or args.emulator_port) and not args.firestore:
+        raise RuntimeError("--firestore-export and --emulator-port require --firestore.")
     if args.start_backend:
         if "backend" not in repos:
             raise RuntimeError("--start-backend requires backend or fullstack scope.")
-        return ensure_backend_preview(repos["backend"], state, args.backend_port or 8080)
+        port = args.backend_port or 8080
+        if args.firestore:
+            if not state.get("firestore") and hc.is_http_ready(f"http://localhost:{port}/openapi"):
+                raise RuntimeError(f"Backend port {port} is in use. Choose a free --backend-port for the Firestore preview.")
+            export_path = Path(args.firestore_export).expanduser().resolve() if args.firestore_export else None
+            state["firestore"] = firestore.prepare(
+                args.firestore, args.emulator_port if args.emulator_port is not None else 8081,
+                export_path, state.get("firestore"),
+            )
+            hc.save_state(state_path, state)
+        return ensure_backend_preview(repos["backend"], state, port)
     if args.backend_port is not None:
         url = f"http://localhost:{args.backend_port}"
         if not hc.is_http_ready(f"{url}/openapi"):
@@ -462,18 +491,27 @@ def cmd_preview(args: argparse.Namespace) -> int:
         preview = state.get("preview") or {}
         stopped_ui = hc.stop_process(preview.get("ui_pid"))
         stopped_backend = hc.stop_process(preview.get("backend_pid"))
+        firestore_config = state.get("firestore") or {}
+        stopped_emulator = firestore.stop_emulator(firestore_config.get("container"))
+        state.pop("firestore", None)
         state["preview"] = {}
         hc.save_state(state_path, state)
-        emit({"stopped_ui": stopped_ui, "stopped_backend": stopped_backend}, args.json)
+        emit({"stopped_ui": stopped_ui, "stopped_backend": stopped_backend, "stopped_emulator": stopped_emulator}, args.json)
         return 0
 
-    backend_url = resolve_preview_backend(args, repos, state)
+    backend_url = resolve_preview_backend(args, repos, state, state_path)
     hc.save_state(state_path, state)
 
     demo_urls: list[str] = []
+    public_urls: list[str] = []
+    firestore_config = state.get("firestore")
     if "ui" in repos:
         preview = ensure_ui_preview(repos["ui"], state, args.port, backend_url)
-        demo_urls = build_demo_urls(preview["ui_url"], args.user_id, args.character_id, args.route or [])
+        if firestore_config and firestore_config["source"] == "fixture" and not args.route:
+            fixture_url = preview["ui_url"] + firestore.SESSION_ROUTE
+            public_urls = [fixture_url, f"{fixture_url}/loadouts"]
+        else:
+            demo_urls = build_demo_urls(preview["ui_url"], args.user_id, args.character_id, args.route or [])
 
     hc.save_state(state_path, state)
     emit(
@@ -484,6 +522,8 @@ def cmd_preview(args: argparse.Namespace) -> int:
             "backend_url": backend_url,
             "preview": state.get("preview") or {},
             "demo_urls": demo_urls,
+            "public_urls": public_urls,
+            "firestore": firestore_config,
         },
         args.json,
     )
@@ -542,7 +582,7 @@ def cmd_browser(args: argparse.Namespace) -> int:
     fp = hc.combined_fingerprint(repos)
     state_path = hc.state_file_for("onetrick", repos)
     state = hc.load_state(state_path)
-    backend_url = resolve_preview_backend(args, repos, state)
+    backend_url = resolve_preview_backend(args, repos, state, state_path)
     hc.save_state(state_path, state)
 
     preview = ensure_ui_preview(repos["ui"], state, args.port, backend_url)
@@ -599,6 +639,7 @@ def cmd_browser(args: argparse.Namespace) -> int:
         "scope": scope,
         "preview_url": preview["ui_url"],
         "backend_url": backend_url,
+        "firestore": state.get("firestore"),
         "demo_urls": demo_urls,
         "screenshot_dir": str(screenshot_dir),
         "auth": auth_result,
@@ -763,6 +804,14 @@ def add_common_repo_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true")
 
 
+def add_preview_backend_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--backend-port", type=int, help="Point the UI at a local backend port. Defaults to 8080 with --start-backend.")
+    parser.add_argument("--start-backend", action="store_true", help="Also start tethered Go backend if needed.")
+    parser.add_argument("--firestore", choices=("fixture", "clone"), help="Use the seeded demo project or local production clone.")
+    parser.add_argument("--emulator-port", type=int, help="Firestore emulator port, default 8081.")
+    parser.add_argument("--firestore-export", help="Local .overall_export_metadata file to import into a fresh clone emulator.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Deterministic full-stack harness for OneTrick (UI + Backend).")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -782,8 +831,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev = sub.add_parser("preview", help="Start or stop tethered Backend/UI preview servers and print dev-login URLs.")
     add_common_repo_args(p_prev)
     p_prev.add_argument("--port", type=int, help="UI dev port override.")
-    p_prev.add_argument("--backend-port", type=int, help="Point the UI at a local backend port. Defaults to 8080 with --start-backend.")
-    p_prev.add_argument("--start-backend", action="store_true", help="Also start tethered Go backend if not running.")
+    add_preview_backend_args(p_prev)
     p_prev.add_argument("--user-id", default=DEFAULT_DEMO_USER_ID)
     p_prev.add_argument("--character-id", default=DEFAULT_DEMO_CHAR_ID)
     p_prev.add_argument("--route", action="append", help="Route(s) to generate /action/dev-login URLs for.")
@@ -799,8 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_brw.add_argument("--allow-console-error", action="append", metavar="PREFIX",
                        help="Report a known console message separately by exact prefix (repeatable).")
     p_brw.add_argument("--port", type=int)
-    p_brw.add_argument("--backend-port", type=int, help="Point the UI at a local backend port. Defaults to 8080 with --start-backend.")
-    p_brw.add_argument("--start-backend", action="store_true")
+    add_preview_backend_args(p_brw)
     p_brw.add_argument("--user-id", default=DEFAULT_DEMO_USER_ID)
     p_brw.add_argument("--character-id", default=DEFAULT_DEMO_CHAR_ID)
     p_brw.add_argument("--perf", action="store_true", help="Run Fast 3G DevTools MCP performance trace.")

@@ -15,6 +15,7 @@ CONFIGS_REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CONFIGS_REPO / "mac" / "lib"))
 
 import harness_core as hc  # noqa: E402
+import onetrick_firestore as firestore  # noqa: E402
 
 
 def load_cli_module(name: str, rel_path: str):
@@ -229,6 +230,40 @@ class OneTrickHarnessTests(unittest.TestCase):
             url = onetrick.ensure_backend_preview(Path("/fake/backend"), {}, 18087)
         self.assertEqual(url, "http://localhost:18087")
         self.assertEqual(start.call_args.kwargs["extra_env"], {"PORT": "18087"})
+
+    def test_firestore_fixture_seeds_only_the_demo_project(self) -> None:
+        with patch.object(firestore, "request_json", return_value={}) as request:
+            result = firestore.prepare("fixture", 18091, None, None)
+
+        self.assertEqual(result["host"], "127.0.0.1:18091")
+        self.assertIsNone(result["container"])
+        self.assertEqual(firestore.backend_env(result)["GCP_PROJECT_ID"], "demo-onetrick-ot42")
+        commit_url, batch = request.call_args.args
+        self.assertIn("/projects/demo-onetrick-ot42/", commit_url)
+        paths = [write["update"]["name"].split("/documents/")[1] for write in batch["writes"]]
+        self.assertEqual(len(paths), 9)
+        self.assertIn("users/user-owner", paths)
+        self.assertIn("sessions/ot42-preview", paths)
+
+    def test_firestore_clone_requires_users_and_skips_seed(self) -> None:
+        with patch.object(firestore, "seed_fixture") as seed:
+            with patch.object(firestore, "read_users", return_value={"documents": [{}]}) as users:
+                result = firestore.prepare("clone", 8081, None, None)
+            users.assert_called_once_with("127.0.0.1:8081", "gruntt-destiny")
+            seed.assert_not_called()
+        self.assertEqual(firestore.backend_env(result)["GCP_PROJECT_ID"], "gruntt-destiny")
+        with patch.object(firestore, "read_users", return_value={}):
+            with self.assertRaisesRegex(RuntimeError, "has no users"):
+                firestore.prepare("clone", 8081, None, None)
+
+    def test_firestore_export_refuses_to_import_into_running_emulator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            export = Path(tmp) / "snapshot.overall_export_metadata"
+            export.touch()
+            with patch.object(firestore, "read_users", return_value={}), patch.object(hc, "run_cmd") as run:
+                with self.assertRaisesRegex(RuntimeError, "Choose a free"):
+                    firestore.prepare("clone", 8081, export, None)
+                run.assert_not_called()
 
     def test_pinned_ui_refuses_an_unverified_existing_listener(self) -> None:
         onetrick = load_cli_module("onetrick_harness", "mac/bin/onetrick-harness")
