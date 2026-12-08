@@ -58,3 +58,19 @@ Follow the deterministic CLI state machine at `~/.local/bin/onetrick-harness` in
      onetrick-harness handoff --scope <scope>
      ```
    - Use `make-pr` (`gh pr create`) to open Backend/UI PRs with `Closes <TICKET-ID>`. The handoff output can include parent and sibling links or board listings. Use those for context and write any `## Follow-Up Work & Known Gaps` in plain language so the PR title and body contain only the primary `OT-*` ID. Then transition the primary ticket’s `Stage` to `In Review`.
+
+## Verify an existing UI route against a local backend
+
+Use the existing OneTrickUI checkout when a backend change affects a route it already calls. Seed any records the route and its parent loaders need in an isolated local Firestore emulator project. A session page needs a profile and character as well as the session, aggregates, and snapshots.
+
+Run the browser check with the UI worktree, backend port, and a visible value from the fixture. This starts a tethered UI with both `API_URL` and `VITE_API_URL` pointed at the running backend. Repeat `--public-route` to check multiple public pages, or use `--route` and `--user-id` when sign-in is required.
+
+```bash
+onetrick-harness browser --scope ui --ui-dir /path/to/ui-worktree \
+  --backend-port 18087 --public-route /profile/user-owner/c/owner/sessions/ot42-preview \
+  --wait-for "Trials Fireteam" --json
+```
+
+Use `preview` with the same repository and port flags when you only need to launch the UI. For a harness-managed backend, use `--scope fullstack --backend-dir /path/to/backend-worktree --start-backend` and the desired `--backend-port`. Share the verified browser URL and name the API endpoint that route calls. Verify a new endpoint directly until the production UI calls it.
+
+Browser checks fail on console errors by default. If a known UI error is unrelated to the endpoint smoke test, use repeatable `--allow-console-error "<specific message prefix>"` flags and report the allowances with the result. Expected-text timeouts and network failures still fail the check.

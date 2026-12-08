@@ -23,6 +23,7 @@ DEFAULT_UI_CANDIDATES = (
     Path.home() / "Documents" / "projects" / "OneTrickUI",
     Path.home() / "Documents" / "projects" / "onetrick-ui",
     Path.home() / "Documents" / "projects" / "oneTrickUI",
+    Path.home() / "WebstormProjects" / "oneTrickUI",
 )
 DEFAULT_DEMO_USER_ID = "TTXWDT9pzDEA0XiO1iAc"
 DEFAULT_DEMO_CHAR_ID = "2305843009261519028"
@@ -339,27 +340,45 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if all_passed else 1
 
 
-def ensure_ui_preview(ui_repo: Path, state: dict[str, Any], port: int | None) -> dict[str, Any]:
+def ensure_ui_preview(
+    ui_repo: Path, state: dict[str, Any], port: int | None, backend_url: str | None
+) -> dict[str, Any]:
     preview = state.get("preview") or {}
     existing_url = preview.get("ui_url")
     existing_pid = preview.get("ui_pid")
-    if existing_url and hc.is_pid_alive(existing_pid) and hc.is_http_ready(existing_url):
-        return preview
-
-    target_port = port or hc.resolve_branch_port(ui_repo, fallback=5173)
+    target_port = port or preview.get("ui_port") or hc.resolve_branch_port(ui_repo, fallback=5173)
     url = f"http://localhost:{target_port}"
+    if existing_url and hc.is_pid_alive(existing_pid) and hc.is_http_ready(existing_url):
+        if existing_url == url and preview.get("ui_backend_url") == backend_url:
+            return preview
+        raise RuntimeError("Stop the harness-managed UI preview with preview --stop before changing its port or backend.")
+
+    ui_env = None
+    if backend_url:
+        ui_env = {"API_URL": backend_url, "VITE_API_URL": backend_url}
+
     if hc.is_http_ready(url):
-        preview.update({"ui_url": url, "ui_port": target_port, "ui_external": True})
+        if ui_env:
+            raise RuntimeError(f"UI port {target_port} is already in use. Choose a free --port so the backend target can be set.")
+        preview.update({
+            "ui_url": url,
+            "ui_port": target_port,
+            "ui_pid": None,
+            "ui_backend_url": None,
+            "ui_external": True,
+            "ui_log_file": None,
+        })
         state["preview"] = preview
         return preview
 
     log_path = Path(f"/tmp/onetrick-ui-{target_port}-dev.log")
     proc_info = hc.start_tethered_process(
-        ["npm", "run", "dev", "--", "--port", str(target_port), "--strictPort"],
+        ["npm", "run", "dev", "--", "--host", "localhost", "--port", str(target_port), "--strictPort"],
         cwd=ui_repo,
         log_path=log_path,
         health_url=url,
         timeout_secs=45,
+        extra_env=ui_env,
     )
     preview.update(
         {
@@ -367,30 +386,34 @@ def ensure_ui_preview(ui_repo: Path, state: dict[str, Any], port: int | None) ->
             "ui_port": target_port,
             "ui_pid": proc_info["pid"],
             "ui_log_file": proc_info["log_file"],
+            "ui_backend_url": backend_url,
+            "ui_external": False,
         }
     )
     state["preview"] = preview
     return preview
 
 
-def ensure_backend_preview(backend_repo: Path, state: dict[str, Any], backend_port: int) -> dict[str, Any]:
+def ensure_backend_preview(backend_repo: Path, state: dict[str, Any], backend_port: int) -> str:
     preview = state.get("preview") or {}
     url = f"http://localhost:{backend_port}"
     existing_pid = preview.get("backend_pid")
-    if hc.is_pid_alive(existing_pid) and hc.is_http_ready(url):
-        return preview
-    if hc.is_http_ready(url):
-        preview.update({"backend_url": url, "backend_port": backend_port, "backend_external": True})
-        state["preview"] = preview
-        return preview
+    if hc.is_pid_alive(existing_pid):
+        if preview.get("backend_url") == url and hc.is_http_ready(f"{url}/openapi"):
+            return url
+        raise RuntimeError("Stop the harness-managed backend with preview --stop before switching ports.")
+
+    if hc.is_http_ready(f"{url}/openapi"):
+        return url
 
     log_path = Path(f"/tmp/onetrick-backend-{backend_port}-dev.log")
     proc_info = hc.start_tethered_process(
         ["go", "run", "."],
         cwd=backend_repo,
         log_path=log_path,
-        health_url=url,
+        health_url=f"{url}/openapi",
         timeout_secs=45,
+        extra_env={"PORT": str(backend_port)},
     )
     preview.update(
         {
@@ -401,7 +424,20 @@ def ensure_backend_preview(backend_repo: Path, state: dict[str, Any], backend_po
         }
     )
     state["preview"] = preview
-    return preview
+    return url
+
+
+def resolve_preview_backend(args: argparse.Namespace, repos: dict[str, Path], state: dict[str, Any]) -> str | None:
+    if args.start_backend:
+        if "backend" not in repos:
+            raise RuntimeError("--start-backend requires backend or fullstack scope.")
+        return ensure_backend_preview(repos["backend"], state, args.backend_port or 8080)
+    if args.backend_port is not None:
+        url = f"http://localhost:{args.backend_port}"
+        if not hc.is_http_ready(f"{url}/openapi"):
+            raise RuntimeError(f"Backend is unavailable at {url}. Start it first or use --start-backend with fullstack scope.")
+        return url
+    return (state.get("preview") or {}).get("ui_backend_url")
 
 
 def build_demo_urls(ui_url: str, user_id: str, character_id: str, routes: list[str]) -> list[str]:
@@ -431,12 +467,12 @@ def cmd_preview(args: argparse.Namespace) -> int:
         emit({"stopped_ui": stopped_ui, "stopped_backend": stopped_backend}, args.json)
         return 0
 
-    if "backend" in repos and args.start_backend:
-        ensure_backend_preview(repos["backend"], state, args.backend_port)
+    backend_url = resolve_preview_backend(args, repos, state)
+    hc.save_state(state_path, state)
 
     demo_urls: list[str] = []
     if "ui" in repos:
-        preview = ensure_ui_preview(repos["ui"], state, args.port)
+        preview = ensure_ui_preview(repos["ui"], state, args.port, backend_url)
         demo_urls = build_demo_urls(preview["ui_url"], args.user_id, args.character_id, args.route or [])
 
     hc.save_state(state_path, state)
@@ -445,6 +481,7 @@ def cmd_preview(args: argparse.Namespace) -> int:
             "passed": True,
             "stage": "preview",
             "scope": scope,
+            "backend_url": backend_url,
             "preview": state.get("preview") or {},
             "demo_urls": demo_urls,
         },
@@ -475,20 +512,40 @@ def check_evlog_errors(repos: dict[str, Path]) -> list[dict[str, Any]]:
     return errors
 
 
+def allow_known_console_errors(result: dict[str, Any], prefixes: list[str]) -> dict[str, Any]:
+    allowed = []
+    unexpected = []
+    for error in result["console_errors"]:
+        message = error["message"]
+        if not message.startswith("wait-for '") and message.startswith(tuple(prefixes)):
+            allowed.append(error)
+        else:
+            unexpected.append(error)
+    return {
+        **result,
+        "allowed_console_errors": allowed,
+        "console_errors": unexpected,
+        "passed": not unexpected and not result["network_failures"],
+    }
+
+
 def cmd_browser(args: argparse.Namespace) -> int:
     scope, repos = resolve_repos(args)
     if "ui" not in repos:
         emit({"passed": False, "error": "browser verification requires UI or fullstack scope (--ui-dir)."}, args.json)
         return 1
 
+    if not args.route and not args.public_route:
+        emit({"passed": False, "error": "Supply at least one --route or --public-route."}, args.json)
+        return 1
+
     fp = hc.combined_fingerprint(repos)
     state_path = hc.state_file_for("onetrick", repos)
     state = hc.load_state(state_path)
+    backend_url = resolve_preview_backend(args, repos, state)
+    hc.save_state(state_path, state)
 
-    if "backend" in repos and args.start_backend:
-        ensure_backend_preview(repos["backend"], state, args.backend_port)
-
-    preview = ensure_ui_preview(repos["ui"], state, args.port)
+    preview = ensure_ui_preview(repos["ui"], state, args.port, backend_url)
     hc.save_state(state_path, state)
 
     screenshot_dir = (
@@ -498,18 +555,22 @@ def cmd_browser(args: argparse.Namespace) -> int:
     )
     allow_statuses = set(args.allow_status or [])
 
-    auth_template = "{base_url}/action/dev-login?userId=" + args.user_id + "&redirectTo={redirect_to}"
-    auth_result = hc.run_aeroxy_browser_gate(
-        routes=args.route,
-        base_url=preview["ui_url"],
-        screenshot_dir=screenshot_dir / "auth",
-        wait_for=args.wait_for,
-        viewports=args.viewport,
-        allow_statuses=allow_statuses,
-        auth_redirect_template=auth_template,
-        run_perf=args.perf,
-        mcp_repo=repos["ui"],
-    )
+    auth_result: dict[str, Any] | None = None
+    demo_urls: list[str] = []
+    if args.route:
+        auth_template = "{base_url}/action/dev-login?userId=" + args.user_id + "&redirectTo={redirect_to}"
+        auth_result = hc.run_aeroxy_browser_gate(
+            routes=args.route,
+            base_url=preview["ui_url"],
+            screenshot_dir=screenshot_dir / "auth",
+            wait_for=args.wait_for,
+            viewports=args.viewport,
+            allow_statuses=allow_statuses,
+            auth_redirect_template=auth_template,
+            run_perf=args.perf,
+            mcp_repo=repos["ui"],
+        )
+        demo_urls = build_demo_urls(preview["ui_url"], args.user_id, args.character_id, args.route)
 
     public_result: dict[str, Any] | None = None
     if args.public_route:
@@ -520,15 +581,25 @@ def cmd_browser(args: argparse.Namespace) -> int:
             wait_for=args.wait_for,
             viewports=args.viewport,
             allow_statuses=allow_statuses,
+            run_perf=args.perf and not args.route,
+            mcp_repo=repos["ui"],
         )
+        demo_urls.extend(f'{preview["ui_url"]}/{route.lstrip("/")}' for route in args.public_route)
+
+    if args.allow_console_error:
+        if auth_result is not None:
+            auth_result = allow_known_console_errors(auth_result, args.allow_console_error)
+        if public_result is not None:
+            public_result = allow_known_console_errors(public_result, args.allow_console_error)
 
     evlog_errors = check_evlog_errors(repos) if args.check_logs else []
-    passed = bool(auth_result["passed"]) and (public_result is None or bool(public_result["passed"])) and not evlog_errors
+    passed = all(result is None or result["passed"] for result in (auth_result, public_result)) and not evlog_errors
 
     details = {
         "scope": scope,
         "preview_url": preview["ui_url"],
-        "demo_urls": build_demo_urls(preview["ui_url"], args.user_id, args.character_id, args.route),
+        "backend_url": backend_url,
+        "demo_urls": demo_urls,
         "screenshot_dir": str(screenshot_dir),
         "auth": auth_result,
         "public": public_result,
@@ -711,7 +782,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prev = sub.add_parser("preview", help="Start or stop tethered Backend/UI preview servers and print dev-login URLs.")
     add_common_repo_args(p_prev)
     p_prev.add_argument("--port", type=int, help="UI dev port override.")
-    p_prev.add_argument("--backend-port", type=int, default=8080)
+    p_prev.add_argument("--backend-port", type=int, help="Point the UI at a local backend port. Defaults to 8080 with --start-backend.")
     p_prev.add_argument("--start-backend", action="store_true", help="Also start tethered Go backend if not running.")
     p_prev.add_argument("--user-id", default=DEFAULT_DEMO_USER_ID)
     p_prev.add_argument("--character-id", default=DEFAULT_DEMO_CHAR_ID)
@@ -720,13 +791,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_brw = sub.add_parser("browser", help="Run headless Chrome verification via /action/dev-login and public routes.")
     add_common_repo_args(p_brw)
-    p_brw.add_argument("--route", action="append", required=True, help="Authenticated route(s) via /action/dev-login.")
+    p_brw.add_argument("--route", action="append", help="Authenticated route(s) via /action/dev-login.")
     p_brw.add_argument("--public-route", action="append", help="Unauthenticated/public route(s) to verify.")
     p_brw.add_argument("--wait-for", help="Text to wait for after navigation.")
     p_brw.add_argument("--viewport", action="append", help="Viewport WxH (repeatable; default 1440x900 & 390x844).")
     p_brw.add_argument("--allow-status", action="append", type=int)
+    p_brw.add_argument("--allow-console-error", action="append", metavar="PREFIX",
+                       help="Report a known console message separately by exact prefix (repeatable).")
     p_brw.add_argument("--port", type=int)
-    p_brw.add_argument("--backend-port", type=int, default=8080)
+    p_brw.add_argument("--backend-port", type=int, help="Point the UI at a local backend port. Defaults to 8080 with --start-backend.")
     p_brw.add_argument("--start-backend", action="store_true")
     p_brw.add_argument("--user-id", default=DEFAULT_DEMO_USER_ID)
     p_brw.add_argument("--character-id", default=DEFAULT_DEMO_CHAR_ID)

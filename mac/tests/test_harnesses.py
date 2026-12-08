@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 CONFIGS_REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CONFIGS_REPO / "mac" / "lib"))
@@ -177,6 +178,64 @@ class EventxUiHarnessTests(unittest.TestCase):
 
 
 class OneTrickHarnessTests(unittest.TestCase):
+    def test_public_browser_preview_uses_selected_backend(self) -> None:
+        onetrick = load_cli_module("onetrick_harness", "mac/bin/onetrick-harness")
+        ui = Path("/fake/ui")
+        with tempfile.TemporaryDirectory() as tmp:
+            args = onetrick.build_parser().parse_args([
+                "browser", "--scope", "ui", "--backend-port", "18087", "--port", "18088",
+                "--public-route", "/sessions/example", "--wait-for", "Example", "--json",
+            ])
+            with (
+                patch.object(onetrick, "resolve_repos", return_value=("ui", {"ui": ui})),
+                patch.object(hc, "STATE_ROOT", Path(tmp)),
+                patch.object(hc, "combined_fingerprint", return_value="fixture"),
+                patch.object(hc, "is_http_ready", side_effect=lambda url: url.endswith(":18087/openapi")),
+                patch.object(hc, "start_tethered_process", return_value={"pid": 123, "log_file": "/tmp/ui.log"}) as start,
+                patch.object(hc, "run_aeroxy_browser_gate", return_value={"passed": True}) as browser,
+                patch.object(onetrick, "emit") as emit,
+            ):
+                self.assertEqual(onetrick.cmd_browser(args), 0)
+                self.assertEqual(start.call_args.kwargs["extra_env"], {
+                    "API_URL": "http://localhost:18087", "VITE_API_URL": "http://localhost:18087",
+                })
+                browser.assert_called_once()
+                self.assertEqual(browser.call_args.kwargs["routes"], ["/sessions/example"])
+                self.assertIsNone(browser.call_args.kwargs.get("auth_redirect_template"))
+                self.assertEqual(emit.call_args.args[0]["demo_urls"], ["http://localhost:18088/sessions/example"])
+
+    def test_console_allowances_preserve_timeout_and_network_failures(self) -> None:
+        onetrick = load_cli_module("onetrick_harness", "mac/bin/onetrick-harness")
+        known = {"message": "Known React warning"}
+        timeout = {"message": "wait-for 'Example' timed out"}
+        prefixes = ["Known React warning", "wait-for"]
+        baseline = {"passed": False, "console_errors": [known], "network_failures": []}
+        allowed = onetrick.allow_known_console_errors(baseline, prefixes)
+        self.assertTrue(allowed["passed"])
+        self.assertEqual(allowed["allowed_console_errors"], [known])
+        self.assertFalse(onetrick.allow_known_console_errors({
+            **baseline, "console_errors": [known, timeout],
+        }, prefixes)["passed"])
+        self.assertFalse(onetrick.allow_known_console_errors({
+            **baseline, "network_failures": [{"status": 500}],
+        }, prefixes)["passed"])
+
+    def test_backend_preview_starts_on_requested_port(self) -> None:
+        onetrick = load_cli_module("onetrick_harness", "mac/bin/onetrick-harness")
+        with (
+            patch.object(hc, "is_http_ready", return_value=False),
+            patch.object(hc, "start_tethered_process", return_value={"pid": 123, "log_file": "/tmp/backend.log"}) as start,
+        ):
+            url = onetrick.ensure_backend_preview(Path("/fake/backend"), {}, 18087)
+        self.assertEqual(url, "http://localhost:18087")
+        self.assertEqual(start.call_args.kwargs["extra_env"], {"PORT": "18087"})
+
+    def test_pinned_ui_refuses_an_unverified_existing_listener(self) -> None:
+        onetrick = load_cli_module("onetrick_harness", "mac/bin/onetrick-harness")
+        with patch.object(hc, "is_http_ready", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "already in use"):
+                onetrick.ensure_ui_preview(Path("/fake/ui"), {}, 18088, "http://localhost:18087")
+
     def test_fullstack_contract_and_changelog_detection(self) -> None:
         onetrick = load_cli_module("onetrick_harness", "mac/bin/onetrick-harness")
         with tempfile.TemporaryDirectory() as tmp:
