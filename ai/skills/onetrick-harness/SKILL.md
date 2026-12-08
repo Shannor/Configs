@@ -53,8 +53,8 @@ Follow the deterministic CLI state machine at `~/.local/bin/onetrick-harness` in
      ```bash
      onetrick-harness gate --scope <scope> --json
      ```
-   - Generate the deterministic PR evidence + `Follow-Up Work & Known Gaps` block:
+   - Generate the verification evidence and review the follow-up context:
      ```bash
      onetrick-harness handoff --scope <scope>
      ```
-   - Use `make-pr` (`gh pr create`) to open Backend/UI PRs with `Closes <TICKET-ID>` and `## Follow-Up Work & Known Gaps` linked to sibling/future `OT-*` tickets, then transition the YouTrack ticket `Stage` to `In Review`.
+   - Use `make-pr` (`gh pr create`) to open Backend/UI PRs with `Closes <TICKET-ID>`. The handoff output can include parent and sibling links or board listings. Use those for context and write any `## Follow-Up Work & Known Gaps` in plain language so the PR title and body contain only the primary `OT-*` ID. Then transition the primary ticket’s `Stage` to `In Review`.

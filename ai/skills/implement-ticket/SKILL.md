@@ -121,7 +121,7 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
      - **Summary** (what & why)
      - **Changes** (grouped by concern)
      - **How to Test** (including the local preview URL pattern and demo user steps)
-     - **Follow-Up Work & Known Gaps** (when applicable: list any critical gaps or deferred end-to-end work and link directly to the follow-up tickets covering them)
+     - **Follow-Up Work & Known Gaps** (when applicable, describe gaps and deferred work. Use direct Jira links. For One Trick, describe related work by name and keep links in YouTrack as specified in `make-pr`.)
      - **Ticket reference** (`Closes <TICKET_ID>`, e.g. `Closes OT-12`)
    - For YouTrack (`OT-*`) tickets, move the Kanban `Stage` to `In Review` once the PR is opened:
      ```bash

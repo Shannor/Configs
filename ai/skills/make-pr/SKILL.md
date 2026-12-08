@@ -166,6 +166,8 @@ Present the drafted commit message to the user and ask for approval before proce
 
 Example: `Fix form validation (ABC-123)`
 
+For One Trick (`OT-*`), use `[<TICKET_ID>]: <Concise description of the change>`.
+
 **Body format:**
 
 ```markdown
@@ -193,9 +195,9 @@ Example: `Fix form validation (ABC-123)`
 
 ## Follow-Up Work & Known Gaps
 
-<Include this section whenever this PR leaves critical gaps, partial end-to-end wiring, or intentionally deferred work that will land in future tickets. Link directly to each ticket so reviewers have full context.>
+<Include critical gaps, partial end-to-end wiring, or intentionally deferred work. Apply the project's ticket-linking rules below.>
 
-- **<Critical gap or deferred piece>** — <Impact / current safe intermediate state in this PR>. Tracked in [<FOLLOWUP-TICKET-ID>](<ticket-url>) (<short summary>).
+- **<Critical gap or deferred piece>** — <Impact and planned follow-up>.
 
 ## Ticket
 
@@ -207,7 +209,8 @@ Closes <TICKET_ID>
 - **Write from the plan's perspective** if a plan was used. The plan captures intent — translate it into reviewer-friendly language.
 - **Focus on why before how**. Reviewers need to understand the motivation before the implementation.
 - **Group by feature/concern**, not by file. A reviewer should understand what changed conceptually.
-- **Document critical gaps & follow-up tickets**. Explicitly call out any incomplete end-to-end wiring, temporary shims, or intentionally deferred work under `## Follow-Up Work & Known Gaps` and link each item to the future ticket(s) covering it (e.g., `[OT-76](https://gruntt.youtrack.cloud/issue/OT-76)` or `<jira-base-url>/browse/<KEY>`). Omit the section only when the PR is completely self-contained with no follow-up work.
+- **Document critical gaps and follow-ups** under `## Follow-Up Work & Known Gaps`. For Jira, link the follow-up tickets directly. For One Trick, describe related work by name in the PR and keep issue links in YouTrack.
+- **One Trick PR stage sync**. YouTrack attaches PRs to issues mentioned in the title or body, and the project workflow changes the Stage of each linked issue when the PR status changes. Before publication, check the final title and body, including Markdown link targets and generated handoff text, for `OT-*` IDs. Include only the ticket the PR delivers. Omit parent, sibling, and follow-up IDs and URLs.
 - **Keep it scannable**. Use headings, bullets, and short paragraphs. No walls of text.
 - **Include testing instructions**. Even brief ones help reviewers verify.
 
@@ -311,4 +314,4 @@ Present the options:
 - **Avoid reading the full diff for large changesets** — use `--stat` first, then targeted reads. Full diffs on 30+ files can blow up context.
 - **Always run `--help` on the platform CLI** if a command fails with an unknown flag error, then retry with the correct syntax.
 - **Always include `Closes: <TICKET_ID>`** in commit footer and `Closes <TICKET_ID>` in PR body to auto-close tickets when merged.
-- **Link future tickets for critical gaps** — post any intentionally deferred work, partial wiring, or known gaps under `## Follow-Up Work & Known Gaps` with clickable links to the follow-up tickets so reviewers know what is tracked next.
+- Apply the project's ticket-linking rules to the final PR title and body, including `## Follow-Up Work & Known Gaps`.
