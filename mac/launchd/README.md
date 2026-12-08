@@ -1,6 +1,6 @@
 # Background PR Auto-Review (`launchd`)
 
-Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 15 minutes. It runs Codex with GPT-6.2 Sol at medium effort in an isolated detached worktree and posts findings as inline and summary comments.
+Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 5 minutes. It runs Codex with GPT-6.2 Sol at medium effort in an isolated detached worktree and posts findings as inline and summary comments.
 
 ## Review Passes
 
