@@ -82,6 +82,11 @@ MAX_FOLLOWUP_COMMENT_CHARS = 3000
 HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 TICKET_YOUTRACK_RE = re.compile(r"\b(OT-\d+)\b")
 TICKET_JIRA_RE = re.compile(r"\b(EX-\d+)\b")
+SELF_APPROVAL_RE = re.compile(
+    r"own pull request|approv\w+ by its author|author cannot approve|cannot approve your own|can not approve your own",
+    re.I,
+)
+APPROVAL_COMMENT = "Approved. LGTM"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -747,7 +752,7 @@ def build_review_prompt(
 4. Spend most of the review on this pass's focus. On every pass scan the changed entry points and risky paths for clear blockers, including regressions, authorization failures, data loss, and broken contracts. Only raise out-of-focus findings when they are blocking.
 5. Check the linked and in-play tickets before flagging missing logic or partial wiring. For work assigned to another ticket, verify that this PR leaves a safe intermediate state and compatible contracts.
 6. Verify open blocking findings against this head and mention any that persist in the overview. Avoid duplicate inline comments. Use the full PR diff only as needed to validate new comment anchors (`RIGHT` = exact 1-indexed line on `HEAD`, `LEFT` = deleted line on `{base_sha}`).
-7. Scope the overview to this pass. Use `Request changes` for a concrete current blocker and describe it in the overview if there is no suitable new inline anchor. Use `Comment only` for new nonblocking findings, or return `Approve` with an empty `inline_comments` array if there is no actionable feedback. The runner treats that empty result as a completed pass without a posted review.
+7. Scope the overview to this pass. Use `Request changes` for a concrete current blocker and describe it in the overview if there is no suitable new inline anchor. Use `Comment only` for new nonblocking findings, or return `Approve` with an empty `inline_comments` array if there is no actionable feedback. The runner approves the PR and posts an Approved / LGTM comment for that empty result.
 8. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.
 """
 
@@ -1062,6 +1067,75 @@ def post_bitbucket_review(
     return posted_inline, len(fallback_notes)
 
 
+def format_approval_body(overview: str, focus: str, reviewer: str) -> str:
+    note = APPROVAL_COMMENT
+    extra = (overview or "").strip()
+    if extra.casefold() not in {"", "no findings.", "no findings", "approved. lgtm", "lgtm", "approved"}:
+        note = f"{note}\n\n{extra}"
+    return format_summary_body(note, "Approve", [], focus, reviewer)
+
+
+def self_approval_rejected(result: subprocess.CompletedProcess[str]) -> bool:
+    return bool(SELF_APPROVAL_RE.search(f"{result.stderr}\n{result.stdout}"))
+
+
+def post_github_approval(pr: PullRequest, body: str) -> None:
+    res = run_cmd(
+        ["gh", "pr", "review", pr.pr_id, "--approve", "--body-file", "-"],
+        cwd=pr.repo.path,
+        input_text=body,
+        timeout=60,
+    )
+    if res.returncode == 0:
+        return
+    if not self_approval_rejected(res):
+        raise RuntimeError(f"gh pr review --approve failed: {res.stderr.strip()}")
+    log(f"WARN: GitHub rejected self-approval on {pr.state_key}; posting Approved / LGTM as a review comment")
+    comment = run_cmd(
+        ["gh", "pr", "review", pr.pr_id, "--comment", "--body-file", "-"],
+        cwd=pr.repo.path,
+        input_text=body,
+        timeout=60,
+    )
+    if comment.returncode != 0:
+        raise RuntimeError(f"gh pr review comment failed: {comment.stderr.strip()}")
+
+
+def post_bitbucket_approval(pr: PullRequest, body: str) -> None:
+    comment = run_cmd(
+        [
+            "bb",
+            "pullrequest",
+            "comment",
+            "create",
+            "--pullrequest",
+            pr.pr_id,
+            "--comment",
+            body,
+            "-o",
+            "json",
+        ],
+        cwd=pr.repo.path,
+        timeout=45,
+    )
+    if comment.returncode != 0:
+        raise RuntimeError(f"bb approval comment failed: {comment.stderr.strip()}")
+    approve = run_cmd(["bb", "pullrequest", "approve", pr.pr_id], cwd=pr.repo.path, timeout=45)
+    if approve.returncode == 0:
+        return
+    if self_approval_rejected(approve):
+        log(f"WARN: Bitbucket rejected self-approval on {pr.state_key}; Approved / LGTM comment was posted")
+        return
+    raise RuntimeError(f"bb pullrequest approve failed: {approve.stderr.strip()}")
+
+
+def post_clean_approval(pr: PullRequest, body: str) -> None:
+    if pr.repo.platform == "github":
+        post_github_approval(pr, body)
+    else:
+        post_bitbucket_approval(pr, body)
+
+
 def review_single_pr(
     pr: PullRequest,
     config: dict[str, Any],
@@ -1094,8 +1168,14 @@ def review_single_pr(
         state["prs"][pr.state_key] = entry
         save_state(state)
         if not has_findings:
-            log(f"Completed review {review_count + 1} on {pr.state_key} ({focus}): no findings to post.")
-            return "no-findings"
+            if verdict != "Approve":
+                log(f"Completed review {review_count + 1} on {pr.state_key} ({focus}): no findings to post.")
+                return "no-findings"
+            post_clean_approval(pr, format_approval_body(review.get("overview") or "", focus, reviewer))
+            entry.update(status="reviewed", inline_count=0, folded_count=0)
+            save_state(state)
+            log(f"Approved review {review_count + 1} on {pr.state_key} ({focus}): posted Approved / LGTM.")
+            return "approved"
 
         hunks = collect_diff_hunk_lines(wt_path, base_sha)
         if pr.repo.platform == "github":

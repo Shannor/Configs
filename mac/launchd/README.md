@@ -14,6 +14,8 @@ Every pass checks for clear blockers. Scheduled runs complete at most one pass p
 
 Each completed pass uses one of the PR's three slots, including when there are no findings or when publishing fails. Existing counts carry forward and failed model runs can retry the same pass. Set `max_reviews_per_pr` to `1` or `2` to use fewer passes.
 
+A pass that finds no issues approves the pull request and posts an `Approved. LGTM` comment. GitHub does not allow approving your own pull request, so those reviews still leave the comment.
+
 A model quota error ends the batch for that provider. Reviews with that provider pause until the reported reset time, or for 15 minutes if the model provides no reset time.
 
 ## On-demand Agy and comparisons

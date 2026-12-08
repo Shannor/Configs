@@ -101,7 +101,8 @@ class AutoReviewTests(unittest.TestCase):
         self.assertIn("Last reviewed head: head-2", prompts[2])
         entry = auto_review.load_state()["prs"][self.pr.state_key]
         self.assertEqual(entry["review_count"], 3)
-        self.assertEqual(entry["status"], "checked_no_findings")
+        self.assertEqual(entry["status"], "reviewed")
+        self.assertEqual(entry["verdict"], "Approve")
 
     def test_model_failure_can_retry_but_publishing_failure_uses_slot(self) -> None:
         self.config["max_reviews_per_pr"] = 1
@@ -158,6 +159,7 @@ class AutoReviewTests(unittest.TestCase):
             self.model.assert_called_once()
             clock.return_value = 1082
             self.model.side_effect = None
+            self.command.return_value = subprocess.CompletedProcess([], 0, "", "")
             self.assertEqual(self.run_review(), 0)
             self.assertEqual(self.model.call_count, 2)
 
@@ -233,3 +235,63 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(metrics.usage, {
             "input_tokens": 100, "cache_read_tokens": 75, "output_tokens": 20, "thinking_tokens": 8, "total_tokens": 120,
         })
+
+    def command_calls(self) -> list[list[str]]:
+        return [call.args[0] for call in self.command.call_args_list if call.args]
+
+    def test_clean_github_review_approves_and_comments(self) -> None:
+        self.assertEqual(self.run_review(), 0)
+        approvals = [cmd for cmd in self.command_calls() if cmd[:3] == ["gh", "pr", "review"] and "--approve" in cmd]
+        self.assertEqual(len(approvals), 1)
+        body = next(
+            call.kwargs["input_text"]
+            for call in self.command.call_args_list
+            if call.args and call.args[0][:3] == ["gh", "pr", "review"] and "--approve" in call.args[0]
+        )
+        self.assertIn("Approved. LGTM", body)
+        self.github.assert_not_called()
+        entry = auto_review.load_state()["prs"][self.pr.state_key]
+        self.assertEqual(entry["status"], "reviewed")
+        self.assertEqual(entry["inline_count"], 0)
+
+    def test_clean_bitbucket_review_approves_and_comments(self) -> None:
+        self.pr = dataclasses.replace(self.pr, repo=dataclasses.replace(self.pr.repo, platform="bitbucket"))
+        self.assertEqual(self.run_review(), 0)
+        commands = self.command_calls()
+        comments = [cmd for cmd in commands if cmd[:4] == ["bb", "pullrequest", "comment", "create"]]
+        approvals = [cmd for cmd in commands if cmd[:3] == ["bb", "pullrequest", "approve"]]
+        self.assertEqual(len(comments), 1)
+        self.assertEqual(len(approvals), 1)
+        self.assertEqual(approvals[0][3], self.pr.pr_id)
+        self.assertIn("Approved. LGTM", comments[0][comments[0].index("--comment") + 1])
+        self.bitbucket.assert_not_called()
+
+    def test_github_self_approval_falls_back_to_lgtm_comment(self) -> None:
+        def run(args, **kwargs):
+            if args[:3] == ["gh", "pr", "review"] and "--approve" in args:
+                return subprocess.CompletedProcess(args, 1, "", "Can not approve your own pull request")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        self.command.side_effect = run
+        self.assertEqual(self.run_review(), 0)
+        review_calls = [cmd for cmd in self.command_calls() if cmd[:3] == ["gh", "pr", "review"]]
+        self.assertEqual(review_calls[0][4], "--approve")
+        self.assertEqual(review_calls[1][4], "--comment")
+        self.assertIn("outcome=approved", self.log.call_args.args[0])
+        self.assertTrue(any("rejected self-approval" in call.args[0] for call in self.log.call_args_list))
+
+    def test_findings_are_not_approved(self) -> None:
+        self.model.return_value = BLOCKING_REVIEW
+        self.assertEqual(self.run_review(), 0)
+        self.assertFalse(any("--approve" in cmd or cmd[:3] == ["bb", "pullrequest", "approve"] for cmd in self.command_calls()))
+        self.github.assert_called_once()
+
+    def test_comment_only_without_inline_comments_is_not_approved(self) -> None:
+        self.model.return_value = {
+            "overview": "A nonblocking note.",
+            "recommended_verdict": "Comment only",
+            "inline_comments": [],
+        }
+        self.assertEqual(self.run_review(), 0)
+        self.assertFalse(any(cmd[:3] == ["gh", "pr", "review"] for cmd in self.command_calls()))
+        self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["status"], "checked_no_findings")
