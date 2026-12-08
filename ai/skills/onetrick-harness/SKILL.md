@@ -58,3 +58,36 @@ Follow the deterministic CLI state machine at `~/.local/bin/onetrick-harness` in
      onetrick-harness handoff --scope <scope>
      ```
    - Use `make-pr` (`gh pr create`) to open Backend/UI PRs with `Closes <TICKET-ID>`. The handoff output can include parent and sibling links or board listings. Use those for context and write any `## Follow-Up Work & Known Gaps` in plain language so the PR title and body contain only the primary `OT-*` ID. Then transition the primary ticket’s `Stage` to `In Review`.
+
+## Verify an existing UI route against a local backend
+
+Use the existing OneTrickUI checkout when a backend change affects a route it already calls. Seed any records the route and its parent loaders need in an isolated local Firestore emulator project. A session page needs a profile and character as well as the session, aggregates, and snapshots.
+
+Run the browser check with the UI worktree, backend port, and a visible value from the fixture. This starts a tethered UI with both `API_URL` and `VITE_API_URL` pointed at the running backend. Repeat `--public-route` to check multiple public pages, or use `--route` and `--user-id` when sign-in is required.
+
+```bash
+onetrick-harness browser --scope ui --ui-dir /path/to/ui-worktree \
+  --backend-port 18087 --public-route /profile/user-owner/c/owner/sessions/ot42-preview \
+  --wait-for "Trials Fireteam" --json
+```
+
+Use `preview` with the same repository and port flags when you only need to launch the UI. For a harness-managed backend, use `--scope fullstack --backend-dir /path/to/backend-worktree --start-backend` and the desired `--backend-port`. Share the verified browser URL and name the API endpoint that route calls. Verify a new endpoint directly until the production UI calls it.
+
+Browser checks fail on console errors by default. If a known UI error is unrelated to the endpoint smoke test, use repeatable `--allow-console-error "<specific message prefix>"` flags and report the allowances with the result. Expected-text timeouts and network failures still fail the check.
+
+## Reproduce the seeded session from scratch
+
+Run with Docker available and dependencies installed in both worktrees. The harness starts or reuses a localhost Firestore emulator and seeds the synthetic `demo-onetrick-ot42/(default)` project. The seed upserts two profiles, their snapshots, and a four-match session as one batch.
+
+```bash
+onetrick-harness preview --scope fullstack \
+  --backend-dir /path/to/backend-worktree --ui-dir /path/to/ui-worktree \
+  --start-backend --backend-port 18089 --port 16736 \
+  --firestore fixture --emulator-port 18091 --json
+```
+
+Open the two URLs in `public_urls` for matches and loadouts. Run the `browser` command with the same scope and worktree paths to reuse the preview, passing the routes as `--public-route`. For the new API directly, request `http://localhost:18089/sessions/ot42-preview/detail` from a backend worktree that provides it.
+
+To browse a local production clone instead, use `--firestore clone`. It selects `gruntt-destiny/(default)` on the selected emulator port, defaults to 8081, and checks that the clone contains users. For a new emulator, pass a free port and `--firestore-export /path/to/file.overall_export_metadata` from a populated export. The harness mounts that export read-only and imports it into the new emulator. Supply the backend's usual development credentials for clone mode and use a profile route from the clone.
+
+Use `preview --stop` with the same scope and worktree paths to shut down the servers and any emulator the harness started. An emulator that was already running is left running.
