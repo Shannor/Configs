@@ -37,11 +37,12 @@ pr-auto-review --repo oneTrickUI --pr 79 \
 ## Setup Steps (New Machine)
 
 1. Install `codex`, `gh`, `bb`, `git`, and `python3`. Check authentication with `codex login status`, `gh auth status`, and `bb pr list`. Install and sign in to `agy` for targeted Agy reviews and comparisons.
-2. Link the CLI utility and `launchd` plist (also handled by [`mac/install.sh`](../install.sh)):
+2. Link the CLI utility and copy the `launchd` plist (also handled by [`mac/install.sh`](../install.sh); `loginwindow` cannot read a plist symlinked into `~/Documents` on reboot):
    ```bash
    mkdir -p ~/.local/bin ~/Library/LaunchAgents ~/.local/state/pr-auto-review
    ln -sf ~/Documents/projects/Configs/mac/bin/pr-auto-review ~/.local/bin/pr-auto-review
-   ln -sf ~/Documents/projects/Configs/mac/launchd/com.shannortrotty.pr-auto-review.plist ~/Library/LaunchAgents/com.shannortrotty.pr-auto-review.plist
+   rm -f ~/Library/LaunchAgents/com.shannortrotty.pr-auto-review.plist
+   cp ~/Documents/projects/Configs/mac/launchd/com.shannortrotty.pr-auto-review.plist ~/Library/LaunchAgents/com.shannortrotty.pr-auto-review.plist
    ```
 3. Seed currently-open PRs so old/existing PRs aren't reviewed all at once:
    ```bash
@@ -69,6 +70,8 @@ pr-auto-review --dry-run
 pr-auto-review --repo backend --pr 447
 
 # Reload after editing the plist
+rm -f ~/Library/LaunchAgents/com.shannortrotty.pr-auto-review.plist
+cp ~/Documents/projects/Configs/mac/launchd/com.shannortrotty.pr-auto-review.plist ~/Library/LaunchAgents/com.shannortrotty.pr-auto-review.plist
 launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
 launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.shannortrotty.pr-auto-review.plist
 
