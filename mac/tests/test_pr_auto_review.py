@@ -495,7 +495,7 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(len(posted_review["inline_comments"]), 3)
         self.assertEqual(posted_review["inline_comments"][0]["severity"], "Blocking")
         self.assertIn("GPT-6.2 Sol · Medium", posted_review["overview"])
-        self.assertIn("Gemini 4 Neon · High", posted_review["overview"])
+        self.assertIn("Gemini 4 Neon · Medium", posted_review["overview"])
 
     def test_ensemble_approves_only_when_both_approve(self) -> None:
         self.codex.return_value = CLEAN_REVIEW
@@ -516,7 +516,7 @@ class AutoReviewTests(unittest.TestCase):
             for call in self.command.call_args_list
             if call.args and call.args[0][:3] == ["gh", "pr", "review"] and "--approve" in call.args[0]
         )
-        self.assertIn("GPT-6.2 Sol · Medium + Gemini 4 Neon · High", body)
+        self.assertIn("GPT-6.2 Sol · Medium + Gemini 4 Neon · Medium", body)
 
     def test_ensemble_runs_available_model_on_quota_and_retries_missing_later(self) -> None:
         self.codex.side_effect = auto_review.ReviewQuotaExhausted("Resets in 1m.")

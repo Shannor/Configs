@@ -1,6 +1,6 @@
 # Background PR Auto-Review (`launchd`)
 
-Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 5 minutes. When CI passes, it runs both Codex (`GPT-6.2 Sol` at medium effort) and Agy (`Gemini 4 Neon` at high effort) in parallel in an isolated detached worktree, synthesizes and deduplicates their findings into one combined review, and posts inline and summary comments.
+Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 5 minutes. When CI passes, it runs both Codex (`GPT-6.2 Sol` at medium effort) and Agy (`Gemini 4 Neon` at medium effort) in parallel in an isolated detached worktree, synthesizes and deduplicates their findings into one combined review, and posts inline and summary comments.
 
 ## Review Passes
 

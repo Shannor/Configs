@@ -32,9 +32,9 @@ CODEX_REVIEW_EFFORT = "medium"
 ENSEMBLE_REVIEWERS = ("codex", "agy")
 DEFAULT_REVIEWER = "ensemble"
 REVIEWER_LABELS = {
-    "agy": "Gemini 4 Neon · High",
+    "agy": "Gemini 4 Neon · Medium",
     "codex": "GPT-6.2 Sol · Medium",
-    "ensemble": "GPT-6.2 Sol · Medium + Gemini 4 Neon · High",
+    "ensemble": "GPT-6.2 Sol · Medium + Gemini 4 Neon · Medium",
 }
 USER_CONFIG_FILE = Path.home() / ".config" / "pr-auto-review" / "config.json"
 BITBUCKET_CREDENTIALS_FILE = Path.home() / ".config" / "mmr" / "credentials.toml"
