@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import datetime as dt
 import fcntl
@@ -16,6 +17,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +31,7 @@ CODEX_REVIEW_EFFORT = "medium"
 DEFAULT_REVIEWER = "codex"
 REVIEWER_LABELS = {"agy": "Gemini 4 Carbon · High", "codex": "GPT-6.2 Sol · Medium"}
 USER_CONFIG_FILE = Path.home() / ".config" / "pr-auto-review" / "config.json"
+BITBUCKET_CREDENTIALS_FILE = Path.home() / ".config" / "mmr" / "credentials.toml"
 STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
 STATE_FILE = STATE_DIR / "state.json"
 LOCK_FILE = STATE_DIR / "run.lock"
@@ -63,6 +68,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skip_drafts": False,
     "skip_self": False,
     "rereview_on_new_commit": True,
+    "require_ci": True,
+    "require_bitbucket_ci_auth": False,
     "max_reviews_per_pr": len(REVIEW_PASSES),
     "exclude_repos": [],
     "print_timeout": "25m",
@@ -350,6 +357,171 @@ def review_limit(config: dict[str, Any]) -> int:
     return len(REVIEW_PASSES)
 
 
+def check_github_ci(pr: PullRequest) -> tuple[bool, str]:
+    """Return (ready, reason) for GitHub PR checks; allow PRs with no or skipped-only checks."""
+    res = run_cmd(
+        ["gh", "pr", "checks", pr.pr_id, "--json", "bucket,name,state,workflow"],
+        cwd=pr.repo.path,
+        timeout=30,
+    )
+    stdout = res.stdout.strip()
+    if stdout:
+        try:
+            checks = json.loads(stdout)
+        except json.JSONDecodeError:
+            checks = None
+        if isinstance(checks, list):
+            buckets = {item.get("bucket") for item in checks if isinstance(item, dict)}
+            if buckets & {"fail", "cancel"}:
+                return False, "ci-failed"
+            if "pending" in buckets:
+                return False, "ci-pending"
+            return (True, "ci-passed") if "pass" in buckets else (True, "ci-none")
+
+    details = f"{res.stderr}\n{res.stdout}".strip()
+    if "no checks reported" in details.lower():
+        return True, "ci-none"
+    if res.returncode == 8:
+        return False, "ci-pending"
+    if res.returncode != 0:
+        log(f"WARN: gh pr checks failed for {pr.state_key}: {details}")
+        return False, "ci-error"
+    return True, "ci-none"
+
+
+def bitbucket_auth_header(config: dict[str, Any]) -> str | None:
+    """Resolve Bitbucket REST API authorization from config, env, or mmr credentials."""
+    token = str(config.get("bitbucket_token") or os.environ.get("BITBUCKET_TOKEN") or "").strip()
+    if token:
+        return f"Bearer {token}"
+
+    email = str(config.get("bitbucket_email") or os.environ.get("BITBUCKET_EMAIL") or "").strip()
+    api_token = str(config.get("bitbucket_api_token") or os.environ.get("BITBUCKET_API_TOKEN") or "").strip()
+    if not (email and api_token) and BITBUCKET_CREDENTIALS_FILE.is_file():
+        try:
+            creds = tomllib.loads(BITBUCKET_CREDENTIALS_FILE.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            log(f"WARN: failed reading {BITBUCKET_CREDENTIALS_FILE}: {exc}")
+            creds = {}
+        bb_creds = creds.get("bitbucket") if isinstance(creds, dict) else None
+        if isinstance(bb_creds, dict):
+            email = email or str(bb_creds.get("email") or "").strip()
+            api_token = api_token or str(bb_creds.get("api_token") or "").strip()
+
+    if email and api_token:
+        encoded = base64.b64encode(f"{email}:{api_token}".encode()).decode()
+        return f"Basic {encoded}"
+    return None
+
+
+def fetch_bitbucket_commit_statuses(pr: PullRequest, auth_header: str) -> list[dict[str, Any]] | None:
+    """Fetch paginated Bitbucket build statuses for the PR head commit."""
+    remote = re.search(r"bitbucket\.org[:/]([^/]+)/([^/]+?)(?:\.git)?$", pr.repo.remote_url)
+    if not remote or not pr.head_sha:
+        return None
+    url: str | None = (
+        f"https://api.bitbucket.org/2.0/repositories/{remote[1]}/{remote[2]}"
+        f"/commit/{pr.head_sha}/statuses?pagelen=100"
+    )
+    statuses: list[dict[str, Any]] = []
+    for _ in range(10):
+        if not url:
+            break
+        req = urllib.request.Request(url, headers={"Authorization": auth_header})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                page = json.loads(resp.read().decode("utf-8") or "{}")
+        except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+            log(f"WARN: Bitbucket commit status lookup failed for {pr.state_key}: {exc}")
+            return None
+        values = page.get("values") if isinstance(page, dict) else None
+        if isinstance(values, list):
+            statuses.extend(v for v in values if isinstance(v, dict))
+        next_url = page.get("next") if isinstance(page, dict) else None
+        url = str(next_url) if next_url else None
+    return statuses
+
+
+def _sha_matches(a: str, b: str) -> bool:
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+
+
+def check_bitbucket_pipelines(pr: PullRequest) -> tuple[bool, str] | None:
+    """Inspect Bitbucket Pipelines for the PR head commit when Pipelines are configured."""
+    res = run_cmd(["bb", "-o", "json", "pipeline", "list", "--limit", "10"], cwd=pr.repo.path, timeout=30)
+    if res.returncode != 0:
+        log(f"WARN: bb pipeline list failed for {pr.state_key}: {res.stderr.strip()}")
+        return None
+    raw_text = res.stdout.strip()
+    if not raw_text or not raw_text.startswith("["):
+        return None
+    try:
+        pipelines = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(pipelines, list):
+        return None
+
+    latest_by_target: dict[tuple[str, str], dict[str, Any]] = {}
+    for pipeline in pipelines:
+        if not isinstance(pipeline, dict):
+            continue
+        target = pipeline.get("target") or {}
+        commit_hash = str((target.get("commit") or {}).get("hash") or "")
+        if not _sha_matches(commit_hash, pr.head_sha):
+            continue
+        selector = target.get("selector") or {}
+        key = (str(target.get("ref_name") or ""), str(selector.get("pattern") or ""))
+        latest_by_target.setdefault(key, pipeline)
+
+    if not latest_by_target:
+        return None
+    for pipeline in latest_by_target.values():
+        state = pipeline.get("state") or {}
+        if str(state.get("name") or "").upper() != "COMPLETED":
+            return False, "ci-pending"
+        result_name = str((state.get("result") or {}).get("name") or "").upper()
+        if result_name != "SUCCESSFUL":
+            return False, "ci-failed"
+    return True, "ci-passed"
+
+
+def check_bitbucket_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, str]:
+    """Verify Bitbucket CI via commit statuses (CircleCI/external) or Bitbucket Pipelines."""
+    auth_header = bitbucket_auth_header(config)
+    if auth_header:
+        statuses = fetch_bitbucket_commit_statuses(pr, auth_header)
+        if statuses is None:
+            return False, "ci-error"
+        if statuses:
+            states = {str(s.get("state") or "").upper() for s in statuses}
+            if states & {"FAILED", "STOPPED", "ERROR"}:
+                return False, "ci-failed"
+            if states & {"INPROGRESS", "PENDING"}:
+                return False, "ci-pending"
+            if "SUCCESSFUL" in states:
+                return True, "ci-passed"
+            return False, "ci-pending"
+
+    pipeline_result = check_bitbucket_pipelines(pr)
+    if pipeline_result is not None:
+        return pipeline_result
+
+    if auth_header:
+        return True, "ci-none"
+
+    log(f"WARN: Bitbucket commit status auth not configured; cannot verify CI for {pr.state_key}")
+    if config.get("require_bitbucket_ci_auth", False):
+        return False, "ci-unconfigured"
+    return True, "ci-unverified"
+
+
+def check_pr_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, str]:
+    if pr.repo.platform == "github":
+        return check_github_ci(pr)
+    return check_bitbucket_ci(pr, config)
+
+
 def should_skip_pr(
     pr: PullRequest,
     state: dict[str, Any],
@@ -374,6 +546,10 @@ def should_skip_pr(
             return True, "already-reviewed"
         if entry.get("head_sha") == pr.head_sha:
             return True, "head-unchanged"
+    if config.get("require_ci", True):
+        ci_ok, ci_reason = check_pr_ci(pr, config)
+        if not ci_ok:
+            return True, ci_reason
     return False, REVIEW_PASSES[review_count][0]
 
 
@@ -1333,6 +1509,8 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
         if skip:
             if targeted:
                 log(f"Skipping {pr.state_key}: automated review limit reached.")
+            elif reason.startswith("ci-"):
+                log(f"Skipping {pr.state_key} ({pr.head_sha[:10]}): {reason}")
             continue
         eligible += 1
         if args.dry_run:

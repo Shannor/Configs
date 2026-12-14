@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 CONFIGS_REPO = Path(__file__).resolve().parents[2]
 loader = importlib.machinery.SourceFileLoader("pr_auto_review", str(CONFIGS_REPO / "mac/bin/pr-auto-review"))
@@ -32,6 +32,7 @@ class AutoReviewTests(unittest.TestCase):
         state_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(auto_review, "STATE_DIR", state_dir))
         self.enterContext(patch.object(auto_review, "STATE_FILE", state_dir / "state.json"))
+        self.enterContext(patch.object(auto_review, "BITBUCKET_CREDENTIALS_FILE", state_dir / "credentials.toml"))
         self.log = self.enterContext(patch.object(auto_review, "log"))
         self.enterContext(patch.object(auto_review, "build_git_ssh_env"))
         self.enterContext(
@@ -295,3 +296,148 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(self.run_review(), 0)
         self.assertFalse(any(cmd[:3] == ["gh", "pr", "review"] for cmd in self.command_calls()))
         self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["status"], "checked_no_findings")
+
+    def test_github_ci_gates_pending_and_failed_but_allows_passed_with_skipped(self) -> None:
+        def set_checks(rc: int, payload: list[dict[str, str]]) -> None:
+            def run(args, **kwargs):
+                if args[:3] == ["gh", "pr", "checks"]:
+                    return subprocess.CompletedProcess(args, rc, json.dumps(payload), "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            self.command.side_effect = run
+
+        set_checks(8, [{"bucket": "pending", "name": "test", "state": "IN_PROGRESS", "workflow": "CI"}])
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_not_called()
+        self.assertEqual(auto_review.load_state()["prs"], {})
+        self.assertTrue(any("ci-pending" in call.args[0] for call in self.log.call_args_list))
+
+        set_checks(1, [
+            {"bucket": "pass", "name": "lint", "state": "SUCCESS", "workflow": "CI"},
+            {"bucket": "fail", "name": "test", "state": "FAILURE", "workflow": "CI"},
+        ])
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_not_called()
+        self.assertTrue(any("ci-failed" in call.args[0] for call in self.log.call_args_list))
+
+        set_checks(0, [
+            {"bucket": "pass", "name": "test", "state": "SUCCESS", "workflow": "CI"},
+            {"bucket": "skipping", "name": "Request preview", "state": "SKIPPED", "workflow": "Preview"},
+        ])
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_called_once()
+
+    def test_github_ci_allows_no_checks_or_skipped_only_and_blocks_on_lookup_error(self) -> None:
+        self.command.side_effect = lambda args, **kw: (
+            subprocess.CompletedProcess(args, 1, "", "API timeout")
+            if args[:3] == ["gh", "pr", "checks"]
+            else subprocess.CompletedProcess(args, 0, "", "")
+        )
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_not_called()
+
+        self.command.side_effect = lambda args, **kw: (
+            subprocess.CompletedProcess(args, 1, "", "no checks reported on the 'feature' branch")
+            if args[:3] == ["gh", "pr", "checks"]
+            else subprocess.CompletedProcess(args, 0, "", "")
+        )
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_called_once()
+
+        self.command.side_effect = lambda args, **kw: (
+            subprocess.CompletedProcess(
+                args, 0, json.dumps([{"bucket": "skipping", "name": "Request preview", "state": "SKIPPED"}]), ""
+            )
+            if args[:3] == ["gh", "pr", "checks"]
+            else subprocess.CompletedProcess(args, 0, "", "")
+        )
+        auto_review.save_state({"prs": {}})
+        self.assertEqual(self.run_review(), 0)
+        self.assertEqual(self.model.call_count, 2)
+
+    def test_targeted_run_bypasses_ci_gate(self) -> None:
+        self.command.side_effect = lambda args, **kw: (
+            subprocess.CompletedProcess(args, 1, json.dumps([{"bucket": "fail", "name": "test"}]), "")
+            if args[:3] == ["gh", "pr", "checks"]
+            else subprocess.CompletedProcess(args, 0, "", "")
+        )
+        self.assertEqual(self.run_review(targeted=True), 0)
+        self.model.assert_called_once()
+
+    def test_bitbucket_commit_statuses_gate_reviews(self) -> None:
+        self.pr = dataclasses.replace(
+            self.pr,
+            repo=dataclasses.replace(self.pr.repo, platform="bitbucket", remote_url="git@bitbucket.org:yeroinc/backend.git"),
+        )
+        auto_review.BITBUCKET_CREDENTIALS_FILE.write_text(
+            '[bitbucket]\nemail = "dev@example.com"\napi_token = "tok"\n', encoding="utf-8"
+        )
+
+        def mock_statuses(statuses: list[dict[str, str]]):
+            resp = MagicMock()
+            resp.__enter__.return_value.read.return_value = json.dumps({"values": statuses}).encode("utf-8")
+            return resp
+
+        with patch.object(auto_review.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value = mock_statuses([{"key": "ci/circleci: build", "state": "INPROGRESS"}])
+            self.assertEqual(self.run_review(), 0)
+            self.model.assert_not_called()
+
+            urlopen.return_value = mock_statuses([{"key": "ci/circleci: build", "state": "FAILED"}])
+            self.assertEqual(self.run_review(), 0)
+            self.model.assert_not_called()
+
+            urlopen.return_value = mock_statuses([{"key": "ci/circleci: build", "state": "SUCCESSFUL"}])
+            self.assertEqual(self.run_review(), 0)
+            self.model.assert_called_once()
+
+    def test_bitbucket_pipelines_gate_reviews_without_rest_auth(self) -> None:
+        self.pr = dataclasses.replace(
+            self.pr,
+            repo=dataclasses.replace(self.pr.repo, platform="bitbucket"),
+            head_sha="abc1234567",
+        )
+
+        def set_pipelines(pipelines: list[dict[str, object]]) -> None:
+            self.command.side_effect = lambda args, **kw: (
+                subprocess.CompletedProcess(args, 0, json.dumps(pipelines), "")
+                if args[:4] == ["bb", "-o", "json", "pipeline"]
+                else subprocess.CompletedProcess(args, 0, "", "")
+            )
+
+        set_pipelines([{
+            "target": {"commit": {"hash": "abc1234567"}, "ref_name": "feature", "selector": {"pattern": ""}},
+            "state": {"name": "IN_PROGRESS"},
+        }])
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_not_called()
+
+        set_pipelines([{
+            "target": {"commit": {"hash": "abc1234567"}, "ref_name": "feature", "selector": {"pattern": ""}},
+            "state": {"name": "COMPLETED", "result": {"name": "FAILED"}},
+        }])
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_not_called()
+
+        set_pipelines([
+            {
+                "target": {"commit": {"hash": "abc1234567"}, "ref_name": "feature", "selector": {"pattern": ""}},
+                "state": {"name": "COMPLETED", "result": {"name": "SUCCESSFUL"}},
+            },
+            {
+                "target": {"commit": {"hash": "abc1234567"}, "ref_name": "feature", "selector": {"pattern": ""}},
+                "state": {"name": "COMPLETED", "result": {"name": "FAILED"}},
+            },
+        ])
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_called_once()
+
+    def test_bitbucket_missing_auth_warns_or_blocks_based_on_config(self) -> None:
+        self.pr = dataclasses.replace(
+            self.pr,
+            repo=dataclasses.replace(self.pr.repo, platform="bitbucket"),
+        )
+        self.config["require_bitbucket_ci_auth"] = True
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_not_called()
+        self.assertTrue(any("ci-unconfigured" in call.args[0] for call in self.log.call_args_list))

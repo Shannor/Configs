@@ -10,7 +10,7 @@ Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents
 | 2 | Architecture and performance, using the relevant Go, React/TypeScript, and hexagonal architecture skills |
 | 3 | Fix verification and test coverage, including rechecking prior blockers and inspecting changes since the last reviewed commit |
 
-Every pass checks for clear blockers. Scheduled runs complete at most one pass per PR. Use `--repo <name> --pr <id>` for a second or third pass. Follow-up reviews focus on changes since the previous reviewed commit and recheck open blockers. On the same commit, or if the previous commit is unavailable, they review the full diff through the new focus.
+Every pass checks for clear blockers. Scheduled runs complete at most one pass per PR and skip PRs whose CI checks/pipelines are still running or failing (repos with no checks or only skipped checks are allowed; targeted `--repo <name> --pr <id>` runs bypass the CI gate). For Bitbucket repos using CircleCI or other external commit statuses, configure `bitbucket_email` + `bitbucket_api_token` (or `bitbucket_token` / `~/.config/mmr/credentials.toml`); without Bitbucket REST credentials, `pr-auto-review` falls back to `bb pipeline list` and logs a warning unless `require_bitbucket_ci_auth` is `true`. Use `--repo <name> --pr <id>` for a second or third pass. Follow-up reviews focus on changes since the previous reviewed commit and recheck open blockers. On the same commit, or if the previous commit is unavailable, they review the full diff through the new focus.
 
 Each completed pass uses one of the PR's three slots, including when there are no findings or when publishing fails. Existing counts carry forward and failed model runs can retry the same pass. Set `max_reviews_per_pr` to `1` or `2` to use fewer passes.
 
@@ -88,6 +88,8 @@ launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
   "skip_drafts": false,
   "skip_self": false,
   "rereview_on_new_commit": true,
+  "require_ci": true,
+  "require_bitbucket_ci_auth": false,
   "max_reviews_per_pr": 3,
   "exclude_repos": [],
   "print_timeout": "25m",
