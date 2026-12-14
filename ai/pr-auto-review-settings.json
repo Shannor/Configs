@@ -1,5 +1,5 @@
 {
-  "model": "Gemini 4 Carbon (High)",
+  "model": "Gemini 4 Neon (High)",
   "agentMode": "",
   "toolPermission": "always-proceed",
   "enableTerminalSandbox": false,

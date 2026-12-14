@@ -200,13 +200,17 @@ class AutoReviewTests(unittest.TestCase):
         self.github.assert_called_once_with(self.pr, self.pr.head_sha, BLOCKING_REVIEW, {}, "Correctness and safety", "codex")
         self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["review_count"], 1)
 
-    def test_scheduled_run_defaults_to_codex(self) -> None:
+    def test_scheduled_run_defaults_to_ensemble(self) -> None:
         with patch.object(sys, "argv", ["pr-auto-review"]):
             args = auto_review.parse_args()
         with patch.object(auto_review, "collect_all_prs", return_value=[self.pr]):
             self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 0)
         self.codex.assert_called_once()
-        self.model.assert_not_called()
+        self.model.assert_called_once()
+        entry = auto_review.load_state()["prs"][self.pr.state_key]
+        self.assertEqual(entry["reviewer"], "ensemble")
+        self.assertEqual(entry["reviewers"], ["codex", "agy"])
+        self.assertNotIn("pending_reviewers", entry)
 
     def test_comparison_uses_same_prompt_without_posting_or_advancing_state(self) -> None:
         report = self.pr.repo.path / "comparison.json"
@@ -441,3 +445,109 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(self.run_review(), 0)
         self.model.assert_not_called()
         self.assertTrue(any("ci-unconfigured" in call.args[0] for call in self.log.call_args_list))
+
+    def test_ensemble_synthesizes_and_deduplicates_findings(self) -> None:
+        self.codex.return_value = {
+            "overview": "Missing tenant check on update handler.",
+            "recommended_verdict": "Request changes",
+            "inline_comments": [
+                {
+                    "path": "api/update.go",
+                    "line": 42,
+                    "side": "RIGHT",
+                    "severity": "Blocking",
+                    "body": "Missing tenant authorization check before updating record.",
+                },
+                {
+                    "path": "api/update.go",
+                    "line": 70,
+                    "side": "RIGHT",
+                    "severity": "Nit",
+                    "body": "Rename variable x to orgID for clarity.",
+                },
+            ],
+        }
+        self.model.return_value = {
+            "overview": "Query needs timeout context and update handler lacks tenant check.",
+            "recommended_verdict": "Comment only",
+            "inline_comments": [
+                {
+                    "path": "api/update.go",
+                    "line": 43,
+                    "side": "RIGHT",
+                    "severity": "Suggestion",
+                    "body": "Tenant authorization check is missing before updating the record.",
+                },
+                {
+                    "path": "dao/store.go",
+                    "line": 19,
+                    "side": "RIGHT",
+                    "severity": "Suggestion",
+                    "body": "Propagate request context to the database query.",
+                },
+            ],
+        }
+        self.assertEqual(self.run_review(reviewer="ensemble"), 0)
+        self.github.assert_called_once()
+        posted_review = self.github.call_args.args[2]
+        self.assertEqual(self.github.call_args.args[5], "ensemble")
+        self.assertEqual(posted_review["recommended_verdict"], "Request changes")
+        self.assertEqual(len(posted_review["inline_comments"]), 3)
+        self.assertEqual(posted_review["inline_comments"][0]["severity"], "Blocking")
+        self.assertIn("GPT-6.2 Sol · Medium", posted_review["overview"])
+        self.assertIn("Gemini 4 Neon · High", posted_review["overview"])
+
+    def test_ensemble_approves_only_when_both_approve(self) -> None:
+        self.codex.return_value = CLEAN_REVIEW
+        self.model.return_value = BLOCKING_REVIEW
+        self.assertEqual(self.run_review(reviewer="ensemble"), 0)
+        self.assertFalse(any("--approve" in cmd for cmd in self.command_calls()))
+        self.github.assert_called_once()
+
+        self.github.reset_mock()
+        self.command.reset_mock()
+        auto_review.save_state({"prs": {}})
+        self.model.return_value = CLEAN_REVIEW
+        self.assertEqual(self.run_review(reviewer="ensemble"), 0)
+        approvals = [cmd for cmd in self.command_calls() if cmd[:3] == ["gh", "pr", "review"] and "--approve" in cmd]
+        self.assertEqual(len(approvals), 1)
+        body = next(
+            call.kwargs["input_text"]
+            for call in self.command.call_args_list
+            if call.args and call.args[0][:3] == ["gh", "pr", "review"] and "--approve" in call.args[0]
+        )
+        self.assertIn("GPT-6.2 Sol · Medium + Gemini 4 Neon · High", body)
+
+    def test_ensemble_runs_available_model_on_quota_and_retries_missing_later(self) -> None:
+        self.codex.side_effect = auto_review.ReviewQuotaExhausted("Resets in 1m.")
+        self.model.return_value = BLOCKING_REVIEW
+        args = argparse.Namespace(repo=None, pr=None, dry_run=False, reviewer="ensemble")
+
+        with (
+            patch.object(auto_review, "collect_all_prs", return_value=[self.pr]),
+            patch.object(auto_review.time, "time", return_value=1000) as clock,
+        ):
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 1)
+            self.model.assert_called_once()
+            self.github.assert_called_once_with(
+                self.pr, self.pr.head_sha, BLOCKING_REVIEW, {}, "Correctness and safety", "agy"
+            )
+            state = auto_review.load_state()
+            entry = state["prs"][self.pr.state_key]
+            self.assertEqual(entry["review_count"], 1)
+            self.assertEqual(entry["pending_reviewers"], ["codex"])
+            self.assertEqual(state["codex_quota_resume_at"], 1060)
+
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 0)
+            self.model.assert_called_once()
+
+            clock.return_value = 1061
+            self.codex.side_effect = None
+            self.codex.return_value = CLEAN_REVIEW
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 0)
+            self.assertEqual(self.codex.call_count, 2)
+            self.assertIn("Correctness and safety", self.codex.call_args.args[0])
+            self.model.assert_called_once()
+            final_entry = auto_review.load_state()["prs"][self.pr.state_key]
+            self.assertEqual(final_entry["review_count"], 1)
+            self.assertNotIn("pending_reviewers", final_entry)

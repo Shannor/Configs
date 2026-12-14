@@ -1,6 +1,6 @@
 # Background PR Auto-Review (`launchd`)
 
-Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 5 minutes. It runs Codex with GPT-6.2 Sol at medium effort in an isolated detached worktree and posts findings as inline and summary comments.
+Polls main GitHub (`gh`) and Bitbucket (`bb`) clones directly under `~/Documents/projects` and `~/WebStormProjects` every 5 minutes. When CI passes, it runs both Codex (`GPT-6.2 Sol` at medium effort) and Agy (`Gemini 4 Neon` at high effort) in parallel in an isolated detached worktree, synthesizes and deduplicates their findings into one combined review, and posts inline and summary comments.
 
 ## Review Passes
 
@@ -18,9 +18,9 @@ A pass that finds no issues approves the pull request and posts an `Approved. LG
 
 A model quota error ends the batch for that provider. Reviews with that provider pause until the reported reset time, or for 15 minutes if the model provides no reset time.
 
-## On-demand Agy and comparisons
+## On-demand single-model reviews and comparisons
 
-Use `--reviewer agy` to run Gemini 4 Carbon High on a specific PR. It shares the same pass budget and posting workflow. [Agy settings](../../ai/pr-auto-review-settings.json)
+By default both scheduled and `--repo <name> --pr <id>` runs use the synthesized `ensemble` reviewer (`codex` + `agy`). If one provider hits quota or fails, the other still runs and posts its review while the missing provider is retried on the next poll. Use `--reviewer agy` or `--reviewer codex` to run a single model on a specific PR. It shares the same pass budget and posting workflow. [Agy settings](../../ai/pr-auto-review-settings.json)
 
 ```bash
 pr-auto-review --repo oneTrickUI --pr 79 --reviewer agy

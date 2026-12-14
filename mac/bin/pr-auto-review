@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import dataclasses
 import datetime as dt
 import fcntl
@@ -28,8 +29,13 @@ DEFAULT_SETTINGS_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-settings.json"
 DEFAULT_SCHEMA_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-schema.json"
 CODEX_REVIEW_MODEL = "gpt-6.2-sol"
 CODEX_REVIEW_EFFORT = "medium"
-DEFAULT_REVIEWER = "codex"
-REVIEWER_LABELS = {"agy": "Gemini 4 Carbon · High", "codex": "GPT-6.2 Sol · Medium"}
+ENSEMBLE_REVIEWERS = ("codex", "agy")
+DEFAULT_REVIEWER = "ensemble"
+REVIEWER_LABELS = {
+    "agy": "Gemini 4 Neon · High",
+    "codex": "GPT-6.2 Sol · Medium",
+    "ensemble": "GPT-6.2 Sol · Medium + Gemini 4 Neon · High",
+}
 USER_CONFIG_FILE = Path.home() / ".config" / "pr-auto-review" / "config.json"
 BITBUCKET_CREDENTIALS_FILE = Path.home() / ".config" / "mmr" / "credentials.toml"
 STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
@@ -357,6 +363,20 @@ def review_limit(config: dict[str, Any]) -> int:
     return len(REVIEW_PASSES)
 
 
+def pending_ensemble_reviewers(entry: dict[str, Any]) -> list[str]:
+    raw = entry.get("pending_reviewers")
+    if not isinstance(raw, list):
+        return []
+    return [r for r in raw if r in ENSEMBLE_REVIEWERS]
+
+
+def next_review_pass_index(entry: dict[str, Any], reviewer: str = DEFAULT_REVIEWER) -> int:
+    review_count = get_review_count(entry)
+    if reviewer == "ensemble" and pending_ensemble_reviewers(entry):
+        return max(0, review_count - 1)
+    return min(review_count, len(REVIEW_PASSES) - 1)
+
+
 def check_github_ci(pr: PullRequest) -> tuple[bool, str]:
     """Return (ready, reason) for GitHub PR checks; allow PRs with no or skipped-only checks."""
     res = run_cmd(
@@ -531,17 +551,21 @@ def should_skip_pr(
 ) -> tuple[bool, str]:
     entry = state["prs"].get(pr.state_key) or {}
     review_count = get_review_count(entry)
-    if review_count >= review_limit(config):
+    pending = pending_ensemble_reviewers(entry)
+    if not pending and review_count >= review_limit(config):
         return True, "review-limit"
+    pass_idx = next_review_pass_index(entry)
+    focus = REVIEW_PASSES[pass_idx][0]
+    label = f"retry:{'+'.join(pending)} · {focus}" if pending else focus
     if targeted:
-        return False, REVIEW_PASSES[review_count][0]
-    if review_count:
+        return False, label
+    if review_count and not pending:
         return True, "follow-up-on-demand"
     if config.get("skip_drafts") and pr.is_draft:
         return True, "draft"
     if config.get("skip_self") and gh_user and pr.author_login == gh_user:
         return True, "self-authored"
-    if entry:
+    if entry and not pending:
         if not config.get("rereview_on_new_commit", True):
             return True, "already-reviewed"
         if entry.get("head_sha") == pr.head_sha:
@@ -550,7 +574,7 @@ def should_skip_pr(
         ci_ok, ci_reason = check_pr_ci(pr, config)
         if not ci_ok:
             return True, ci_reason
-    return False, REVIEW_PASSES[review_count][0]
+    return False, label
 
 
 def fetch_github_threads(pr: PullRequest) -> list[str]:
@@ -1312,56 +1336,231 @@ def post_clean_approval(pr: PullRequest, body: str) -> None:
         post_bitbucket_approval(pr, body)
 
 
+VERDICT_RANK = {"Approve": 0, "Approve with comments": 1, "Comment only": 2, "Request changes": 3}
+SEVERITY_RANK = {"Nit": 0, "Suggestion": 1, "Blocking": 2}
+TRIVIAL_OVERVIEWS = {"", "no findings.", "no findings", "approved. lgtm", "lgtm", "approved"}
+
+
+def _comment_tokens(text: str) -> set[str]:
+    tokens = set(re.findall(r"[a-z0-9_]{3,}", text.lower()))
+    return tokens or set(re.findall(r"[a-z0-9_]+", text.lower()))
+
+
+def _token_overlap(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / min(len(a), len(b))
+
+
+def _deduplicate_inline_comments(results: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    merged_tokens: list[set[str]] = []
+
+    for _, review in results:
+        for raw in review.get("inline_comments") or []:
+            candidate = {
+                "path": str(raw["path"]),
+                "line": int(raw["line"]),
+                "side": str(raw["side"]),
+                "severity": str(raw["severity"]),
+                "body": str(raw["body"]).strip(),
+            }
+            cand_tokens = _comment_tokens(candidate["body"])
+            cand_lower = candidate["body"].lower()
+            matched_idx: int | None = None
+
+            for idx, existing in enumerate(merged):
+                if existing["path"] != candidate["path"] or existing["side"] != candidate["side"]:
+                    continue
+                line_diff = abs(existing["line"] - candidate["line"])
+                if line_diff > 3:
+                    continue
+                overlap = _token_overlap(merged_tokens[idx], cand_tokens)
+                contained = cand_lower in existing["body"].lower() or existing["body"].lower() in cand_lower
+                threshold = 0.35 if line_diff == 0 else 0.45
+                if contained or overlap >= threshold:
+                    matched_idx = idx
+                    break
+
+            if matched_idx is None:
+                merged.append(candidate)
+                merged_tokens.append(cand_tokens)
+                continue
+
+            existing = merged[matched_idx]
+            existing_rank = SEVERITY_RANK.get(existing["severity"], 0)
+            cand_rank = SEVERITY_RANK.get(candidate["severity"], 0)
+            if cand_rank > existing_rank or (cand_rank == existing_rank and len(candidate["body"]) > len(existing["body"])):
+                merged[matched_idx] = candidate
+                merged_tokens[matched_idx] = cand_tokens
+
+    return merged
+
+
+def _merge_overviews(results: list[tuple[str, dict[str, Any]]]) -> str:
+    substantive: list[tuple[str, str]] = []
+    for name, review in results:
+        overview = str(review.get("overview") or "").strip()
+        if overview.casefold() not in TRIVIAL_OVERVIEWS:
+            substantive.append((name, overview))
+    if not substantive:
+        return "No findings."
+    if len(substantive) == 1:
+        return substantive[0][1]
+    tokens_a = _comment_tokens(substantive[0][1])
+    tokens_b = _comment_tokens(substantive[1][1])
+    if tokens_a and tokens_b and len(tokens_a & tokens_b) / len(tokens_a | tokens_b) >= 0.70:
+        return max((text for _, text in substantive), key=len)
+    return "\n".join(f"- **{REVIEWER_LABELS[name]}:** {text}" for name, text in substantive)
+
+
+def synthesize_reviews(results: list[tuple[str, dict[str, Any]]]) -> tuple[str, dict[str, Any]]:
+    """Combine one or more model reviews into a single deduplicated review payload."""
+    if len(results) == 1:
+        return results[0][0], results[0][1]
+    verdict = max(
+        (str(review["recommended_verdict"]) for _, review in results),
+        key=lambda v: VERDICT_RANK.get(v, 0),
+    )
+    inline_comments = _deduplicate_inline_comments(results)
+    if inline_comments and verdict == "Approve":
+        verdict = "Approve with comments"
+    return "ensemble", {
+        "overview": _merge_overviews(results),
+        "recommended_verdict": verdict,
+        "inline_comments": inline_comments,
+    }
+
+
+def _run_model_for_reviewer(
+    reviewer: str, prompt: str, wt_path: Path, print_timeout: str, metrics: ReviewMetrics
+) -> dict[str, Any]:
+    if reviewer == "codex":
+        return run_codex_review(prompt, wt_path, print_timeout, metrics)
+    return run_agy_review(prompt, wt_path, print_timeout, metrics)
+
+
+def _run_reviewers(
+    active_reviewers: list[str], prompt: str, wt_path: Path, print_timeout: str
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Exception], dict[str, ReviewMetrics]]:
+    metrics_by_reviewer = {name: ReviewMetrics() for name in active_reviewers}
+    outputs: dict[str, dict[str, Any]] = {}
+    errors: dict[str, Exception] = {}
+
+    if len(active_reviewers) == 1:
+        name = active_reviewers[0]
+        try:
+            outputs[name] = _run_model_for_reviewer(name, prompt, wt_path, print_timeout, metrics_by_reviewer[name])
+        except Exception as exc:
+            errors[name] = exc
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(active_reviewers)) as executor:
+            futures = {
+                executor.submit(
+                    _run_model_for_reviewer, name, prompt, wt_path, print_timeout, metrics_by_reviewer[name]
+                ): name
+                for name in active_reviewers
+            }
+            for future in concurrent.futures.as_completed(futures):
+                name = futures[future]
+                try:
+                    outputs[name] = future.result()
+                except Exception as exc:
+                    errors[name] = exc
+
+    succeeded = [(name, outputs[name]) for name in active_reviewers if name in outputs]
+    return succeeded, errors, metrics_by_reviewer
+
+
 def review_single_pr(
     pr: PullRequest,
     config: dict[str, Any],
     state: dict[str, Any],
-    metrics: ReviewMetrics,
-    reviewer: str,
+    metrics: ReviewMetrics | None = None,
+    reviewer: str = DEFAULT_REVIEWER,
+    *,
+    active_reviewers: list[str] | None = None,
+    target_reviewers: list[str] | None = None,
+    metrics_by_reviewer: dict[str, ReviewMetrics] | None = None,
 ) -> str:
     previous = state["prs"].get(pr.state_key) or {}
-    review_count = get_review_count(previous)
+    is_retry = reviewer == "ensemble" and bool(pending_ensemble_reviewers(previous))
+    review_count = next_review_pass_index(previous, reviewer)
     focus, _ = REVIEW_PASSES[review_count]
+    targets = list(target_reviewers or ([reviewer] if reviewer in ENSEMBLE_REVIEWERS else list(ENSEMBLE_REVIEWERS)))
+    runners = list(active_reviewers or targets)
     git_ssh_env = build_git_ssh_env(config)
     wt_path, base_sha, head_sha = prepare_worktree(pr, git_ssh_env=git_ssh_env)
     try:
         prompt = prepare_review_prompt(pr, wt_path, base_sha, head_sha, review_count, last_reviewed_head(previous))
-        run_review = run_codex_review if reviewer == "codex" else run_agy_review
-        review = run_review(prompt, wt_path, str(config.get("print_timeout", "25m")), metrics)
+        succeeded, errors, run_metrics = _run_reviewers(
+            runners, prompt, wt_path, str(config.get("print_timeout", "25m"))
+        )
+        if metrics_by_reviewer is not None:
+            metrics_by_reviewer.update(run_metrics)
+        if metrics is not None and len(runners) == 1 and runners[0] in run_metrics:
+            single = run_metrics[runners[0]]
+            metrics.prompt_chars = single.prompt_chars
+            metrics.model_seconds = single.model_seconds
+            metrics.usage = dict(single.usage)
+
+        for name, exc in errors.items():
+            if isinstance(exc, ReviewQuotaExhausted):
+                state[quota_key(name)] = time.time() + exc.cooldown_seconds
+                save_state(state)
+                log(f"ERROR reviewing {pr.state_key} ({name}): {exc}")
+                log(f"{name} review pauses after a {exc.cooldown_seconds}s quota cooldown.")
+            else:
+                log(f"ERROR reviewing {pr.state_key} ({name}): {exc}")
+
+        if not succeeded:
+            if len(errors) == 1:
+                raise next(iter(errors.values()))
+            if any(isinstance(exc, ReviewQuotaExhausted) for exc in errors.values()):
+                raise next(exc for exc in errors.values() if isinstance(exc, ReviewQuotaExhausted))
+            raise RuntimeError("; ".join(f"{name}: {exc}" for name, exc in errors.items()))
+
+        effective_reviewer, review = synthesize_reviews(succeeded)
+        succeeded_names = {name for name, _ in succeeded}
+        remaining_pending = [name for name in targets if name not in succeeded_names] if reviewer == "ensemble" else []
         verdict = review["recommended_verdict"]
         has_findings = bool(review["inline_comments"]) or verdict == "Request changes"
-        entry = {
+        completed_pass_count = get_review_count(previous) if is_retry else review_count + 1
+        entry: dict[str, Any] = {
             "head_sha": head_sha,
             "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "status": "review_complete" if has_findings else "checked_no_findings",
-            "review_count": review_count + 1,
+            "review_count": completed_pass_count,
             "review_focus": focus,
-            "reviewer": reviewer,
+            "reviewer": effective_reviewer,
+            "reviewers": [name for name, _ in succeeded],
             "verdict": verdict,
             "title": pr.title,
         }
+        if remaining_pending:
+            entry["pending_reviewers"] = remaining_pending
         # Record the completed model run before publishing, which can fail partway.
         state["prs"][pr.state_key] = entry
         save_state(state)
         if not has_findings:
             if verdict != "Approve":
-                log(f"Completed review {review_count + 1} on {pr.state_key} ({focus}): no findings to post.")
+                log(f"Completed review {completed_pass_count} on {pr.state_key} ({focus}): no findings to post.")
                 return "no-findings"
-            post_clean_approval(pr, format_approval_body(review.get("overview") or "", focus, reviewer))
+            post_clean_approval(pr, format_approval_body(review.get("overview") or "", focus, effective_reviewer))
             entry.update(status="reviewed", inline_count=0, folded_count=0)
             save_state(state)
-            log(f"Approved review {review_count + 1} on {pr.state_key} ({focus}): posted Approved / LGTM.")
+            log(f"Approved review {completed_pass_count} on {pr.state_key} ({focus}): posted Approved / LGTM.")
             return "approved"
 
         hunks = collect_diff_hunk_lines(wt_path, base_sha)
         if pr.repo.platform == "github":
-            posted_inline, folded = post_github_review(pr, head_sha, review, hunks, focus, reviewer)
+            posted_inline, folded = post_github_review(pr, head_sha, review, hunks, focus, effective_reviewer)
         else:
-            posted_inline, folded = post_bitbucket_review(pr, review, hunks, focus, reviewer)
+            posted_inline, folded = post_bitbucket_review(pr, review, hunks, focus, effective_reviewer)
         entry.update(status="reviewed", inline_count=posted_inline, folded_count=folded)
         save_state(state)
         log(
-            f"Posted review {review_count + 1} on {pr.state_key} ({focus}): "
+            f"Posted review {completed_pass_count} on {pr.state_key} ({focus}, {effective_reviewer}): "
             f"verdict={verdict}, inline={posted_inline}, folded={folded}"
         )
         return "posted"
@@ -1479,6 +1678,11 @@ def cmd_seed(config: dict[str, Any], state: dict[str, Any]) -> int:
     return 0
 
 
+def _available_reviewers(target_reviewers: list[str], state: dict[str, Any]) -> list[str]:
+    now = time.time()
+    return [name for name in target_reviewers if state.get(quota_key(name), 0) <= now]
+
+
 def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, Any]) -> int:
     targeted = bool(args.repo or args.pr)
     gh_user = ""
@@ -1486,13 +1690,17 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
         if not (args.repo and args.pr):
             log("ERROR: --repo and --pr must be provided together.")
             return 2
-    cooldown_key = quota_key(args.reviewer)
-    quota_resume_at = state.get(cooldown_key, 0)
-    if quota_resume_at > time.time():
-        reset_at = dt.datetime.fromtimestamp(quota_resume_at).astimezone().isoformat(timespec="seconds")
-        log(f"{args.reviewer} quota cooldown until {reset_at}.")
+
+    requested_pool = list(ENSEMBLE_REVIEWERS) if args.reviewer == "ensemble" else [args.reviewer]
+    if not _available_reviewers(requested_pool, state):
+        resets = ", ".join(
+            f"{name} until {dt.datetime.fromtimestamp(state[quota_key(name)]).astimezone().isoformat(timespec='seconds')}"
+            for name in requested_pool
+        )
+        log(f"All requested reviewers in quota cooldown ({resets}).")
         if not args.dry_run:
             return 0
+
     if targeted:
         candidates = [p for p in collect_all_prs(config) if p.repo.name == args.repo and p.pr_id == str(args.pr)]
         if not candidates:
@@ -1512,35 +1720,67 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
             elif reason.startswith("ci-"):
                 log(f"Skipping {pr.state_key} ({pr.head_sha[:10]}): {reason}")
             continue
-        eligible += 1
-        if args.dry_run:
-            log(f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}, {reason}, {args.reviewer}): {pr.title}")
+
+        entry = state["prs"].get(pr.state_key) or {}
+        pending = pending_ensemble_reviewers(entry) if args.reviewer == "ensemble" else []
+        target_reviewers = pending or requested_pool
+        active_reviewers = _available_reviewers(target_reviewers, state)
+        if not active_reviewers:
+            log(f"Skipping {pr.state_key} ({pr.head_sha[:10]}): pending reviewers ({'+'.join(target_reviewers)}) in quota cooldown.")
             continue
 
-        log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}, {reason}): {pr.title}")
-        metrics = ReviewMetrics()
+        eligible += 1
+        if args.dry_run:
+            log(
+                f"[DRY-RUN] Would review {pr.state_key} ({pr.head_sha[:10]}, {reason}, "
+                f"{'+'.join(active_reviewers)}): {pr.title}"
+            )
+            continue
+
+        log(f"Reviewing {pr.state_key} ({pr.head_sha[:10]}, {reason}, {'+'.join(active_reviewers)}): {pr.title}")
+        metrics_by_reviewer: dict[str, ReviewMetrics] = {}
         started = time.monotonic()
         outcome = "failed"
         try:
-            outcome = review_single_pr(pr, config, state, metrics, args.reviewer)
+            outcome = review_single_pr(
+                pr,
+                config,
+                state,
+                reviewer=args.reviewer,
+                active_reviewers=active_reviewers,
+                target_reviewers=target_reviewers,
+                metrics_by_reviewer=metrics_by_reviewer,
+            )
+            if set(active_reviewers) - set((state["prs"].get(pr.state_key) or {}).get("reviewers") or []):
+                failures += 1
         except ReviewQuotaExhausted as exc:
             outcome = "quota-exhausted"
             failures += 1
-            state[cooldown_key] = time.time() + exc.cooldown_seconds
-            save_state(state)
             log(f"ERROR reviewing {pr.state_key}: {exc}")
-            log(f"Stopping the batch. Model review resumes after a {exc.cooldown_seconds}s quota cooldown.")
-            break
+            if not _available_reviewers(requested_pool, state):
+                log(f"Stopping the batch. All reviewers paused for quota cooldown.")
+                break
         except Exception as exc:
             failures += 1
             log(f"ERROR reviewing {pr.state_key}: {exc}")
         finally:
-            tokens = " ".join(f"{name}={metrics.usage.get(name, 'unavailable')}" for name in REVIEW_USAGE_FIELDS)
-            log(
-                f"Review metrics {pr.state_key} ({pr.head_sha[:10]}): reviewer={args.reviewer} outcome={outcome} "
-                f"elapsed_seconds={time.monotonic() - started:.2f} model_seconds={metrics.model_seconds:.2f} "
-                f"prompt_chars={metrics.prompt_chars} {tokens}"
-            )
+            elapsed = time.monotonic() - started
+            for name in active_reviewers:
+                m = metrics_by_reviewer.get(name) or ReviewMetrics()
+                ran_ok = name in ((state["prs"].get(pr.state_key) or {}).get("reviewers") or [])
+                rev_outcome = outcome if ran_ok or outcome == "failed" else (
+                    "quota-exhausted" if state.get(quota_key(name), 0) > time.time() else "failed"
+                )
+                tokens = " ".join(f"{field}={m.usage.get(field, 'unavailable')}" for field in REVIEW_USAGE_FIELDS)
+                log(
+                    f"Review metrics {pr.state_key} ({pr.head_sha[:10]}): reviewer={name} outcome={rev_outcome} "
+                    f"elapsed_seconds={elapsed:.2f} model_seconds={m.model_seconds:.2f} "
+                    f"prompt_chars={m.prompt_chars} {tokens}"
+                )
+
+        if not _available_reviewers(requested_pool, state):
+            log("Stopping the batch. All reviewers are now in quota cooldown.")
+            break
 
     if not eligible and not targeted:
         log("No new or updated PRs eligible for automated review.")
@@ -1548,13 +1788,15 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Auto-review GitHub and Bitbucket PRs with Codex.")
+    parser = argparse.ArgumentParser(
+        description="Auto-review GitHub and Bitbucket PRs with GPT-6.2 Sol and Gemini 4 Neon."
+    )
     parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without running a model.")
     parser.add_argument("--list", action="store_true", help="Show the next review focus or skip reason for every open PR.")
     parser.add_argument("--seed", action="store_true", help="Mark all currently-open PRs as seen without reviewing.")
     parser.add_argument("--repo", help="Target repository directory name (requires --pr).")
     parser.add_argument("--pr", help="Target PR ID/number for the next available pass (requires --repo).")
-    parser.add_argument("--reviewer", choices=REVIEWER_LABELS, help="Override the default Codex reviewer for one PR.")
+    parser.add_argument("--reviewer", choices=REVIEWER_LABELS, help="Override the default ensemble reviewer for one PR.")
     parser.add_argument("--compare-output", type=Path, help="Compare both reviewers without posting and save a JSON report.")
     parser.add_argument("--head", help="Expected full PR head SHA for a comparison.")
     args = parser.parse_args()
