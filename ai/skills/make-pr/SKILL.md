@@ -42,16 +42,27 @@ Squash all commits on the current feature/bugfix branch into one well-crafted co
    - **GitHub**: Run `which gh` — if not found, inform the user to install it (`brew install gh`) and HALT.
    - **Bitbucket**: Run `which bb` — if not found, inform the user to install it and HALT.
 
-### 1.3 Extract Ticket Number & Map Follow-Up Tickets in Play
+### 1.3 Extract Ticket Number, Resolve Ticket URL & Map Follow-Up Tickets in Play
 
 1. Inspect the branch name and commits for a ticket/issue pattern. Common patterns:
-   - `<PREFIX>-<NUMBER>` (e.g., `ot-12`, `ex-11`, `JIRA-1234`)
+   - `<PREFIX>-<NUMBER>` (e.g., `ot-12`, `ex-11`, `JIRA-1234`, Linear keys like `ENG-42`)
+   - Issue numbers (e.g., `#123`, `gh-123`, `issue-123`, `fix/123-description`)
    - `feat/<PREFIX>-<NUMBER>-description`
    - `feature/<PREFIX>-<NUMBER>-description`
    - `bugfix/<PREFIX>-<NUMBER>-description`
    - `fix/<PREFIX>-<NUMBER>-description`
-2. If found, store it as `TICKET_ID` (e.g., `OT-12`, `EX-11`). It will be appended to the commit message and PR title.
-3. Inspect the ticket and any related/in-play tickets so you know what work belongs to future follow-up tickets:
+2. If found, store it as `TICKET_ID` (e.g., `OT-12`, `EX-11`, `#123`). It will be appended to the commit message and PR title.
+3. Resolve the canonical `TICKET_URL` for wherever the ticket actually lives (do **not** assume the git host auto-links ticket keys, since the git repo and issue tracker may be different tools or repos):
+   - **YouTrack (`OT-*` or YouTrack project)**:
+     Get the active instance URL via `/opt/homebrew/bin/youtrack instance list --quiet` -> `<youtrack-base-url>/issue/<TICKET_ID>` (e.g., `https://gruntt.youtrack.cloud/issue/OT-12`).
+   - **Jira (`EX-*` or Jira project)**:
+     Get the configured server URL via `grep -E "^server:" ~/.config/.jira/.config.yml` (or `/opt/homebrew/bin/jira serverinfo`) -> `<jira-base-url>/browse/<TICKET_ID>`.
+   - **GitHub Issues (`#<NUMBER>` / `gh-<NUMBER>`)**:
+     Resolve via `gh issue view <NUMBER> --json url --jq .url` (pass `-R <owner>/<repo>` if the issue lives in another GitHub repo) -> `https://github.com/<owner>/<repo>/issues/<NUMBER>`.
+   - **Other trackers (GitLab Issues, Bitbucket Issues, Linear, Shortcut, etc.)**:
+     Check existing commits, plan/spec files, or the tracker's CLI/config for the issue URL (e.g., `<gitlab-repo-url>/-/issues/<NUMBER>`, `<bitbucket-repo-url>/issues/<NUMBER>`, `https://linear.app/<workspace>/issue/<TICKET_ID>`). If the tracker or base URL is ambiguous, ask the user rather than guessing.
+   Store this as `TICKET_URL`.
+4. Inspect the ticket and any related/in-play tickets so you know what work belongs to future follow-up tickets:
    - **YouTrack (`OT-*`)**:
      ```bash
      /opt/homebrew/bin/youtrack issue view <TICKET-ID> --comments 10 --quiet
@@ -64,8 +75,12 @@ Squash all commits on the current feature/bugfix branch into one well-crafted co
      /opt/homebrew/bin/jira issue view <TICKET-ID> --comments 5 --plain
      /opt/homebrew/bin/jira issue list -p <PROJECT> -s "To Do" -s "In Progress" -s "In Review" --plain
      ```
-4. Note any **critical gaps, partial wiring, or intentionally deferred work** in this PR (e.g., backend support awaiting a UI follow-up, pending cron/teardown jobs, or cross-repo changes) and match each to its future ticket ID and URL. If a critical gap has no follow-up ticket yet, flag it to the user and offer to create/link one via `youtrack` or `jira` before opening the PR.
-5. If no ticket pattern is found, proceed without a primary `TICKET_ID` (still note any known follow-up tickets if applicable).
+   - **GitHub Issues**:
+     ```bash
+     gh issue view <NUMBER> --comments
+     ```
+5. Note any **critical gaps, partial wiring, or intentionally deferred work** in this PR (e.g., backend support awaiting a UI follow-up, pending cron/teardown jobs, or cross-repo changes) and match each to its future ticket ID and URL. If a critical gap has no follow-up ticket yet, flag it to the user and offer to create/link one in the project's tracker before opening the PR.
+6. If no ticket pattern is found, proceed without a primary `TICKET_ID` (still note any known follow-up tickets if applicable).
 
 ### 1.4 Find and Read the Plan (if one exists)
 
@@ -201,16 +216,19 @@ For One Trick (`OT-*`), use `[<TICKET_ID>]: <Concise description of the change>`
 
 ## Ticket
 
-Closes <TICKET_ID>
+Closes [<TICKET_ID>](<TICKET_URL>)
 ```
+
+*(If no `TICKET_URL` could be verified, fall back to `Closes <TICKET_ID>`.)*
 
 ### 4.3 Rules for the PR Body
 
+- **Always link ticket numbers in the PR body**: Whenever a ticket or issue number appears anywhere in the PR body (`## Ticket`, `## Summary`, `## Follow-Up Work & Known Gaps`, etc.), format it as a clickable Markdown link `[<TICKET_ID>](<TICKET_URL>)` pointing to its tracker (YouTrack, Jira, GitHub Issues, Linear, etc.) rather than relying on git-host auto-linking. PR titles are plain text on GitHub and Bitbucket, so keep `<TICKET_ID>` unlinked in the title.
 - **Write from the plan's perspective** if a plan was used. The plan captures intent — translate it into reviewer-friendly language.
 - **Focus on why before how**. Reviewers need to understand the motivation before the implementation.
 - **Group by feature/concern**, not by file. A reviewer should understand what changed conceptually.
-- **Document critical gaps and follow-ups** under `## Follow-Up Work & Known Gaps`. For Jira, link the follow-up tickets directly. For One Trick, describe related work by name in the PR and keep issue links in YouTrack.
-- **One Trick PR stage sync**. YouTrack attaches PRs to issues mentioned in the title or body, and the project workflow changes the Stage of each linked issue when the PR status changes. Before publication, check the final title and body, including Markdown link targets and generated handoff text, for `OT-*` IDs. Include only the ticket the PR delivers. Omit parent, sibling, and follow-up IDs and URLs.
+- **Document critical gaps and follow-ups** under `## Follow-Up Work & Known Gaps`. For Jira, GitHub Issues, and other trackers, link the follow-up tickets directly (`[<FOLLOWUP_ID>](<FOLLOWUP_URL>)`). For One Trick, describe related work by name in the PR and keep issue links in YouTrack.
+- **One Trick PR stage sync**. YouTrack attaches PRs to issues mentioned in the title or body, and the project workflow changes the Stage of each linked issue when the PR status changes. Before publication, check the final title and body, including Markdown link targets and generated handoff text, for `OT-*` IDs. Include only the ticket the PR delivers (e.g., `Closes [OT-12](https://gruntt.youtrack.cloud/issue/OT-12)`). Omit parent, sibling, and follow-up IDs and URLs.
 - **Keep it scannable**. Use headings, bullets, and short paragraphs. No walls of text.
 - **Include testing instructions**. Even brief ones help reviewers verify.
 
@@ -294,9 +312,9 @@ Present the options:
   - `git rm <plan files>`
   - `git commit -m "chore: remove completed plan for <track description>"`
   - `git push -u origin chore/cleanup-<track_id>-plan`
-  - Create a PR using the platform CLI detected in Step 1.2:
-    - **GitHub**: `gh pr create --title "chore: Remove completed plan for <track description>" --body "Cleanup of plan/spec files after <TICKET_ID or feature> was merged."`
-    - **Bitbucket**: `bb pr create --title "chore: Remove completed plan for <track description>" --source "chore/cleanup-<track_id>-plan" --destination "<base branch>" --description "Cleanup of plan/spec files after <TICKET_ID or feature> was merged."`
+  - Create a PR using the platform CLI detected in Step 1.2 (linking `[<TICKET_ID>](<TICKET_URL>)` in the body when available, or referencing the feature name for One Trick if the ticket is already closed):
+    - **GitHub**: `gh pr create --title "chore: Remove completed plan for <track description>" --body "Cleanup of plan/spec files after [<TICKET_ID>](<TICKET_URL>) (or <feature>) was merged."`
+    - **Bitbucket**: `bb pr create --title "chore: Remove completed plan for <track description>" --source "chore/cleanup-<track_id>-plan" --destination "<base branch>" --description "Cleanup of plan/spec files after [<TICKET_ID>](<TICKET_URL>) (or <feature>) was merged."`
   - Return to the original branch: `git checkout <original_branch>`
   - Return the cleanup PR URL.
 - **Keep**: Do nothing.
@@ -313,5 +331,5 @@ Present the options:
 - If no plan exists, reconstruct the narrative from commits and diffs — do not leave the PR description empty or generic.
 - **Avoid reading the full diff for large changesets** — use `--stat` first, then targeted reads. Full diffs on 30+ files can blow up context.
 - **Always run `--help` on the platform CLI** if a command fails with an unknown flag error, then retry with the correct syntax.
-- **Always include `Closes: <TICKET_ID>`** in commit footer and `Closes <TICKET_ID>` in PR body to auto-close tickets when merged.
+- **Always include `Closes: <TICKET_ID>`** in commit footer and **`Closes [<TICKET_ID>](<TICKET_URL>)`** in the PR body so every ticket reference links directly to its tracker (YouTrack, Jira, GitHub Issues, etc.) instead of relying on git-host auto-linking.
 - Apply the project's ticket-linking rules to the final PR title and body, including `## Follow-Up Work & Known Gaps`.

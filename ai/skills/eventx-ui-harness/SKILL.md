@@ -53,4 +53,4 @@ Follow the deterministic CLI state machine at `~/.local/bin/eventx-ui-harness` i
      ```bash
      eventx-ui-harness handoff
      ```
-   - Use `make-pr` (`bb pr create`) to open the Bitbucket PR, including the handoff verification evidence, `## Follow-Up Work & Known Gaps` linked to any follow-up `EX-*` tickets, and `Closes <TICKET-ID>`.
+   - Use `make-pr` (`bb pr create`) to open the Bitbucket PR, including the handoff verification evidence, `## Follow-Up Work & Known Gaps` linked to any follow-up `EX-*` tickets, and `Closes [<TICKET-ID>](<TICKET-URL>)`.
