@@ -1,0 +1,64 @@
+# Nightly Local-Model Audit (`launchd` + LM Studio)
+
+Runs three latency-tolerant background jobs nightly at **2:00 AM** using your local LM Studio server (`http://localhost:1234/v1`, default model `qwen/qwen4-35b-a3b`), saving morning markdown reports to `~/.local/state/nightly-audit/reports/YYYY-MM-DD/`.
+
+## Jobs
+
+| Job | Scope | Output |
+| --- | --- | --- |
+| `digest` | `pr-auto-review` logs & state (last 24h, falls back to 7d if quiet) | `review-log-digest.md` |
+| `docs-drift` | Recent git history vs. `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/*.md` | `<repo>-docs-drift.md` |
+| `dead-code` | Deterministic scan (large files, single-file symbols, TODOs, debug prints) triaged by LLM | `<repo>-dead-code.md` |
+
+Every run writes a combined `SUMMARY.md` and updates `~/.local/state/nightly-audit/latest.json` (read by the SwiftBar menu bar widget).
+
+## Default Repos
+
+- **EventX:** `backend`, `webapp`, `mobile`
+- **OneTrick:** `oneTrick`, `oneTrickUI`
+- **Configs:** `Configs`
+
+Set `"all_repos": true` (or specify `"repos": [...]`) in `~/.config/nightly-audit/config.json` to cover all 13 repos discovered across `~/Documents/projects` and `~/WebStormProjects`.
+
+## Usage
+
+```bash
+# Preview plan and verify LM Studio connectivity
+nightly-audit --dry-run
+
+# List selected repositories
+nightly-audit --list-repos
+
+# Run just the PR review & log digest right now
+nightly-audit --jobs digest
+
+# Run docs drift + dead-code triage for one repo
+nightly-audit --jobs docs-drift,dead-code --repo oneTrickUI
+
+# Run with a different LM Studio model
+nightly-audit --model qwen/qwen3.8-27b
+
+# Optional: open Draft PRs on GitHub with the repo reports
+nightly-audit --jobs docs-drift,dead-code --repo oneTrickUI --open-draft-prs
+```
+
+Because `pr-auto-review` skips draft PRs by default, automated Draft PRs opened with `--open-draft-prs` will not trigger cloud PR reviews.
+
+## Optional Overrides (`~/.config/nightly-audit/config.json`)
+
+```json
+{
+  "base_url": "http://localhost:1234/v1",
+  "model": "qwen/qwen4-35b-a3b",
+  "temperature": 0.1,
+  "max_tokens": 4096,
+  "timeout_seconds": 300,
+  "repos": ["backend", "webapp", "mobile", "oneTrick", "oneTrickUI", "Configs"],
+  "all_repos": false,
+  "jobs": ["digest", "docs-drift", "dead-code"],
+  "digest_days": 1,
+  "docs_drift_days": 14,
+  "large_file_lines": 350,
+  "open_draft_prs": false
+}
+```

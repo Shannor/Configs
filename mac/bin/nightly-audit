@@ -1,0 +1,749 @@
+#!/usr/bin/env python3
+"""Nightly local-model audit runner backed by LM Studio's OpenAI-compatible API."""
+from __future__ import annotations
+
+import argparse
+import collections
+import dataclasses
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+CONFIG_FILE = Path.home() / ".config" / "nightly-audit" / "config.json"
+STATE_DIR = Path.home() / ".local" / "state" / "nightly-audit"
+REPORTS_DIR = STATE_DIR / "reports"
+LATEST_FILE = STATE_DIR / "latest.json"
+LOCK_FILE = STATE_DIR / "run.lock"
+
+PR_REVIEW_STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
+PR_REVIEW_STATE_FILE = PR_REVIEW_STATE_DIR / "state.json"
+PR_REVIEW_LOG_FILE = PR_REVIEW_STATE_DIR / "launchd.log"
+
+DEFAULT_REPOS = ["backend", "webapp", "mobile", "oneTrick", "oneTrickUI", "Configs"]
+DEFAULT_JOBS = ("digest", "docs-drift", "dead-code")
+DEFAULT_MODEL = "qwen/qwen4-35b-a3b"
+DEFAULT_BASE_URL = "http://localhost:1234/v1"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "base_url": DEFAULT_BASE_URL,
+    "model": DEFAULT_MODEL,
+    "temperature": 0.1,
+    "max_tokens": 4096,
+    "timeout_seconds": 300,
+    "projects_dir": str(Path.home() / "Documents" / "projects"),
+    "additional_projects_dirs": [str(Path.home() / "WebStormProjects")],
+    "repos": list(DEFAULT_REPOS),
+    "all_repos": False,
+    "exclude_repos": [],
+    "jobs": list(DEFAULT_JOBS),
+    "digest_days": 1,
+    "docs_drift_days": 14,
+    "large_file_lines": 350,
+    "open_draft_prs": False,
+}
+
+DOC_CANDIDATES = ("AGENTS.md", "CLAUDE.md", "README.md")
+SOURCE_EXTS = (".go", ".ts", ".tsx", ".js", ".jsx", ".py")
+IGNORE_PATH_PARTS = (
+    "/node_modules/",
+    "/vendor/",
+    "/dist/",
+    "/build/",
+    "/.git/",
+    "/generated/",
+    "/gen/",
+    "/__pycache__/",
+    "/.playwright-cli/",
+    "/coverage/",
+)
+
+METRICS_RE = re.compile(
+    r"^\[(?P<ts>[^\]]+)\] Review metrics (?P<key>\S+) \((?P<sha>[^)]+)\): "
+    r"reviewer=(?P<reviewer>\S+) outcome=(?P<outcome>\S+) "
+    r"elapsed_seconds=(?P<elapsed>[\d.]+) model_seconds=(?P<model>[\d.]+) "
+    r"prompt_chars=(?P<prompt_chars>\d+)"
+    r"(?:.*?\btotal_tokens=(?P<total_tokens>\d+|unavailable))?"
+)
+LOG_LINE_RE = re.compile(r"^\[(?P<ts>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (?P<msg>.*)$")
+EXPORT_RE_BY_EXT = {
+    ".go": re.compile(r"^(?:func|type)\s+([A-Z][A-Za-z0-9_]*)\b"),
+    ".ts": re.compile(r"^export\s+(?:async\s+)?(?:function|const|class|type|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ".tsx": re.compile(r"^export\s+(?:async\s+)?(?:function|const|class|type|interface|enum)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ".js": re.compile(r"^export\s+(?:async\s+)?(?:function|const|class)\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ".py": re.compile(r"^(?:def|class)\s+([a-zA-Z][a-zA-Z0-9_]*)\b"),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class RepoInfo:
+    name: str
+    path: Path
+    platform: str
+    remote_url: str
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def run_cmd(args: list[str], cwd: Path | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        env=env,
+    )
+
+
+def load_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_FILE.is_file():
+        user_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(user_cfg, dict):
+            cfg.update(user_cfg)
+    return cfg
+
+
+def discover_repos(config: dict[str, Any]) -> list[RepoInfo]:
+    dirs = [config["projects_dir"], *(config.get("additional_projects_dirs") or [])]
+    roots = list(dict.fromkeys(Path(d).expanduser().resolve() for d in dirs))
+    excluded = set(config.get("exclude_repos") or [])
+    repos: list[RepoInfo] = []
+    seen_names: set[str] = set()
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if entry.name in excluded or entry.name in seen_names or not entry.is_dir():
+                continue
+            if not (entry / ".git").is_dir():
+                continue
+            res = run_cmd(["git", "-C", str(entry), "remote", "get-url", "origin"], timeout=15)
+            if res.returncode != 0:
+                continue
+            remote = res.stdout.strip()
+            if "github.com" in remote:
+                platform = "github"
+            elif "bitbucket.org" in remote:
+                platform = "bitbucket"
+            else:
+                continue
+            seen_names.add(entry.name)
+            repos.append(RepoInfo(name=entry.name, path=entry, platform=platform, remote_url=remote))
+    return repos
+
+
+def select_repos(config: dict[str, Any], repo_filters: list[str] | None = None) -> list[RepoInfo]:
+    all_repos = discover_repos(config)
+    if repo_filters:
+        wanted = set(repo_filters)
+        return [r for r in all_repos if r.name in wanted]
+    if config.get("all_repos"):
+        return all_repos
+    wanted = set(config.get("repos") or DEFAULT_REPOS)
+    return [r for r in all_repos if r.name in wanted]
+
+
+def list_lmstudio_models(base_url: str, timeout: int = 10) -> list[str]:
+    url = f"{base_url.rstrip('/')}/models"
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8") or "{}")
+    return [str(item.get("id") or "") for item in payload.get("data") or [] if item.get("id")]
+
+
+def call_lmstudio(
+    base_url: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    temperature: float = 0.1,
+    max_tokens: int = 4096,
+    timeout_seconds: int = 300,
+) -> tuple[str, dict[str, int]]:
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"LM Studio HTTP {exc.code}: {err_body[:400]}") from exc
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"LM Studio request failed: {exc}") from exc
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError("LM Studio returned no choices")
+    message = (choices[0].get("message") or {}).get("content") or ""
+    if not str(message).strip():
+        raise RuntimeError("LM Studio returned empty content")
+    raw_usage = data.get("usage") or {}
+    usage = {k: int(v) for k, v in raw_usage.items() if isinstance(v, (int, float))}
+    return str(message).strip(), usage
+
+
+def collect_digest_data(days: int = 1) -> dict[str, Any]:
+    cutoff = dt.datetime.now() - dt.timedelta(days=days)
+    cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S")
+
+    metrics_rows: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    errors: list[str] = []
+    handed_off_events: list[str] = []
+
+    if PR_REVIEW_LOG_FILE.is_file():
+        lines = PR_REVIEW_LOG_FILE.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in lines:
+            lm = LOG_LINE_RE.match(line)
+            if not lm or lm.group("ts") < cutoff_str:
+                continue
+            msg = lm.group("msg")
+            if mm := METRICS_RE.match(line):
+                tok = mm.group("total_tokens")
+                metrics_rows.append({
+                    "ts": mm.group("ts"),
+                    "key": mm.group("key"),
+                    "reviewer": mm.group("reviewer"),
+                    "outcome": mm.group("outcome"),
+                    "elapsed": float(mm.group("elapsed")),
+                    "model_seconds": float(mm.group("model")),
+                    "total_tokens": int(tok) if tok and tok.isdigit() else 0,
+                })
+            elif "ERROR" in msg:
+                errors.append(f"[{lm.group('ts')}] {msg[:240]}")
+            elif "WARN:" in msg and "Bitbucket commit status auth not configured" not in msg:
+                warnings.append(f"[{lm.group('ts')}] {msg[:240]}")
+            elif "handed off to human" in msg:
+                handed_off_events.append(f"[{lm.group('ts')}] {msg[:240]}")
+
+    elapsed_by_run: dict[tuple[str, str], float] = {}
+    tokens_by_reviewer: dict[str, int] = collections.Counter()
+    outcomes_by_reviewer: dict[str, int] = collections.Counter()
+    for row in metrics_rows:
+        run_key = (row["key"], row["ts"][:16])
+        elapsed_by_run[run_key] = max(elapsed_by_run.get(run_key, 0.0), row["elapsed"])
+        tokens_by_reviewer[row["reviewer"]] += row["total_tokens"]
+        outcomes_by_reviewer[f"{row['reviewer']}:{row['outcome']}"] += 1
+
+    elapsed_vals = list(elapsed_by_run.values())
+
+    verdicts: dict[str, int] = collections.Counter()
+    recent_prs: list[dict[str, Any]] = []
+    if PR_REVIEW_STATE_FILE.is_file():
+        state = json.loads(PR_REVIEW_STATE_FILE.read_text(encoding="utf-8"))
+        cutoff_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)).isoformat()
+        for key, entry in sorted((state.get("prs") or {}).items()):
+            reviewed_at = str(entry.get("reviewed_at") or "")
+            if reviewed_at >= cutoff_iso:
+                verdict = str(entry.get("verdict") or entry.get("status") or "unknown")
+                verdicts[verdict] += 1
+                recent_prs.append({
+                    "key": key,
+                    "pass": entry.get("review_count"),
+                    "verdict": verdict,
+                    "handed_off": bool(entry.get("handed_off")),
+                    "title": str(entry.get("title") or "")[:90],
+                })
+
+    return {
+        "window_days": days,
+        "pr_runs": len(elapsed_vals),
+        "avg_elapsed_s": round(statistics.mean(elapsed_vals), 1) if elapsed_vals else 0.0,
+        "median_elapsed_s": round(statistics.median(elapsed_vals), 1) if elapsed_vals else 0.0,
+        "max_elapsed_s": round(max(elapsed_vals), 1) if elapsed_vals else 0.0,
+        "verdicts": dict(verdicts),
+        "tokens_by_reviewer": dict(tokens_by_reviewer),
+        "outcomes_by_reviewer": dict(outcomes_by_reviewer),
+        "handed_off_count": len(handed_off_events),
+        "handed_off_events": handed_off_events[-15:],
+        "error_count": len(errors),
+        "errors": errors[-15:],
+        "warning_count": len(warnings),
+        "warnings": warnings[-15:],
+        "recent_prs": recent_prs[:25],
+    }
+
+
+def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    days = int(config.get("digest_days") or 1)
+    data = collect_digest_data(days=days)
+    if data["pr_runs"] == 0 and days == 1:
+        data = collect_digest_data(days=7)
+
+    system_prompt = (
+        "You are a concise engineering operations analyst. Analyze the provided PR auto-review "
+        "metrics and logs. Write a practical markdown morning digest covering: (1) Health & throughput, "
+        "(2) Approval vs. handoff patterns, (3) Notable errors/warnings or quota issues, and "
+        "(4) 3-5 concrete next actions. Only state facts supported by the provided data."
+    )
+    user_prompt = "PR auto-review telemetry JSON:\n```json\n" + json.dumps(data, indent=2) + "\n```"
+
+    started = time.monotonic()
+    body, usage = call_lmstudio(
+        config["base_url"],
+        config["model"],
+        system_prompt,
+        user_prompt,
+        temperature=float(config["temperature"]),
+        max_tokens=int(config["max_tokens"]),
+        timeout_seconds=int(config["timeout_seconds"]),
+    )
+    elapsed = time.monotonic() - started
+
+    report_path = out_dir / "review-log-digest.md"
+    header = (
+        f"# PR Review & Log Digest ({dt.date.today().isoformat()})\n\n"
+        f"- **Model:** `{config['model']}`\n"
+        f"- **Window:** last {data['window_days']} day(s)\n"
+        f"- **PR runs:** {data['pr_runs']} (avg `{data['avg_elapsed_s']}s`, median `{data['median_elapsed_s']}s`, max `{data['max_elapsed_s']}s`)\n"
+        f"- **Verdicts:** `{json.dumps(data['verdicts'])}`\n"
+        f"- **Handed off:** {data['handed_off_count']} | **Errors:** {data['error_count']} | **Warnings:** {data['warning_count']}\n"
+        f"- **Generation time:** {elapsed:.1f}s\n\n---\n\n"
+    )
+    report_path.write_text(header + body + "\n", encoding="utf-8")
+    return {
+        "job": "digest",
+        "repo": "all",
+        "path": str(report_path),
+        "elapsed_seconds": round(elapsed, 1),
+        "usage": usage,
+        "summary": f"{data['pr_runs']} PR runs, {data['handed_off_count']} handed off, {data['error_count']} errors",
+    }
+
+
+def _should_skip_relpath(relpath: str) -> bool:
+    padded = f"/{relpath}"
+    if any(part in padded for part in IGNORE_PATH_PARTS):
+        return True
+    name = os.path.basename(relpath)
+    if name.endswith((".min.js", ".generated.ts", ".pb.go", "_gen.go", ".d.ts")):
+        return True
+    return False
+
+
+def _is_test_file(relpath: str) -> bool:
+    name = os.path.basename(relpath).lower()
+    return (
+        name.endswith("_test.go")
+        or ".test." in name
+        or ".spec." in name
+        or name.startswith("test_")
+        or "/tests/" in f"/{relpath}"
+    )
+
+
+def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    days = int(config.get("docs_drift_days") or 14)
+    git_log = run_cmd(["git", "-C", str(repo.path), "log", f"--since={days} days ago", "--stat", "-n", "25"], timeout=30)
+    log_text = git_log.stdout.strip()[:8000] or "(no recent commits)"
+
+    doc_files: list[Path] = []
+    for name in DOC_CANDIDATES:
+        candidate = repo.path / name
+        if candidate.is_file():
+            doc_files.append(candidate)
+    docs_dir = repo.path / "docs"
+    if docs_dir.is_dir():
+        for p in sorted(docs_dir.rglob("*.md"))[:6]:
+            if p not in doc_files:
+                doc_files.append(p)
+
+    doc_sections: list[str] = []
+    budget = 18000
+    for doc_path in doc_files:
+        if budget <= 0:
+            break
+        rel = doc_path.relative_to(repo.path)
+        content = doc_path.read_text(encoding="utf-8", errors="replace")[: min(5000, budget)]
+        budget -= len(content)
+        doc_sections.append(f"### `{rel}`\n```markdown\n{content}\n```")
+
+    system_prompt = (
+        "You are auditing repository documentation for drift against recent commits. "
+        "Only report concrete, high-confidence mismatches (stale paths, renamed commands, flags, "
+        "removed scripts, contradicted workflows, or missing setup steps introduced by recent commits). "
+        "Do NOT invent style nits. Output concise markdown with a prioritized checklist. "
+        "If no concrete drift is evident, say 'No clear drift detected.'"
+    )
+    user_prompt = (
+        f"Repository: `{repo.name}`\n\n"
+        f"## Recent Git Activity (last {days} days)\n```\n{log_text}\n```\n\n"
+        f"## Current Documentation\n\n" + ("\n\n".join(doc_sections) or "(no standard doc files found)")
+    )
+
+    started = time.monotonic()
+    body, usage = call_lmstudio(
+        config["base_url"],
+        config["model"],
+        system_prompt,
+        user_prompt,
+        temperature=float(config["temperature"]),
+        max_tokens=int(config["max_tokens"]),
+        timeout_seconds=int(config["timeout_seconds"]),
+    )
+    elapsed = time.monotonic() - started
+
+    report_path = out_dir / f"{repo.name}-docs-drift.md"
+    header = (
+        f"# Docs Drift Audit: `{repo.name}` ({dt.date.today().isoformat()})\n\n"
+        f"- **Model:** `{config['model']}`\n"
+        f"- **Lookback:** last {days} days\n"
+        f"- **Docs scanned:** {', '.join(f'`{p.relative_to(repo.path)}`' for p in doc_files) or 'none'}\n"
+        f"- **Generation time:** {elapsed:.1f}s\n\n---\n\n"
+    )
+    report_path.write_text(header + body + "\n", encoding="utf-8")
+    return {
+        "job": "docs-drift",
+        "repo": repo.name,
+        "path": str(report_path),
+        "elapsed_seconds": round(elapsed, 1),
+        "usage": usage,
+        "summary": f"{len(doc_files)} docs checked",
+    }
+
+
+def scan_dead_code_signals(repo: RepoInfo, large_file_lines: int = 350) -> dict[str, Any]:
+    ls_res = run_cmd(["git", "-C", str(repo.path), "ls-files"], timeout=30)
+    files = [f for f in ls_res.stdout.splitlines() if f.endswith(SOURCE_EXTS) and not _should_skip_relpath(f)]
+
+    large_files: list[dict[str, Any]] = []
+    todos: list[str] = []
+    debug_prints: list[str] = []
+    unused_candidates: list[dict[str, Any]] = []
+    checked_exports = 0
+
+    for rel in files:
+        if _is_test_file(rel):
+            continue
+        full = repo.path / rel
+        try:
+            text = full.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = text.splitlines()
+        if len(lines) >= large_file_lines:
+            large_files.append({"path": rel, "lines": len(lines)})
+
+        ext = os.path.splitext(rel)[1]
+        exp_re = EXPORT_RE_BY_EXT.get(ext)
+        for idx, line in enumerate(lines, 1):
+            if len(todos) < 25 and re.search(r"\b(TODO|FIXME|HACK)\b", line):
+                todos.append(f"{rel}:{idx}: {line.strip()[:120]}")
+            if len(debug_prints) < 20 and re.search(r"\b(console\.log|fmt\.Println|debugger;)\b", line):
+                debug_prints.append(f"{rel}:{idx}: {line.strip()[:120]}")
+            if exp_re and checked_exports < 60 and len(unused_candidates) < 20:
+                m = exp_re.match(line)
+                if m:
+                    sym = m.group(1)
+                    if sym in {"main", "init", "default", "App", "Handler", "New"} or len(sym) < 4:
+                        continue
+                    checked_exports += 1
+                    grep = run_cmd(["git", "-C", str(repo.path), "grep", "-l", "-w", sym], timeout=10)
+                    hits = [h for h in grep.stdout.splitlines() if h]
+                    if len(hits) <= 1:
+                        unused_candidates.append({"path": rel, "line": idx, "symbol": sym, "refs": len(hits)})
+
+    large_files.sort(key=lambda x: x["lines"], reverse=True)
+    return {
+        "source_files_scanned": len(files),
+        "large_files": large_files[:20],
+        "single_file_symbols": unused_candidates,
+        "todos": todos,
+        "debug_prints": debug_prints,
+    }
+
+
+def run_dead_code_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    signals = scan_dead_code_signals(repo, large_file_lines=int(config.get("large_file_lines") or 350))
+    system_prompt = (
+        "You are triaging dead-code and hygiene signals for a developer. Prioritize genuinely "
+        "actionable cleanup items and explicitly call out likely false positives (e.g. framework "
+        "entry points, HTTP handlers, CLI commands, or exported package APIs). Group recommended "
+        "cleanups into small, safe, single-concern PR slices. Do not invent file paths not present "
+        "in the provided JSON."
+    )
+    user_prompt = (
+        f"Repository: `{repo.name}`\n\n"
+        "Deterministic scan signals:\n```json\n" + json.dumps(signals, indent=2) + "\n```"
+    )
+
+    started = time.monotonic()
+    body, usage = call_lmstudio(
+        config["base_url"],
+        config["model"],
+        system_prompt,
+        user_prompt,
+        temperature=float(config["temperature"]),
+        max_tokens=int(config["max_tokens"]),
+        timeout_seconds=int(config["timeout_seconds"]),
+    )
+    elapsed = time.monotonic() - started
+
+    report_path = out_dir / f"{repo.name}-dead-code.md"
+    header = (
+        f"# Dead-Code & Hygiene Triage: `{repo.name}` ({dt.date.today().isoformat()})\n\n"
+        f"- **Model:** `{config['model']}`\n"
+        f"- **Source files scanned:** {signals['source_files_scanned']}\n"
+        f"- **Large files:** {len(signals['large_files'])} | **Single-file symbols:** {len(signals['single_file_symbols'])} | "
+        f"**TODO/FIXME:** {len(signals['todos'])} | **Debug prints:** {len(signals['debug_prints'])}\n"
+        f"- **Generation time:** {elapsed:.1f}s\n\n---\n\n"
+    )
+    report_path.write_text(header + body + "\n", encoding="utf-8")
+    return {
+        "job": "dead-code",
+        "repo": repo.name,
+        "path": str(report_path),
+        "elapsed_seconds": round(elapsed, 1),
+        "usage": usage,
+        "summary": (
+            f"{len(signals['single_file_symbols'])} candidate symbols, "
+            f"{len(signals['large_files'])} large files, {len(signals['todos'])} TODOs"
+        ),
+    }
+
+
+def open_draft_pr_for_repo(repo: RepoInfo, date_str: str, repo_reports: list[dict[str, Any]]) -> str | None:
+    if repo.platform != "github":
+        log(f"Skipping Draft PR for {repo.name}: automated draft PRs currently support GitHub repos only.")
+        return None
+    if not repo_reports:
+        return None
+
+    branch = f"chore/nightly-audit-{date_str}"
+    wt_path = STATE_DIR / "worktrees" / f"{repo.name}-{date_str}"
+    if wt_path.exists():
+        run_cmd(["git", "-C", str(repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+        shutil.rmtree(wt_path, ignore_errors=True)
+    wt_path.parent.mkdir(parents=True, exist_ok=True)
+
+    head_ref = run_cmd(["git", "-C", str(repo.path), "symbolic-ref", "refs/remotes/origin/HEAD"], timeout=15)
+    base_branch = head_ref.stdout.strip().rsplit("/", 1)[-1] if head_ref.returncode == 0 else "main"
+    run_cmd(["git", "-C", str(repo.path), "fetch", "origin", base_branch], timeout=60)
+    add_res = run_cmd(
+        ["git", "-C", str(repo.path), "worktree", "add", "-B", branch, str(wt_path), f"origin/{base_branch}"],
+        timeout=60,
+    )
+    if add_res.returncode != 0:
+        log(f"WARN: could not create draft PR worktree for {repo.name}: {add_res.stderr.strip()}")
+        return None
+
+    try:
+        dest = wt_path / "docs" / "nightly-audits" / f"{date_str}.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        combined = "\n\n---\n\n".join(Path(r["path"]).read_text(encoding="utf-8") for r in repo_reports)
+        dest.write_text(combined, encoding="utf-8")
+
+        run_cmd(["git", "-C", str(wt_path), "add", str(dest.relative_to(wt_path))], timeout=20)
+        commit_res = run_cmd(
+            ["git", "-C", str(wt_path), "commit", "-m", f"Add nightly audit report for {date_str}"],
+            timeout=20,
+        )
+        if commit_res.returncode != 0:
+            log(f"No draft PR changes to commit for {repo.name}")
+            return None
+        push_res = run_cmd(["git", "-C", str(wt_path), "push", "-u", "origin", branch], timeout=60)
+        if push_res.returncode != 0:
+            log(f"WARN: push failed for {repo.name}: {push_res.stderr.strip()}")
+            return None
+        pr_res = run_cmd(
+            [
+                "gh", "pr", "create", "--draft",
+                "--title", f"Nightly audit report ({date_str})",
+                "--body", f"Automated local-model audit report for `{repo.name}` generated on {date_str}.",
+                "--base", base_branch,
+                "--head", branch,
+            ],
+            cwd=wt_path,
+            timeout=60,
+        )
+        if pr_res.returncode != 0:
+            log(f"WARN: gh pr create --draft failed for {repo.name}: {pr_res.stderr.strip()}")
+            return None
+        return pr_res.stdout.strip()
+    finally:
+        run_cmd(["git", "-C", str(repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+        shutil.rmtree(wt_path, ignore_errors=True)
+        run_cmd(["git", "-C", str(repo.path), "worktree", "prune"], timeout=15)
+
+
+def write_summary(out_dir: Path, date_str: str, model: str, results: list[dict[str, Any]], errors: list[str], draft_urls: list[str]) -> Path:
+    summary_path = out_dir / "SUMMARY.md"
+    lines = [
+        f"# Nightly Local-Model Audit — {date_str}",
+        "",
+        f"- **Model:** `{model}`",
+        f"- **Reports generated:** {len(results)}",
+        f"- **Errors:** {len(errors)}",
+        f"- **Total model time:** {sum(r['elapsed_seconds'] for r in results):.1f}s",
+        "",
+        "## Reports",
+        "",
+        "| Job | Repo | Time | Summary | File |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for r in results:
+        lines.append(
+            f"| `{r['job']}` | `{r['repo']}` | {r['elapsed_seconds']}s | {r['summary']} | [{Path(r['path']).name}]({r['path']}) |"
+        )
+    if draft_urls:
+        lines.extend(["", "## Draft PRs Opened", ""])
+        for url in draft_urls:
+            lines.append(f"- {url}")
+    if errors:
+        lines.extend(["", "## Errors", ""])
+        for err in errors:
+            lines.append(f"- {err}")
+    summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return summary_path
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run nightly local-model audits via LM Studio.")
+    parser.add_argument("--jobs", help="Comma-separated jobs: digest,docs-drift,dead-code")
+    parser.add_argument("--repo", action="append", help="Limit to specific repo name (repeatable).")
+    parser.add_argument("--model", help="Override LM Studio model id.")
+    parser.add_argument("--days", type=int, help="Override digest lookback days.")
+    parser.add_argument("--open-draft-prs", action="store_true", help="Open Draft PRs on GitHub with repo reports.")
+    parser.add_argument("--dry-run", action="store_true", help="Print plan and check LM Studio without generating.")
+    parser.add_argument("--list-repos", action="store_true", help="List selected repos and exit.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    config = load_config()
+    if args.model:
+        config["model"] = args.model
+    if args.days:
+        config["digest_days"] = args.days
+    if args.open_draft_prs:
+        config["open_draft_prs"] = True
+
+    jobs = [j.strip() for j in (args.jobs.split(",") if args.jobs else config["jobs"]) if j.strip()]
+    repos = select_repos(config, args.repo)
+
+    if args.list_repos:
+        for repo in repos:
+            print(f"{repo.platform:10s} {repo.name:20s} {repo.path}")
+        return 0
+
+    try:
+        available_models = list_lmstudio_models(config["base_url"])
+    except Exception as exc:
+        log(f"LM Studio server unavailable at {config['base_url']}: {exc}")
+        return 1 if (args.dry_run or args.repo) else 0
+
+    if config["model"] not in available_models:
+        log(f"WARN: configured model '{config['model']}' not listed in LM Studio models: {available_models[:5]}")
+
+    if args.dry_run:
+        log(f"[DRY-RUN] LM Studio reachable at {config['base_url']} ({len(available_models)} models).")
+        log(f"[DRY-RUN] Model: {config['model']}")
+        log(f"[DRY-RUN] Jobs: {', '.join(jobs)}")
+        log(f"[DRY-RUN] Repos: {', '.join(r.name for r in repos)}")
+        log(f"[DRY-RUN] Reports dir: {REPORTS_DIR / dt.date.today().isoformat()}")
+        log(f"[DRY-RUN] Open Draft PRs: {bool(config.get('open_draft_prs'))}")
+        return 0
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("w", encoding="utf-8") as lock_fp:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("Another nightly-audit run is already in progress; exiting.")
+            return 0
+
+        date_str = dt.date.today().isoformat()
+        out_dir = REPORTS_DIR / date_str
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        results: list[dict[str, Any]] = []
+        errors: list[str] = []
+        draft_urls: list[str] = []
+
+        if "digest" in jobs:
+            log(f"Running digest with {config['model']}...")
+            try:
+                res = run_digest_job(config, out_dir)
+                results.append(res)
+                log(f"Finished digest in {res['elapsed_seconds']}s -> {res['path']}")
+            except Exception as exc:
+                err = f"digest: {exc}"
+                errors.append(err)
+                log(f"ERROR {err}")
+
+        for repo in repos:
+            repo_reports: list[dict[str, Any]] = []
+            for job_name, runner in (("docs-drift", run_docs_drift_job), ("dead-code", run_dead_code_job)):
+                if job_name not in jobs:
+                    continue
+                log(f"Running {job_name} on {repo.name}...")
+                try:
+                    res = runner(repo, config, out_dir)
+                    results.append(res)
+                    repo_reports.append(res)
+                    log(f"Finished {job_name} on {repo.name} in {res['elapsed_seconds']}s -> {res['path']}")
+                except Exception as exc:
+                    err = f"{job_name} ({repo.name}): {exc}"
+                    errors.append(err)
+                    log(f"ERROR {err}")
+
+            if config.get("open_draft_prs") and repo_reports:
+                url = open_draft_pr_for_repo(repo, date_str, repo_reports)
+                if url:
+                    draft_urls.append(url)
+                    log(f"Opened Draft PR for {repo.name}: {url}")
+
+        summary_path = write_summary(out_dir, date_str, config["model"], results, errors, draft_urls)
+        latest = {
+            "date": date_str,
+            "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "model": config["model"],
+            "report_count": len(results),
+            "error_count": len(errors),
+            "draft_pr_count": len(draft_urls),
+            "summary_path": str(summary_path),
+        }
+        tmp = LATEST_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(latest, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(LATEST_FILE)
+        log(f"Summary written to {summary_path}")
+        return 1 if errors and not results else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

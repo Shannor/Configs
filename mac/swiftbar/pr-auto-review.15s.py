@@ -20,6 +20,8 @@ LOCK_FILE = STATE_DIR / "run.lock"
 LOG_FILE = STATE_DIR / "launchd.log"
 CACHE_FILE = STATE_DIR / "queue-cache.json"
 PR_AUTO_REVIEW_BIN = Path.home() / ".local" / "bin" / "pr-auto-review"
+NIGHTLY_AUDIT_LATEST_FILE = Path.home() / ".local" / "state" / "nightly-audit" / "latest.json"
+NIGHTLY_AUDIT_BIN = Path.home() / ".local" / "bin" / "nightly-audit"
 
 CACHE_TTL_SECONDS = 90
 FALLBACK_AVG_SECONDS = 90.0
@@ -257,6 +259,14 @@ def get_queue(force: bool = False) -> tuple[list[dict[str, Any]], float, str | N
     return items, fetched_at, None
 
 
+def load_nightly_audit_latest() -> dict[str, Any] | None:
+    try:
+        data = json.loads(NIGHTLY_AUDIT_LATEST_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def menu_item(label: str, *, href: str | None = None, color: str | None = None, prefix: str = "", **extra: str) -> str:
     params = []
     if href:
@@ -397,6 +407,18 @@ def main() -> int:
                     size="12",
                 )
             )
+
+    print("---")
+    audit = load_nightly_audit_latest()
+    print(menu_item("Nightly Audit", color="gray", size="12"))
+    if audit and audit.get("summary_path"):
+        err_count = int(audit.get("error_count") or 0)
+        suffix = f", {err_count} err" if err_count else ""
+        label = f"{audit.get('date', 'latest')} · {audit.get('report_count', 0)} reports{suffix}"
+        print(menu_item(label, bash="open", param1=str(audit["summary_path"]), terminal="false", size="12"))
+    else:
+        print(menu_item("No audit report yet", color="gray", size="12"))
+    print(menu_item("Run Nightly Audit Now", bash=str(NIGHTLY_AUDIT_BIN), terminal="true", size="12"))
 
     print("---")
     script = str(Path(__file__).resolve())

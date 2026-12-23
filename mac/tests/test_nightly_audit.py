@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+CONFIGS_REPO = Path(__file__).resolve().parents[2]
+loader = importlib.machinery.SourceFileLoader("nightly_audit", str(CONFIGS_REPO / "mac/bin/nightly-audit"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+nightly = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = nightly
+loader.exec_module(nightly)
+
+
+class NightlyAuditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(nightly, "STATE_DIR", self.tmp / "state"))
+        self.enterContext(patch.object(nightly, "REPORTS_DIR", self.tmp / "state" / "reports"))
+        self.enterContext(patch.object(nightly, "LATEST_FILE", self.tmp / "state" / "latest.json"))
+        self.enterContext(patch.object(nightly, "LOCK_FILE", self.tmp / "state" / "run.lock"))
+        self.enterContext(patch.object(nightly, "PR_REVIEW_LOG_FILE", self.tmp / "launchd.log"))
+        self.enterContext(patch.object(nightly, "PR_REVIEW_STATE_FILE", self.tmp / "pr-state.json"))
+        self.enterContext(patch.object(nightly, "log"))
+        self.config = dict(nightly.DEFAULT_CONFIG)
+        self.repo = nightly.RepoInfo("oneTrickUI", self.tmp / "repo", "github", "git@github.com:Shannor/OneTrickUI.git")
+        self.repo.path.mkdir(parents=True)
+
+    def test_select_repos_defaults_and_filter(self) -> None:
+        discovered = [
+            nightly.RepoInfo("backend", self.tmp, "bitbucket", ""),
+            nightly.RepoInfo("webapp", self.tmp, "bitbucket", ""),
+            nightly.RepoInfo("sattchel", self.tmp, "github", ""),
+        ]
+        with patch.object(nightly, "discover_repos", return_value=discovered):
+            self.assertEqual([r.name for r in nightly.select_repos(self.config)], ["backend", "webapp"])
+            self.assertEqual([r.name for r in nightly.select_repos(self.config, ["sattchel"])], ["sattchel"])
+            all_cfg = dict(self.config, all_repos=True)
+            self.assertEqual([r.name for r in nightly.select_repos(all_cfg)], ["backend", "webapp", "sattchel"])
+
+    def test_collect_digest_data_aggregates_metrics_and_verdicts(self) -> None:
+        now = dt.datetime.now()
+        ts = now.strftime("%Y-%m-%d %H:%M:%S")
+        nightly.PR_REVIEW_LOG_FILE.write_text(
+            "\n".join([
+                f"[{ts}] Review metrics bitbucket:backend#1 (abc123): reviewer=codex outcome=posted elapsed_seconds=80.0 model_seconds=50.0 prompt_chars=1000 total_tokens=2000",
+                f"[{ts}] Review metrics bitbucket:backend#1 (abc123): reviewer=agy outcome=posted elapsed_seconds=80.0 model_seconds=78.0 prompt_chars=1000 total_tokens=1500",
+                f"[{ts}] Posted review 3 on bitbucket:backend#1 (Fix verification, ensemble): verdict=Request changes, handed off to human",
+                f"[{ts}] WARN: Bitbucket commit status auth not configured; cannot verify CI for bitbucket:backend#1",
+                f"[{ts}] WARN: real warning here",
+                f"[{ts}] ERROR reviewing bitbucket:backend#2: timeout",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        nightly.PR_REVIEW_STATE_FILE.write_text(
+            json.dumps({
+                "prs": {
+                    "bitbucket:backend#1": {
+                        "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                        "review_count": 3,
+                        "verdict": "Request changes",
+                        "handed_off": True,
+                        "title": "Fix bug",
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        data = nightly.collect_digest_data(days=1)
+        self.assertEqual(data["pr_runs"], 1)
+        self.assertEqual(data["avg_elapsed_s"], 80.0)
+        self.assertEqual(data["tokens_by_reviewer"], {"codex": 2000, "agy": 1500})
+        self.assertEqual(data["handed_off_count"], 1)
+        self.assertEqual(data["warning_count"], 1)
+        self.assertEqual(data["error_count"], 1)
+        self.assertEqual(data["verdicts"], {"Request changes": 1})
+
+    def test_scan_dead_code_signals_finds_large_files_todos_and_single_file_symbols(self) -> None:
+        src = self.repo.path / "app.ts"
+        src.write_text(
+            "export function orphanHelper() {}\n"
+            "// TODO: clean this up\n"
+            "console.log('debug')\n"
+            + ("const x = 1;\n" * 355),
+            encoding="utf-8",
+        )
+
+        def fake_cmd(args, **kw):
+            if "ls-files" in args:
+                return subprocess.CompletedProcess(args, 0, "app.ts\n", "")
+            if "grep" in args and "orphanHelper" in args:
+                return subprocess.CompletedProcess(args, 0, "app.ts\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        with patch.object(nightly, "run_cmd", side_effect=fake_cmd):
+            signals = nightly.scan_dead_code_signals(self.repo, large_file_lines=350)
+
+        self.assertEqual(signals["source_files_scanned"], 1)
+        self.assertEqual(signals["large_files"][0]["path"], "app.ts")
+        self.assertEqual(signals["single_file_symbols"][0]["symbol"], "orphanHelper")
+        self.assertEqual(len(signals["todos"]), 1)
+        self.assertEqual(len(signals["debug_prints"]), 1)
+
+    def test_run_jobs_writes_reports_summary_and_latest_json(self) -> None:
+        out_dir = self.tmp / "out"
+        out_dir.mkdir()
+        (self.repo.path / "README.md").write_text("# Demo\n", encoding="utf-8")
+
+        with (
+            patch.object(nightly, "call_lmstudio", return_value=("## Findings\n- Looks good.", {"total_tokens": 123})),
+            patch.object(nightly, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
+        ):
+            r1 = nightly.run_digest_job(self.config, out_dir)
+            r2 = nightly.run_docs_drift_job(self.repo, self.config, out_dir)
+            r3 = nightly.run_dead_code_job(self.repo, self.config, out_dir)
+
+        summary = nightly.write_summary(out_dir, "2026-12-23", self.config["model"], [r1, r2, r3], [], [])
+        self.assertTrue(Path(r1["path"]).is_file())
+        self.assertTrue(Path(r2["path"]).is_file())
+        self.assertTrue(Path(r3["path"]).is_file())
+        self.assertIn("review-log-digest.md", summary.read_text(encoding="utf-8"))
+        self.assertIn("oneTrickUI-docs-drift.md", summary.read_text(encoding="utf-8"))
+        self.assertIn("oneTrickUI-dead-code.md", summary.read_text(encoding="utf-8"))
+
+    def test_lmstudio_unreachable_exits_zero_on_scheduled_run(self) -> None:
+        with (
+            patch.object(sys, "argv", ["nightly-audit"]),
+            patch.object(nightly, "list_lmstudio_models", side_effect=OSError("connection refused")),
+        ):
+            self.assertEqual(nightly.main(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
