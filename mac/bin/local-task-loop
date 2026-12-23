@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Standalone checkpoint-and-reset local LLM task loop backed by LM Studio."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_BASE_URL = "http://localhost:1234/v1"
+DEFAULT_MODEL = "qwen/qwen4-35b-a3b"
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_MAX_TOKENS = 8192
+DEFAULT_TIMEOUT_SECONDS = 600
+MAX_CHECK_OUTPUT_CHARS = 3500
+MAX_FILE_CHARS = 12000
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def run_shell(command: str, cwd: Path, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+    return subprocess.run(
+        ["/bin/zsh", "-lc", command],
+        cwd=str(cwd),
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        env=env,
+    )
+
+
+def list_models(base_url: str, timeout: int = 10) -> list[str]:
+    req = urllib.request.Request(f"{base_url.rstrip('/')}/models", method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8") or "{}")
+    return [str(m.get("id") or "") for m in data.get("data") or [] if m.get("id")]
+
+
+def call_lmstudio(
+    base_url: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    *,
+    temperature: float = 0.1,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    reasoning_effort: str | None = "high",
+    enable_thinking: bool | None = True,
+) -> tuple[str, dict[str, int]]:
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if reasoning_effort and reasoning_effort != "none":
+        body["reasoning_effort"] = reasoning_effort
+    if enable_thinking is not None:
+        body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        err = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"LM Studio HTTP {exc.code}: {err[:400]}") from exc
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"LM Studio request failed: {exc}") from exc
+
+    choices = payload.get("choices") or []
+    if not choices:
+        raise RuntimeError("LM Studio returned no choices")
+    content = str((choices[0].get("message") or {}).get("content") or "").strip()
+    if not content:
+        raise RuntimeError("LM Studio returned empty content")
+    raw_usage = payload.get("usage") or {}
+    usage = {k: int(v) for k, v in raw_usage.items() if isinstance(v, (int, float))}
+    return content, usage
+
+
+def extract_json_object(text: str) -> dict[str, Any]:
+    raw = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", raw, re.DOTALL)
+    candidate = fenced.group(1) if fenced else raw
+    parsed = json.loads(candidate)
+    if not isinstance(parsed, dict):
+        raise ValueError("Model response JSON must be an object")
+    return parsed
+
+
+def resolve_safe_path(worktree: Path, rel_path: str) -> Path:
+    resolved_root = worktree.resolve()
+    target = (resolved_root / rel_path).resolve()
+    if target != resolved_root and resolved_root not in target.parents:
+        raise ValueError(f"Refusing path outside worktree: {rel_path}")
+    return target
+
+
+def apply_edits(worktree: Path, edits: list[dict[str, Any]]) -> list[str]:
+    if not isinstance(edits, list):
+        raise ValueError("edits must be a list")
+
+    # Validate all edits before mutating any file.
+    prepared: list[tuple[Path, str, str]] = []
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise ValueError("each edit must be an object")
+        rel_path = str(edit.get("path") or "").strip()
+        target_text = edit.get("target")
+        replacement = edit.get("replacement")
+        if not rel_path or not isinstance(target_text, str) or not isinstance(replacement, str):
+            raise ValueError("each edit requires string path, target, and replacement")
+        file_path = resolve_safe_path(worktree, rel_path)
+        if not file_path.is_file():
+            raise ValueError(f"target file not found: {rel_path}")
+        original = file_path.read_text(encoding="utf-8")
+        count = original.count(target_text)
+        if count != 1:
+            raise ValueError(f"target in {rel_path} matched {count} times (expected exactly 1)")
+        prepared.append((file_path, target_text, replacement))
+
+    changed: list[str] = []
+    for file_path, target_text, replacement in prepared:
+        content = file_path.read_text(encoding="utf-8")
+        file_path.write_text(content.replace(target_text, replacement, 1), encoding="utf-8")
+        rel = str(file_path.relative_to(worktree.resolve()))
+        if rel not in changed:
+            changed.append(rel)
+    return changed
+
+
+def build_task_prompts(
+    task: dict[str, Any],
+    worktree: Path,
+    completed_notes: list[str],
+    last_error: str,
+) -> tuple[str, str]:
+    system_prompt = (
+        "You are a focused local coding worker executing ONE small task in a fresh context.\n"
+        "Respond with ONLY a JSON object matching this exact schema:\n"
+        '{"summary": "short description", "edits": [{"path": "rel/path", "target": "exact existing text", "replacement": "new text"}]}\n'
+        "Rules:\n"
+        "- Make the smallest edit required to complete the task and pass the check.\n"
+        "- Each target must match existing file content EXACTLY once.\n"
+        "- If no file edit is needed, return an empty edits array.\n"
+        "- Do NOT wrap prose around the JSON."
+    )
+
+    sections = [
+        f"## Task\n**{task['title']}**\n" + (f"\n{task['instructions'].strip()}\n" if task.get("instructions") else ""),
+    ]
+    if completed_notes:
+        sections.append("## Completed Checkpoints\n" + "\n".join(f"- {note}" for note in completed_notes[-8:]))
+    if task.get("check"):
+        sections.append(f"## Check Command\n```sh\n{task['check']}\n```")
+    if last_error:
+        sections.append(f"## Latest Failure Output (fix this)\n```\n{last_error[-MAX_CHECK_OUTPUT_CHARS:]}\n```")
+
+    file_blocks: list[str] = []
+    for rel in task.get("files") or []:
+        path = resolve_safe_path(worktree, rel)
+        if not path.is_file():
+            file_blocks.append(f"### `{rel}`\n(file does not exist)")
+            continue
+        content = path.read_text(encoding="utf-8", errors="replace")[:MAX_FILE_CHARS]
+        file_blocks.append(f"### `{rel}`\n```\n{content}\n```")
+    if file_blocks:
+        sections.append("## Target Files\n\n" + "\n\n".join(file_blocks))
+
+    return system_prompt, "\n\n".join(sections)
+
+
+def save_plan(plan_path: Path, plan: dict[str, Any]) -> None:
+    tmp = plan_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(plan_path)
+
+
+def format_check_output(res: subprocess.CompletedProcess[str]) -> str:
+    combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+    return combined[-MAX_CHECK_OUTPUT_CHARS:] or f"(exit code {res.returncode})"
+
+
+def commit_changes(worktree: Path, files: list[str], message: str) -> None:
+    if not files:
+        return
+    subprocess.run(["git", "-C", str(worktree), "add", *files], check=False, capture_output=True)
+    subprocess.run(["git", "-C", str(worktree), "commit", "-m", message], check=False, capture_output=True)
+
+
+def run_plan(plan_path: Path, *, dry_run: bool = False, model_override: str | None = None, no_thinking: bool = False, continue_on_error: bool = False) -> int:
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    worktree = Path(plan["worktree"]).expanduser().resolve()
+    if not worktree.is_dir():
+        log(f"ERROR: worktree not found: {worktree}")
+        return 1
+
+    base_url = str(plan.get("base_url") or DEFAULT_BASE_URL)
+    model = str(model_override or plan.get("model") or DEFAULT_MODEL)
+    max_retries = int(plan.get("max_retries") or DEFAULT_MAX_RETRIES)
+    max_tokens = int(plan.get("max_tokens") or DEFAULT_MAX_TOKENS)
+    timeout_seconds = int(plan.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
+    reasoning_effort = str(plan.get("reasoning_effort") or "high")
+    enable_thinking = False if no_thinking else plan.get("enable_thinking", True)
+    tasks: list[dict[str, Any]] = list(plan.get("tasks") or [])
+
+    try:
+        available = list_models(base_url)
+    except Exception as exc:
+        log(f"ERROR: LM Studio unreachable at {base_url}: {exc}")
+        return 1
+
+    if model not in available:
+        log(f"WARN: model '{model}' not listed in LM Studio models: {available[:5]}")
+
+    pending = [t for t in tasks if t.get("status") != "done"]
+    if dry_run:
+        log(f"[DRY-RUN] Worktree: {worktree}")
+        log(f"[DRY-RUN] Model: {model} (LM Studio reachable, {len(available)} models)")
+        log(f"[DRY-RUN] Pending tasks: {len(pending)}/{len(tasks)}")
+        for t in pending:
+            log(f"  - {t.get('id')}: {t.get('title')} (files={t.get('files') or []})")
+        return 0
+
+    completed_notes = [
+        f"{t.get('id')}: {t.get('summary') or t.get('title')}"
+        for t in tasks
+        if t.get("status") == "done"
+    ]
+    failures = 0
+
+    for task in tasks:
+        task_id = str(task.get("id") or "task")
+        if task.get("status") == "done":
+            continue
+
+        log(f"Starting task '{task_id}': {task['title']}")
+        check_cmd = str(task.get("check") or "").strip()
+        last_error = ""
+
+        if check_cmd and task.get("skip_if_passing", False):
+            pre = run_shell(check_cmd, worktree)
+            if pre.returncode == 0:
+                task["status"] = "done"
+                task["summary"] = "Check already passing; no edits needed."
+                task["attempts"] = 0
+                task["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                completed_notes.append(f"{task_id}: {task['summary']}")
+                save_plan(plan_path, plan)
+                log(f"Task '{task_id}' already passing — marked done and reset context.")
+                continue
+            last_error = format_check_output(pre)
+
+        succeeded = False
+        for attempt in range(1, max_retries + 1):
+            log(f"Task '{task_id}' attempt {attempt}/{max_retries} (fresh context)...")
+            sys_prompt, user_prompt = build_task_prompts(task, worktree, completed_notes, last_error)
+            started = time.monotonic()
+            try:
+                raw, usage = call_lmstudio(
+                    base_url,
+                    model,
+                    sys_prompt,
+                    user_prompt,
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                    reasoning_effort=reasoning_effort,
+                    enable_thinking=enable_thinking,
+                )
+                parsed = extract_json_object(raw)
+                summary = str(parsed.get("summary") or task["title"]).strip()
+                edits = parsed.get("edits") or []
+                changed_files = apply_edits(worktree, edits)
+            except Exception as exc:
+                last_error = f"Edit/parse error: {exc}"
+                log(f"Task '{task_id}' attempt {attempt} failed before check: {exc}")
+                task["last_error"] = last_error
+                save_plan(plan_path, plan)
+                continue
+
+            elapsed = time.monotonic() - started
+            log(
+                f"Task '{task_id}' attempt {attempt} applied {len(changed_files)} file(s) "
+                f"in {elapsed:.1f}s (tokens={usage.get('total_tokens', 'n/a')}): {summary}"
+            )
+
+            if not check_cmd:
+                succeeded = True
+            else:
+                chk = run_shell(check_cmd, worktree)
+                if chk.returncode == 0:
+                    succeeded = True
+                else:
+                    last_error = format_check_output(chk)
+                    log(f"Task '{task_id}' check failed (exit {chk.returncode}); resetting context for retry.")
+                    task["last_error"] = last_error
+                    save_plan(plan_path, plan)
+
+            if succeeded:
+                if task.get("commit_on_pass") and changed_files:
+                    commit_changes(worktree, changed_files, str(task.get("commit_message") or summary))
+                task["status"] = "done"
+                task["summary"] = summary
+                task["changed_files"] = changed_files
+                task["attempts"] = attempt
+                task.pop("last_error", None)
+                task["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                completed_notes.append(f"{task_id}: {summary}")
+                save_plan(plan_path, plan)
+                log(f"Task '{task_id}' PASSED — checkpoint saved and context reset.")
+                break
+
+        if not succeeded:
+            failures += 1
+            task["status"] = "failed"
+            task["attempts"] = max_retries
+            task["last_error"] = last_error
+            save_plan(plan_path, plan)
+            log(f"Task '{task_id}' FAILED after {max_retries} attempts.")
+            if not continue_on_error:
+                return 1
+
+    return 1 if failures else 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Run a checkpoint-and-reset local LLM task loop via LM Studio.")
+    parser.add_argument("plan", type=Path, help="Path to JSON task plan file.")
+    parser.add_argument("--dry-run", action="store_true", help="Validate plan and check LM Studio without running edits.")
+    parser.add_argument("--model", help="Override LM Studio model id.")
+    parser.add_argument("--no-thinking", action="store_true", help="Disable chat template thinking for this run.")
+    parser.add_argument("--continue-on-error", action="store_true", help="Continue to next task after a failure.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if not args.plan.is_file():
+        log(f"ERROR: plan file not found: {args.plan}")
+        return 1
+    return run_plan(
+        args.plan,
+        dry_run=args.dry_run,
+        model_override=args.model,
+        no_thinking=args.no_thinking,
+        continue_on_error=args.continue_on_error,
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())
