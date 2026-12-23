@@ -35,23 +35,32 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
    - Run all subsequent file edits and commands inside the sibling worktree directory (`$WT_WORKTREE` or `../<repo>.<type>-<short-ticket-slug>`), or open the agent session directly in that worktree in JetBrains Air.
    - **If changes were already started on `main`**:
      - Copy/apply the modified and untracked files to the new worktree directory, then reset `main` (`git checkout -- .` and remove untracked ticket files on `main`) so `main` remains pristine.
+3. **Move the Ticket to `In Progress` Immediately on Pickup** (do not wait until the PR is opened):
+   - **YouTrack (`OT-*` tickets)**:
+     ```bash
+     /opt/homebrew/bin/youtrack issue field set <TICKET-ID> Stage --value "In Progress"
+     ```
+   - **Jira (`EX-*` tickets)**:
+     ```bash
+     /opt/homebrew/bin/jira issue move <TICKET-ID> "In Progress"
+     ```
+   - *(Confirm the ticket is no longer sitting in `Backlog` / `Ready` before writing code.)*
 
 ---
 
 ## Step 2: Implement Changes, Update Changelog & Run Automated Checks
 
-1. **Understand the Ticket & Move Board Stage**:
+1. **Understand the Ticket**:
    - Read the ticket details and comments thoroughly:
-     - **YouTrack (`OT-*` tickets)**: Use `/opt/homebrew/bin/youtrack issue view <TICKET-ID> --comments 10` and `youtrack issue link list <TICKET-ID>` (see the `youtrack-cli` skill). Move the ticket's Kanban `Stage` to `In Progress`:
-       ```bash
-       /opt/homebrew/bin/youtrack issue field set <TICKET-ID> Stage --value "In Progress"
-       ```
-     - **Jira (`EX-*` tickets)**: Use `/opt/homebrew/bin/jira issue view <TICKET-ID>` (see the `jira-cli` skill) and move to `In Progress` if applicable.
+     - **YouTrack (`OT-*` tickets)**: Use `/opt/homebrew/bin/youtrack issue view <TICKET-ID> --comments 10` and `youtrack issue link list <TICKET-ID>` (see the `youtrack-cli` skill). Ensure `Stage` was moved to `In Progress` in Step 1.
+     - **Jira (`EX-*` tickets)**: Use `/opt/homebrew/bin/jira issue view <TICKET-ID>` (see the `jira-cli` skill). Ensure status was moved to `In Progress` in Step 1.
 2. **Implement & Test**:
    - Check the repository's `AGENTS.md` first, and apply relevant architecture/language skills:
      - **Backend / Service changes**: Follow the **`hexagonal-architecture`** skill (`../hexagonal-architecture/SKILL.md`) for Ports & Adapters boundaries, service-owned orchestration, plain value domain models, consumer-defined driven ports, and Boy-Scout migration rules.
      - **Go (`.go`) changes**: Follow the **`use-modern-go`** skill (`../use-modern-go/SKILL.md`) and query the Modern Go Guidelines CLI before editing, then follow **`golang-review`** (`../golang-review/SKILL.md`) for pointer/GC discipline and `O(n)` collection patterns.
    - Make the required code changes inside the worktree directory.
+   - Stay strictly within the ticket's scope—avoid unrequested refactors, defensive wrappers, or premature helpers that inflate review size.
+   - If the diff starts exceeding ~6–8 non-test/non-generated source files or ~300 lines of logic, or mixes a prep refactor with new behavior, flag it to the user before finishing so you can split it into stacked PRs or separate prep/behavior commits.
    - Add or update unit/component/adapter tests covering the acceptance criteria.
 3. **Add Changes to the Changelog (`app/data/changelog.ts`, UI repos)**:
    - When working in a frontend repo with `app/data/changelog.ts`, follow the `add-changelog` skill (`.agents/skills/add-changelog/SKILL.md`):
@@ -101,7 +110,9 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
          ```
          *(Default test user: **Zone 6 Weegee** — `userId`: `TTXWDT9pzDEA0XiO1iAc`, Hunter `characterId`: `2305843009261519028`).*
        - **Public / Non-Owner View** (if relevant for comparison): Provide the direct `/profile/<userId>/...` URL or a secondary `userId` via `/action/dev-login?userId=<otherUserId>&redirectTo=...`.
-4. **Ask for Review**:
+4. **Capture Verification Evidence**:
+   - While the preview is running, collect the screenshots and short recording described in `make-pr` for changed UI flows, including flows directly affected by backend changes. For backend-only work, capture the result of exercising the changed behavior directly.
+5. **Ask for Review**:
    - Present the full preview URLs directly in your response alongside the changelog update and ask the user to review the changes before/while finalizing the PR.
 
 ---
@@ -120,12 +131,19 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
    - Create the Pull Request using `gh pr create` (or `bb pr create` for Bitbucket) following `make-pr`, including:
      - **Summary** (what & why)
      - **Changes** (grouped by concern)
+     - **Review Map** (start-here hotspots, assumptions made, and any out-of-ticket edits)
      - **How to Test** (including the local preview URL pattern and demo user steps)
+     - **Verification Evidence** (include the captured proof using the `make-pr` evidence rules)
      - **Follow-Up Work & Known Gaps** (when applicable, describe gaps and deferred work. Use direct Jira links. For One Trick, describe related work by name and keep links in YouTrack as specified in `make-pr`.)
      - **Ticket reference** (`Closes [<TICKET_ID>](<TICKET_URL>)`, e.g. `Closes [OT-12](https://gruntt.youtrack.cloud/issue/OT-12)`)
-   - For YouTrack (`OT-*`) tickets, move the Kanban `Stage` to `In Review` once the PR is opened:
-     ```bash
-     /opt/homebrew/bin/youtrack issue field set <TICKET-ID> Stage --value "In Review"
-     ```
+   - Move the ticket to `In Review` once the PR is opened:
+     - **YouTrack (`OT-*`)**:
+       ```bash
+       /opt/homebrew/bin/youtrack issue field set <TICKET-ID> Stage --value "In Review"
+       ```
+     - **Jira (`EX-*`)**:
+       ```bash
+       /opt/homebrew/bin/jira issue move <TICKET-ID> "In Review"
+       ```
 3. **Hand Off for Review**:
    - Share the created PR link alongside the changelog entry and ask the user to review and kick off the PR review phase (`pr-review` / `pr-comments-review`).

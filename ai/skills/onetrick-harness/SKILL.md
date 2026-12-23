@@ -47,6 +47,7 @@ Follow the deterministic CLI state machine at `~/.local/bin/onetrick-harness` in
      onetrick-harness browser --scope <scope> --route "/profile/TTXWDT9pzDEA0XiO1iAc/c/2305843009261519028/loadouts" --wait-for "<Expected Text>" --check-logs --json
      ```
    - Print the exact `http://localhost:<port>/action/dev-login?...` URLs directly in your message when asking the user for preview review.
+   - Capture screenshots and a short recording for `make-pr` while the verified preview is running, including when a backend change directly affects an existing UI route.
 
 5. **Step 5 — Fingerprint-Locked Gate & PR Handoff**
    - Confirm no post-check edits invalidated any stage:
@@ -58,6 +59,7 @@ Follow the deterministic CLI state machine at `~/.local/bin/onetrick-harness` in
      onetrick-harness handoff --scope <scope>
      ```
    - Use `make-pr` (`gh pr create`) to open Backend/UI PRs with `Closes [<TICKET-ID>](<TICKET-URL>)`. The handoff output can include parent and sibling links or board listings. Use those for context and write any `## Follow-Up Work & Known Gaps` in plain language so the PR title and body contain only the primary `OT-*` ID. Then transition the primary ticket’s `Stage` to `In Review`.
+   - Include handoff results and the relevant screenshots and recording or backend runtime evidence in `## Verification Evidence` using the `make-pr` evidence rules.
 
 ## Verify an existing UI route against a local backend
 

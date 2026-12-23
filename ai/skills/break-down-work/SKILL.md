@@ -21,7 +21,8 @@ Each child ticket is one vertical slice:
 
 - It has a user- or operator-visible outcome, or a contract another slice can call.
 - It can be verified end to end on its own: a test, a script, or a short manual path. "The types compile" is not a slice.
-- Its pull request is small and low complexity. A reviewer should be able to understand it in one sitting. Split again if the diff would mix a schema change, a new flow, and a migration.
+- Its pull request is small and low complexity. A reviewer should be able to understand it in one sitting—treat ~6–8 non-test/non-generated source files or ~300 changed lines of logic as a soft ceiling.
+- It answers one review question (e.g., "does this prep refactor preserve behavior?", "is this contract right?", "does this flow work end to end?"). Split again if the diff would mix a prep refactor with new behavior, or mix a schema change, a new flow, and a migration.
 - It merges to the main branch without turning the unfinished capability on in production.
 - It names the flag, config, route guard, or default-off behavior that keeps it dark, and the later ticket that turns it on.
 
@@ -30,10 +31,15 @@ Prefer several dark slices over one pull request that waits until every layer is
 ## How to slice
 
 1. Read the source. For an existing issue, load it and its links before proposing children. For a plan, use the plan as the source of truth.
-2. State the end state in one sentence, then list the user- or operator-visible outcomes. Those outcomes are the slice boundaries. Do not slice by layer ("backend", "UI", "tests") unless a layer truly cannot ship with the others.
+2. State the end state in one sentence, then list the user- or operator-visible outcomes. Those outcomes are the slice boundaries. Do not slice by layer ("backend", "UI", "tests") unless a layer truly cannot ship with the others or a small contract/seam prerequisite keeps the follow-up review focused.
 3. Order slices so each one is mergeable on its own. Put the flag, contract, or default-off seam in the earliest slice that needs it. Put the ticket that enables the capability last.
-4. Keep cross-repo work as one outcome when it must ship together. On YouTrack set `Subsystem` to `Full-Stack` for that ticket. Split repos only when each side is independently testable and the seam is a compatible contract.
-5. Leave unrelated cleanup, refactors, and polish out. Offer those as separate tickets only if they block a slice.
+4. Check each slice against the review-size ceiling (~6–8 non-test/non-generated source files or ~300 lines of logic). When an outcome still looks too big for one clean review:
+   - Pull out **prep/refactor** ("make the change easy", no behavior change) as a small slice or stacked PR ahead of the behavior change.
+   - Ship the narrowest **happy path** first and move extra edge cases, empty/error states, or polish into follow-up slices.
+   - Separate mechanical changes (migrations, generated code, renames) from non-trivial logic.
+   - If one ticket should stay cohesive, plan its implementation as **stacked PRs** rather than one big PR.
+5. Keep cross-repo work as one outcome when it must ship together. On YouTrack set `Subsystem` to `Full-Stack` for that ticket. Split repos only when each side is independently testable and the seam is a compatible contract.
+6. Leave unrelated cleanup, refactors, and polish out. Offer those as separate tickets only if they block a slice.
 
 A bug gets the same treatment when it is too big for one review: reproduce, fix the smallest failing path, then cover remaining cases. Each bug ticket still needs the end-to-end check that proves that case.
 
@@ -67,6 +73,7 @@ The proposal includes:
 
 - The parent, with its outcome and the named off switch.
 - Each child, with its outcome, what it does not include, how it is tested end to end, and which earlier ticket it depends on.
+- Any slice likely to exceed the review-size ceiling (~6–8 non-test/non-generated source files or ~300 lines of logic) or mix refactor + behavior—either split further, plan stacked PRs, or note why keeping it together is better.
 - The user journey for every UI or user-facing child.
 - The enabling ticket, kept last.
 

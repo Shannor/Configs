@@ -24,6 +24,10 @@ Follow the deterministic CLI state machine at `~/.local/bin/eventx-ui-harness` i
      eventx-ui-harness preflight --json
      ```
    - Review `ticket_context.in_play` so deferred/follow-up work is known before editing.
+   - **Move the Jira `EX-*` ticket to `In Progress` immediately upon pickup** (do not leave it in `Backlog` / `Ready` until the PR is opened):
+     ```bash
+     /opt/homebrew/bin/jira issue move <TICKET-ID> "In Progress"
+     ```
 
 2. **Step 2 — Implement**
    - Follow [`ui-development`](../ui-development/SKILL.md) (composition patterns, React best practices, `test-best-practices` using `userEvent` + MSW, and Web Design Guidelines), [`react-typescript-review`](../react-typescript-review/SKILL.md) (generated OpenAPI SDK types, `children`/slots, thin Context providers, named exports, `import.meta.env.DEV` guards), and [`no-emoji-ui`](../no-emoji-ui/SKILL.md).
@@ -43,6 +47,7 @@ Follow the deterministic CLI state machine at `~/.local/bin/eventx-ui-harness` i
    *(Add `--perf` to run a `Fast 3G` DevTools MCP trace; repeat `--route` for multiple views.)*
    - Inspect the generated desktop (`1440x900`) and mobile (`390x844`) screenshots if layout changed.
    - Fix any console errors, failed Fetch/XHR requests, or layout bugs, then re-run `check` and `browser`.
+   - For interactive verification, follow the [browser-testing recording workflow](../browser-testing/SKILL.md). Start recording before navigating to the preview, stop before closing the browser, and give each flow a unique video filename. Include the saved paths in the verification summary and capture any screenshots needed for `make-pr`.
 
 5. **Step 5 — Fingerprint-Locked Gate & PR Handoff**
    - Verify no edits invalidated earlier passes (`preflight`, `checks`, and `browser` must all match the current git tree hash):
@@ -53,4 +58,8 @@ Follow the deterministic CLI state machine at `~/.local/bin/eventx-ui-harness` i
      ```bash
      eventx-ui-harness handoff
      ```
-   - Use `make-pr` (`bb pr create`) to open the Bitbucket PR, including the handoff verification evidence, `## Follow-Up Work & Known Gaps` linked to any follow-up `EX-*` tickets, and `Closes [<TICKET-ID>](<TICKET-URL>)`.
+   - Use `make-pr` (`bb pr create`) to open the Bitbucket PR. Include the handoff results and preview media in `## Verification Evidence`, `## Follow-Up Work & Known Gaps` linked to any follow-up `EX-*` tickets, and `Closes [<TICKET-ID>](<TICKET-URL>)`.
+   - Move the Jira `EX-*` ticket to `In Review` once the PR is opened:
+     ```bash
+     /opt/homebrew/bin/jira issue move <TICKET-ID> "In Review"
+     ```

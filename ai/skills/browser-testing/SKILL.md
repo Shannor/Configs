@@ -1,6 +1,6 @@
 ---
 name: browser-testing
-description: Run token-efficient browser UI tests, network throttling benchmarks (3G/4G), and Core Web Vitals performance traces against web applications using Aeroxy's Rust Chrome DevTools CLI (aeroxy/tap/chrome-devtools), Google's Chrome DevTools MCP CLI (chrome-devtools-mcp), or Playwright CLI (@playwright/cli). Recommends which of the 3 tools to use based on the task at hand and guides installation.
+description: Run token-efficient browser UI tests, record UI flows as video, and capture network throttling benchmarks (3G/4G) and Core Web Vitals traces using Aeroxy's Rust Chrome DevTools CLI, Google's Chrome DevTools MCP CLI, or Playwright CLI.
 ---
 
 # Browser CLI Testing & Performance Profiling Skill
@@ -176,6 +176,30 @@ Uses the local `@playwright/cli` package installed in `package.json`. Writes ful
 ./node_modules/.bin/playwright-cli close
 rm -rf .playwright-cli
 ```
+
+### Record an interactive UI flow
+
+Record the changed flow during browser verification when the user or handoff workflow requests a video. Use test data and the project's existing recording workflow if it has one. Otherwise, use the local Playwright CLI. Open a blank page and start recording before navigating to the app. Exercise the flow and verify the expected result while recording.
+
+```bash
+mkdir -p test-results
+run_dir=$(mktemp -d test-results/ui-flow.XXXXXX)
+session=${run_dir##*/}
+pw=./node_modules/.bin/playwright-cli
+
+"$pw" -s="$session" open about:blank
+"$pw" -s="$session" video-start "$run_dir/flow.webm"
+"$pw" -s="$session" goto "http://localhost:5173"
+# Use this session for the interactions and assertions.
+"$pw" -s="$session" video-stop
+"$pw" -s="$session" close
+```
+
+Use the target project's preview URL. Give each flow a unique video filename, such as `account-switcher-<run-id>.webm`. Stop the recording before closing the session, including when a flow fails. Confirm the reported video file exists and is nonempty, then include the saved video path and the observed result for each flow in the verification summary. Keep the video outside `.playwright-cli/` so snapshot cleanup preserves it. If the installed CLI uses different recording arguments, check its built-in help. [Playwright CLI video recording](https://github.com/microsoft/playwright-cli/blob/main/skills/playwright-cli/references/video-recording.md)
+
+### Keep recordings from automated Playwright tests
+
+In a project using Playwright Test, merge `video: 'retain-on-failure'` and `trace: 'retain-on-failure'` into the existing `use` options when setting up failure evidence. Set `video: 'on'` for a run that needs video of a passing flow. Playwright saves the artifacts in the configured test output directory, typically `test-results/`. [Playwright recording options](https://playwright.dev/docs/test-use-options#recording-options)
 
 ---
 

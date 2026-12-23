@@ -105,6 +105,13 @@ Squash all commits on the current feature/bugfix branch into one well-crafted co
    - **Why**: What problem does this solve or what value does it add? Pull from the plan/spec if available.
    - **How**: What was the technical approach? Summarize the key implementation decisions.
    - **What changed**: List of meaningful changes grouped by concern, not by file.
+4. **Reviewability & scope check** (before squashing):
+   - Count non-test, non-generated source files and lines of logic changed.
+   - If the branch exceeds ~6–8 non-test/non-generated source files or ~300 lines of logic, or mixes a prep refactor with new behavior, flag it to the user before squashing and offer:
+     1. **Split into stacked PRs** (recommended—each stays one small, single-concern squashed commit).
+     2. **Keep logical commits for review** (skip the squash below so the reviewer can walk commit-by-commit, then squash on merge in GitHub/Bitbucket).
+     3. **Proceed as one squashed PR** (only if the user explicitly prefers it).
+   - Call out any incidental edits outside the strict ticket scope (even small cleanups) so they can be reverted or moved out.
 
 ---
 
@@ -142,7 +149,9 @@ Present the drafted commit message to the user and ask for approval before proce
 
 ## 3.0 SQUASH COMMITS
 
-**PROTOCOL: Squash all branch commits into one.**
+**PROTOCOL: Squash all branch commits into one (unless the user chose to keep logical commits for review in Step 1.5).**
+
+If the user opted to keep logical commits for reviewability, skip Step 3.2 and push the branch with its ordered commits intact (suggest squash-merging on the host to keep the target branch history clean).
 
 ### 3.1 Safety Checks (run BEFORE squashing)
 
@@ -204,9 +213,19 @@ For One Trick (`OT-*`), use `[<TICKET_ID>]: <Concise description of the change>`
 - <What was done and why>
 - <Key technical decisions>
 
+## Review Map
+
+- **Start here:** <1–3 files/functions holding non-obvious logic, invariants, or trade-offs>
+- **Assumptions & choices:** <Decisions made without explicit ticket wording, or `None.`>
+- **Out-of-ticket edits:** <Any incidental cleanup/refactor outside strict scope, or `None.`>
+
 ## How to Test
 
 <Brief instructions for reviewers to verify the changes>
+
+## Verification Evidence
+
+<Observed results, including screenshots and a short recording for visible changes or runtime evidence for backend-only changes.>
 
 ## Follow-Up Work & Known Gaps
 
@@ -221,6 +240,18 @@ Closes [<TICKET_ID>](<TICKET_URL>)
 
 *(If no `TICKET_URL` could be verified, fall back to `Closes <TICKET_ID>`.)*
 
+#### Verification Evidence
+
+Collect evidence from the revision being submitted. Reuse current harness output and captures when they show the changed behavior. Include the relevant route, scenario, or command and the result you observed.
+
+- **UI changes and backend changes with a direct frontend effect**. Open the affected screen with test data and exercise the changed behavior. Include screenshots of the important states and a short recording of the flow. For backend changes, run the frontend against the changed backend and add a response excerpt if it helps explain the visible result. Use the project's browser tooling, such as Playwright video capture when available.
+- **Backend-only changes**. Exercise the endpoint, job, command, or integration. Include the request or command, the observed status or outcome, and a short, representative excerpt of the response shape or other output. For a behavior without an HTTP response, show a relevant state change, integration test result, or structured log excerpt. Include an observed error case when the change affects error handling.
+- **Other changes**. Show the relevant check and its result, such as a docs build or configuration validation.
+
+Use test data and remove secrets and private data from evidence before publishing. Attach media on the PR host or link to an existing team-approved artifact location that reviewers can access. Embed screenshots with standard Markdown and use a descriptive link for the video. Keep local captures outside staged files and check the links in the rendered PR. If attachment requires an existing PR, add the media to its description before handing it off.
+
+If capture or upload is blocked, include the evidence you have and name the missing item and the blocker. Label any unverified behavior explicitly.
+
 ### 4.3 Rules for the PR Body
 
 - **Always link ticket numbers in the PR body**: Whenever a ticket or issue number appears anywhere in the PR body (`## Ticket`, `## Summary`, `## Follow-Up Work & Known Gaps`, etc.), format it as a clickable Markdown link `[<TICKET_ID>](<TICKET_URL>)` pointing to its tracker (YouTrack, Jira, GitHub Issues, Linear, etc.) rather than relying on git-host auto-linking. PR titles are plain text on GitHub and Bitbucket, so keep `<TICKET_ID>` unlinked in the title.
@@ -229,8 +260,10 @@ Closes [<TICKET_ID>](<TICKET_URL>)
 - **Group by feature/concern**, not by file. A reviewer should understand what changed conceptually.
 - **Document critical gaps and follow-ups** under `## Follow-Up Work & Known Gaps`. For Jira, GitHub Issues, and other trackers, link the follow-up tickets directly (`[<FOLLOWUP_ID>](<FOLLOWUP_URL>)`). For One Trick, describe related work by name in the PR and keep issue links in YouTrack.
 - **One Trick PR stage sync**. YouTrack attaches PRs to issues mentioned in the title or body, and the project workflow changes the Stage of each linked issue when the PR status changes. Before publication, check the final title and body, including Markdown link targets and generated handoff text, for `OT-*` IDs. Include only the ticket the PR delivers (e.g., `Closes [OT-12](https://gruntt.youtrack.cloud/issue/OT-12)`). Omit parent, sibling, and follow-up IDs and URLs.
+- **Include a concise `## Review Map`** so reviewers don't have to build the mental model cold. Point to the riskiest/non-obvious code, surface assumptions made during implementation, and explicitly call out any out-of-ticket edits (still respecting One Trick's rule against extra `OT-*` IDs).
 - **Keep it scannable**. Use headings, bullets, and short paragraphs. No walls of text.
 - **Include testing instructions**. Even brief ones help reviewers verify.
+- **Include verification evidence**. Put observed results and media in `## Verification Evidence`.
 
 ### 4.4 Create the PR
 
