@@ -149,7 +149,7 @@ class AutoReviewTests(unittest.TestCase):
         )
         self.assertIn("### Handing Off to Human Reviewer", rendered)
 
-    def test_final_pass_comment_only_without_inline_comments_posts_handoff(self) -> None:
+    def test_final_pass_comment_only_without_inline_comments_approves(self) -> None:
         auto_review.save_state({
             "prs": {
                 self.pr.state_key: {
@@ -166,11 +166,70 @@ class AutoReviewTests(unittest.TestCase):
             "inline_comments": [],
         }
         self.assertEqual(self.run_review(), 0)
-        self.github.assert_called_once()
-        self.assertIn("Handing Off to Human Reviewer", self.github.call_args.kwargs.get("handoff_note") or "")
+        approvals = [cmd for cmd in self.command_calls() if cmd[:3] == ["gh", "pr", "review"] and "--approve" in cmd]
+        self.assertEqual(len(approvals), 1)
+        self.github.assert_not_called()
         entry = auto_review.load_state()["prs"][self.pr.state_key]
-        self.assertTrue(entry["handed_off"])
+        self.assertEqual(entry["verdict"], "Approve")
+        self.assertNotIn("handed_off", entry)
         self.assertEqual(entry["review_count"], 3)
+
+    def test_three_tier_approval_policy(self) -> None:
+        def make_comment(severity: str, line: int) -> dict[str, object]:
+            return {"path": "app.py", "line": line, "side": "RIGHT", "severity": severity, "body": f"{severity} {line}"}
+
+        # Nits alone are dropped and approved cleanly.
+        self.model.return_value = {
+            "overview": "Tiny wording tweaks.",
+            "recommended_verdict": "Comment only",
+            "inline_comments": [make_comment("Nit", 1), make_comment("Nit", 2)],
+        }
+        self.assertEqual(self.run_review(), 0)
+        self.assertEqual(len([c for c in self.command_calls() if c[:3] == ["gh", "pr", "review"] and "--approve" in c]), 1)
+        self.github.assert_not_called()
+
+        # Suggestions under 10 approve with comments (even if model said Request changes) and drop nits.
+        auto_review.save_state({"prs": {}})
+        self.command.reset_mock()
+        self.model.return_value = {
+            "overview": "Two suggestions.",
+            "recommended_verdict": "Request changes",
+            "inline_comments": [make_comment("Suggestion", 1), make_comment("Suggestion", 2), make_comment("Nit", 3)],
+        }
+        self.assertEqual(self.run_review(), 0)
+        self.github.assert_called_once()
+        posted = self.github.call_args.args[2]
+        self.assertEqual(posted["recommended_verdict"], "Approve with comments")
+        self.assertEqual([c["severity"] for c in posted["inline_comments"]], ["Suggestion", "Suggestion"])
+        self.assertTrue(self.github.call_args.kwargs.get("approve"))
+
+        # 10+ Suggestions block approval.
+        auto_review.save_state({"prs": {}})
+        self.github.reset_mock()
+        self.model.return_value = {
+            "overview": "Many suggestions.",
+            "recommended_verdict": "Approve with comments",
+            "inline_comments": [make_comment("Suggestion", i) for i in range(1, 11)],
+        }
+        self.assertEqual(self.run_review(), 0)
+        self.github.assert_called_once()
+        self.assertEqual(self.github.call_args.args[2]["recommended_verdict"], "Request changes")
+        self.assertFalse(self.github.call_args.kwargs.get("approve", False))
+
+        # include_nits=True keeps nits and still approves with comments.
+        auto_review.save_state({"prs": {}})
+        self.github.reset_mock()
+        self.config["include_nits"] = True
+        self.model.return_value = {
+            "overview": "One nit.",
+            "recommended_verdict": "Comment only",
+            "inline_comments": [make_comment("Nit", 1)],
+        }
+        self.assertEqual(self.run_review(), 0)
+        self.github.assert_called_once()
+        self.assertEqual(self.github.call_args.args[2]["recommended_verdict"], "Approve with comments")
+        self.assertEqual([c["severity"] for c in self.github.call_args.args[2]["inline_comments"]], ["Nit"])
+        self.assertTrue(self.github.call_args.kwargs.get("approve"))
 
     def test_model_failure_can_retry_but_publishing_failure_uses_slot(self) -> None:
         self.config["max_reviews_per_pr"] = 1
@@ -358,15 +417,16 @@ class AutoReviewTests(unittest.TestCase):
         self.assertFalse(any("--approve" in cmd or cmd[:3] == ["bb", "pullrequest", "approve"] for cmd in self.command_calls()))
         self.github.assert_called_once()
 
-    def test_comment_only_without_inline_comments_is_not_approved(self) -> None:
+    def test_comment_only_without_inline_comments_is_approved(self) -> None:
         self.model.return_value = {
             "overview": "A nonblocking note.",
             "recommended_verdict": "Comment only",
             "inline_comments": [],
         }
         self.assertEqual(self.run_review(), 0)
-        self.assertFalse(any(cmd[:3] == ["gh", "pr", "review"] for cmd in self.command_calls()))
-        self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["status"], "checked_no_findings")
+        approvals = [cmd for cmd in self.command_calls() if cmd[:3] == ["gh", "pr", "review"] and "--approve" in cmd]
+        self.assertEqual(len(approvals), 1)
+        self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["verdict"], "Approve")
 
     def test_github_ci_gates_pending_and_failed_but_allows_passed_with_skipped(self) -> None:
         def set_checks(rc: int, payload: list[dict[str, str]]) -> None:
@@ -559,8 +619,10 @@ class AutoReviewTests(unittest.TestCase):
         posted_review = self.github.call_args.args[2]
         self.assertEqual(self.github.call_args.args[5], "ensemble")
         self.assertEqual(posted_review["recommended_verdict"], "Request changes")
-        self.assertEqual(len(posted_review["inline_comments"]), 3)
+        # Blocking + Suggestion kept (duplicate merged); Nit dropped by default.
+        self.assertEqual(len(posted_review["inline_comments"]), 2)
         self.assertEqual(posted_review["inline_comments"][0]["severity"], "Blocking")
+        self.assertEqual(posted_review["inline_comments"][1]["severity"], "Suggestion")
         self.assertIn("GPT-6.2 Sol · Medium", posted_review["overview"])
         self.assertIn("Gemini 4 Neon · Medium", posted_review["overview"])
 

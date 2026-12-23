@@ -14,7 +14,12 @@ Every pass checks for clear blockers. Scheduled runs skip PRs whose head commit 
 
 Each completed pass uses one of the PR's three slots, including when there are no findings or when publishing fails. Existing counts carry forward and failed model runs can retry the same pass. Set `max_reviews_per_pr` to `1` or `2` to use fewer passes.
 
-A pass that finds no issues approves the pull request and posts an `Approved. LGTM` comment. GitHub does not allow approving your own pull request, so those reviews still leave the comment. On the final automated pass (default pass 3 of 3), if issues remain, the reviewer leaves detailed final feedback with a `Handing Off to Human Reviewer` section and stops reviewing that PR.
+Findings use three tiers:
+- **Blocking:** Always posted and blocks approval (`Request changes`).
+- **Suggestion:** Posted as non-blocking feedback; approves with comments (`Approve with comments`) unless there are **10 or more** suggestions, which blocks approval.
+- **Nit:** Omitted by default (pass `--include-nits` or set `"include_nits": true` to include) and never blocks approval.
+
+Clean passes approve the pull request and post an `Approved. LGTM` comment. GitHub does not allow approving your own pull request, so those reviews still leave the comment. On the final automated pass (default pass 3 of 3), if blocking issues (or 10+ suggestions) remain, the reviewer leaves detailed final feedback with a `Handing Off to Human Reviewer` section and stops reviewing that PR.
 
 A model quota error ends the batch for that provider. Reviews with that provider pause until the reported reset time, or for 15 minutes if the model provides no reset time.
 
