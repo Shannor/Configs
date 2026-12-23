@@ -72,7 +72,7 @@ REVIEW_PASSES = (
 DEFAULT_CONFIG: dict[str, Any] = {
     "projects_dir": str(Path.home() / "Documents" / "projects"),
     "additional_projects_dirs": [str(Path.home() / "WebStormProjects")],
-    "skip_drafts": False,
+    "skip_drafts": True,
     "skip_self": False,
     "rereview_on_new_commit": True,
     "require_ci": True,
@@ -497,7 +497,7 @@ def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
                 source_branch=(src.get("branch") or {}).get("name") or "",
                 dest_branch=(dst.get("branch") or {}).get("name") or "",
                 head_sha=(src.get("commit") or {}).get("hash") or "",
-                is_draft=False,
+                is_draft=bool(item.get("draft")),
                 updated_at=item.get("updated_on") or "",
                 url=(links.get("html") or {}).get("href") or "",
             )

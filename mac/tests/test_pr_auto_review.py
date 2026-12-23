@@ -495,6 +495,16 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(self.run_review(targeted=True), 0)
         self.model.assert_called_once()
 
+    def test_skips_draft_prs_by_default_until_ready(self) -> None:
+        self.assertTrue(auto_review.DEFAULT_CONFIG["skip_drafts"])
+        self.pr = dataclasses.replace(self.pr, is_draft=True)
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_not_called()
+
+        self.pr = dataclasses.replace(self.pr, is_draft=False)
+        self.assertEqual(self.run_review(), 0)
+        self.model.assert_called_once()
+
     def test_bitbucket_commit_statuses_gate_reviews(self) -> None:
         self.pr = dataclasses.replace(
             self.pr,

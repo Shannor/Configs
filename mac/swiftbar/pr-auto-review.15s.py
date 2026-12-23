@@ -285,6 +285,7 @@ def main() -> int:
     eligible = [item for item in items if not item.get("skip")]
     waiting_queue = [item for item in eligible if item.get("key") != active_key]
     waiting_ci = [item for item in items if item.get("skip") and str(item.get("reason") or "").startswith("ci-")]
+    drafts = [item for item in items if item.get("skip") and item.get("reason") == "draft"]
     at_limit = [item for item in items if item.get("skip") and item.get("reason") == "review-limit"]
 
     quota_notes = []
@@ -354,6 +355,18 @@ def main() -> int:
             print(
                 menu_item(
                     f"{display_key(item['key'])} [{item['reason']}] {clean_text(item.get('title') or '', 42)}",
+                    href=item.get("url") or None,
+                    prefix="--",
+                )
+            )
+
+    if drafts:
+        print("---")
+        print(menu_item(f"Drafts ({len(drafts)})", color="gray"))
+        for item in drafts:
+            print(
+                menu_item(
+                    f"{display_key(item['key'])} {clean_text(item.get('title') or '', 48)}",
                     href=item.get("url") or None,
                     prefix="--",
                 )
