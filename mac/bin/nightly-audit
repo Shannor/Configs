@@ -63,6 +63,7 @@ IGNORE_PATH_PARTS = (
     "/.git/",
     "/generated/",
     "/gen/",
+    "/mocks/",
     "/__pycache__/",
     "/.playwright-cli/",
     "/coverage/",
@@ -306,9 +307,11 @@ def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
 
     system_prompt = (
         "You are a concise engineering operations analyst. Analyze the provided PR auto-review "
-        "metrics and logs. Write a practical markdown morning digest covering: (1) Health & throughput, "
-        "(2) Approval vs. handoff patterns, (3) Notable errors/warnings or quota issues, and "
-        "(4) 3-5 concrete next actions. Only state facts supported by the provided data."
+        "metrics and logs. Note: pr_runs counts individual review passes while verdicts counts "
+        "each unique PR's latest verdict in state.json; codex includes cached input in total_tokens "
+        "while agy reports cache reads separately. Write a practical markdown morning digest covering: "
+        "(1) Health & throughput, (2) Approval vs. handoff patterns, (3) Notable errors/warnings or "
+        "quota issues, and (4) 3-5 concrete next actions. Only state facts supported by the provided data."
     )
     user_prompt = "PR auto-review telemetry JSON:\n```json\n" + json.dumps(data, indent=2) + "\n```"
 
@@ -350,7 +353,7 @@ def _should_skip_relpath(relpath: str) -> bool:
     if any(part in padded for part in IGNORE_PATH_PARTS):
         return True
     name = os.path.basename(relpath)
-    if name.endswith((".min.js", ".generated.ts", ".pb.go", "_gen.go", ".d.ts")):
+    if name.endswith((".min.js", ".generated.ts", ".gen.go", ".pb.go", "_gen.go", ".d.ts")):
         return True
     return False
 
@@ -369,7 +372,7 @@ def _is_test_file(relpath: str) -> bool:
 def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     days = int(config.get("docs_drift_days") or 14)
     git_log = run_cmd(["git", "-C", str(repo.path), "log", f"--since={days} days ago", "--stat", "-n", "25"], timeout=30)
-    log_text = git_log.stdout.strip()[:8000] or "(no recent commits)"
+    log_text = git_log.stdout.strip()[:4000] or "(no recent commits)"
 
     doc_files: list[Path] = []
     for name in DOC_CANDIDATES:
@@ -383,12 +386,12 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
                 doc_files.append(p)
 
     doc_sections: list[str] = []
-    budget = 18000
+    budget = 10000
     for doc_path in doc_files:
         if budget <= 0:
             break
         rel = doc_path.relative_to(repo.path)
-        content = doc_path.read_text(encoding="utf-8", errors="replace")[: min(5000, budget)]
+        content = doc_path.read_text(encoding="utf-8", errors="replace")[: min(3500, budget)]
         budget -= len(content)
         doc_sections.append(f"### `{rel}`\n```markdown\n{content}\n```")
 
@@ -463,7 +466,12 @@ def scan_dead_code_signals(repo: RepoInfo, large_file_lines: int = 350) -> dict[
         for idx, line in enumerate(lines, 1):
             if len(todos) < 25 and re.search(r"\b(TODO|FIXME|HACK)\b", line):
                 todos.append(f"{rel}:{idx}: {line.strip()[:120]}")
-            if len(debug_prints) < 20 and re.search(r"\b(console\.log|fmt\.Println|debugger;)\b", line):
+            if (
+                len(debug_prints) < 20
+                and not rel.startswith("cmd/")
+                and "/cmd/" not in f"/{rel}"
+                and re.search(r"\b(console\.log|fmt\.Println|debugger;)\b", line)
+            ):
                 debug_prints.append(f"{rel}:{idx}: {line.strip()[:120]}")
             if exp_re and checked_exports < 60 and len(unused_candidates) < 20:
                 m = exp_re.match(line)
