@@ -308,13 +308,13 @@ def main() -> int:
     if active:
         elapsed = now - active["started_at"]
         title = f"PRs {total_remaining} · {short_pr_id(active['key'])} ({fmt_duration(elapsed)})"
-        color = "#FF9500" if quota_notes else "#007AFF"
-        sfimage = "arrow.triangle.2.circlepath"
+        color = "#9A4A00,#FFD60A" if quota_notes else None
+        sfimage = "exclamationmark.triangle" if quota_notes else "arrow.triangle.2.circlepath"
     elif total_remaining:
         suffix = " (quota)" if quota_notes else " queued"
         title = f"PRs {total_remaining}{suffix}"
-        color = "#FF9500" if quota_notes else None
-        sfimage = "clock"
+        color = "#9A4A00,#FFD60A" if quota_notes else None
+        sfimage = "exclamationmark.triangle" if quota_notes else "clock"
     else:
         title = "PRs 0"
         color = None
@@ -323,31 +323,34 @@ def main() -> int:
     print(menu_item(title, color=color, sfimage=sfimage))
     print("---")
 
+    muted = "#3A3A3C,#D1D1D6"
+    warn = "#9A4A00,#FFD60A"
+    err_color = "#B3261E,#FF6961"
+
     cache_age = f"updated {fmt_duration(now - fetched_at)} ago" if fetched_at else "no queue cache yet"
-    print(menu_item(f"PR Auto-Review · ~{fmt_duration(avg_seconds)}/PR avg · {cache_age}", color="gray", size="12"))
+    print(menu_item(f"PR Auto-Review · ~{fmt_duration(avg_seconds)}/PR avg · {cache_age}", color=muted, size="12"))
     if cache_err:
-        print(menu_item(f"Refresh error: {clean_text(cache_err, 60)}", color="#FF3B30", size="12"))
+        print(menu_item(f"Refresh error: {clean_text(cache_err, 60)}", color=err_color, size="12"))
     for note in quota_notes:
-        print(menu_item(f"Quota: {note}", color="#FF9500", size="12"))
+        print(menu_item(f"Quota: {note}", color=warn, size="12"))
 
     print("---")
     if active:
         elapsed = now - active["started_at"]
         est_left = max(0.0, avg_seconds - elapsed)
-        print(menu_item(f"In Progress (elapsed {fmt_duration(elapsed)}, ~{fmt_duration(est_left)} left)", color="gray", size="12"))
+        print(menu_item(f"In Progress (elapsed {fmt_duration(elapsed)}, ~{fmt_duration(est_left)} left)", color=muted, size="12"))
         print(
             menu_item(
                 f"{display_key(active['key'])} · {active['focus']}",
                 href=url_by_key.get(active["key"]) or None,
-                color="#007AFF",
             )
         )
-        print(menu_item(clean_text(active["title"]), size="12", color="gray", prefix="  "))
+        print(menu_item(clean_text(active["title"]), size="12", color=muted, prefix="  "))
         print("---")
 
-    print(menu_item(f"Queued ({len(waiting_queue)})", color="gray", size="12"))
+    print(menu_item(f"Queued ({len(waiting_queue)})", color=muted, size="12"))
     if not waiting_queue:
-        print(menu_item("None queued", color="gray"))
+        print(menu_item("None queued", color=muted))
     else:
         active_remaining = max(0.0, avg_seconds - (now - active["started_at"])) if active else 0.0
         for idx, item in enumerate(waiting_queue):
@@ -356,11 +359,11 @@ def main() -> int:
             max_rev = int(item.get("max_reviews") or 3)
             label = f"{idx + 1}. {display_key(item['key'])} · pass {pass_num}/{max_rev} · ~{fmt_duration(eta)}"
             print(menu_item(label, href=item.get("url") or None))
-            print(menu_item(clean_text(item.get("title") or ""), size="11", color="gray", prefix="   "))
+            print(menu_item(clean_text(item.get("title") or ""), size="11", color=muted, prefix="   "))
 
     if waiting_ci:
         print("---")
-        print(menu_item(f"Waiting on CI ({len(waiting_ci)})", color="#FF9500"))
+        print(menu_item(f"Waiting on CI ({len(waiting_ci)})", color=warn))
         for item in waiting_ci:
             print(
                 menu_item(
@@ -372,7 +375,7 @@ def main() -> int:
 
     if drafts:
         print("---")
-        print(menu_item(f"Drafts ({len(drafts)})", color="gray"))
+        print(menu_item(f"Drafts ({len(drafts)})", color=muted))
         for item in drafts:
             print(
                 menu_item(
@@ -384,7 +387,7 @@ def main() -> int:
 
     if at_limit:
         print("---")
-        print(menu_item(f"Handed Off / At Limit ({len(at_limit)})", color="gray"))
+        print(menu_item(f"Handed Off / At Limit ({len(at_limit)})", color=muted))
         for item in at_limit:
             tag = "handed off" if item.get("handed_off") else (item.get("verdict") or "done")
             print(
@@ -397,7 +400,7 @@ def main() -> int:
 
     if recent:
         print("---")
-        print(menu_item("Recently Finished", color="gray", size="12"))
+        print(menu_item("Recently Finished", color=muted, size="12"))
         for rec in recent:
             tag = "handed off" if rec["handed_off"] else rec["verdict"]
             print(
@@ -410,14 +413,14 @@ def main() -> int:
 
     print("---")
     audit = load_nightly_audit_latest()
-    print(menu_item("Nightly Audit", color="gray", size="12"))
+    print(menu_item("Nightly Audit", color=muted, size="12"))
     if audit and audit.get("summary_path"):
         err_count = int(audit.get("error_count") or 0)
         suffix = f", {err_count} err" if err_count else ""
         label = f"{audit.get('date', 'latest')} · {audit.get('report_count', 0)} reports{suffix}"
         print(menu_item(label, bash="open", param1=str(audit["summary_path"]), terminal="false", size="12"))
     else:
-        print(menu_item("No audit report yet", color="gray", size="12"))
+        print(menu_item("No audit report yet", color=muted, size="12"))
     print(menu_item("Run Nightly Audit Now", bash=str(NIGHTLY_AUDIT_BIN), terminal="true", size="12"))
 
     print("---")
