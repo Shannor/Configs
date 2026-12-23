@@ -10,7 +10,7 @@ Runs three latency-tolerant background jobs nightly at **2:00 AM** using your lo
 | `docs-drift` | Recent git history vs. `AGENTS.md`, `CLAUDE.md`, `README.md`, `docs/*.md` | `<repo>-docs-drift.md` |
 | `dead-code` | Deterministic scan (large files, single-file symbols, TODOs, debug prints) triaged by LLM | `<repo>-dead-code.md` |
 
-Every run writes a combined `SUMMARY.md` and updates `~/.local/state/nightly-audit/latest.json` (read by the SwiftBar menu bar widget).
+Every run writes a combined `SUMMARY.md` (with model-tier routing labels — `[Local LLM]`, `[Luna/Helium]`, `[Neon/Sol]`, `[Carbon/Opus]` — and a rolled-up **Local LLM Automation Candidates** list for follow-up Draft PR jobs) and updates `~/.local/state/nightly-audit/latest.json` (read by the SwiftBar menu bar widget).
 
 ## Default Repos
 
@@ -51,8 +51,10 @@ Because `pr-auto-review` skips draft PRs by default, automated Draft PRs opened 
   "base_url": "http://localhost:1234/v1",
   "model": "qwen/qwen4-35b-a3b",
   "temperature": 0.1,
-  "max_tokens": 4096,
-  "timeout_seconds": 300,
+  "max_tokens": 8192,
+  "reasoning_effort": "high",
+  "enable_thinking": true,
+  "timeout_seconds": 600,
   "repos": ["backend", "webapp", "mobile", "oneTrick", "oneTrickUI", "Configs"],
   "all_repos": false,
   "jobs": ["digest", "docs-drift", "dead-code"],
@@ -62,3 +64,5 @@ Because `pr-auto-review` skips draft PRs by default, automated Draft PRs opened 
   "open_draft_prs": false
 }
 ```
+
+Set LM Studio's context length for the loaded model to `100k`+ (e.g. `102400`) when running with `reasoning_effort: "high"` and `enable_thinking: true`. `nightly-audit` only sends per-request `max_tokens`, `reasoning_effort`, and `chat_template_kwargs.enable_thinking` and never modifies LM Studio's global load settings.

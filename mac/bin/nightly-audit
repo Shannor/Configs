@@ -39,8 +39,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "base_url": DEFAULT_BASE_URL,
     "model": DEFAULT_MODEL,
     "temperature": 0.1,
-    "max_tokens": 4096,
-    "timeout_seconds": 300,
+    "max_tokens": 8192,
+    "reasoning_effort": "high",
+    "enable_thinking": True,
+    "timeout_seconds": 600,
     "projects_dir": str(Path.home() / "Documents" / "projects"),
     "additional_projects_dirs": [str(Path.home() / "WebStormProjects")],
     "repos": list(DEFAULT_REPOS),
@@ -178,11 +180,13 @@ def call_lmstudio(
     user_prompt: str,
     *,
     temperature: float = 0.1,
-    max_tokens: int = 4096,
-    timeout_seconds: int = 300,
+    max_tokens: int = 8192,
+    timeout_seconds: int = 600,
+    reasoning_effort: str | None = None,
+    enable_thinking: bool | None = None,
 ) -> tuple[str, dict[str, int]]:
     url = f"{base_url.rstrip('/')}/chat/completions"
-    body = {
+    body: dict[str, Any] = {
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -191,6 +195,10 @@ def call_lmstudio(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if reasoning_effort:
+        body["reasoning_effort"] = reasoning_effort
+    if enable_thinking is not None:
+        body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
@@ -299,6 +307,58 @@ def collect_digest_data(days: int = 1) -> dict[str, Any]:
     }
 
 
+def _call_configured_model(config: dict[str, Any], system_prompt: str, user_prompt: str) -> tuple[str, dict[str, int]]:
+    effort = str(config.get("reasoning_effort") or "").strip().lower() or None
+    if effort == "none":
+        effort = None
+    enable_thinking = config.get("enable_thinking")
+    if enable_thinking is not None:
+        enable_thinking = bool(enable_thinking)
+    return call_lmstudio(
+        config["base_url"],
+        config["model"],
+        system_prompt,
+        user_prompt,
+        temperature=float(config["temperature"]),
+        max_tokens=int(config["max_tokens"]),
+        timeout_seconds=int(config["timeout_seconds"]),
+        reasoning_effort=effort,
+        enable_thinking=enable_thinking,
+    )
+
+
+MODEL_TIER_INSTRUCTIONS = (
+    "Tag every actionable item with the minimum model tier recommended to execute it safely:\n"
+    "- `[Local LLM]`: small, mechanical, low-risk, single-file edits (e.g., remove stray debug logs, fix stale doc paths/typos, delete clearly unused helpers) suitable for an automated local Draft PR job.\n"
+    "- `[Luna/Helium]`: straightforward, well-scoped edits across 1-3 files with clear specs.\n"
+    "- `[Neon/Sol]`: moderate complexity (cross-file changes, contract updates, non-trivial bugs, test suites, focused refactors).\n"
+    "- `[Carbon/Opus]`: high complexity or high risk (architecture, auth/tenant isolation, concurrency, migrations, ambiguous multi-service changes).\n"
+    "Include a short one-line justification for each tier choice."
+)
+
+
+def extract_local_llm_candidates(results: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Collect lines tagged [Local LLM] from generated markdown reports."""
+    candidates: list[dict[str, str]] = []
+    for r in results:
+        if r.get("repo") == "all":
+            continue
+        try:
+            text = Path(r["path"]).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            stripped = line.strip()
+            if "[Local LLM]" in stripped and stripped.startswith(("-", "*", "|")):
+                candidates.append({
+                    "repo": str(r["repo"]),
+                    "job": str(r["job"]),
+                    "item": stripped[:220],
+                    "path": str(r["path"]),
+                })
+    return candidates
+
+
 def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     days = int(config.get("digest_days") or 1)
     data = collect_digest_data(days=days)
@@ -311,20 +371,13 @@ def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
         "each unique PR's latest verdict in state.json; codex includes cached input in total_tokens "
         "while agy reports cache reads separately. Write a practical markdown morning digest covering: "
         "(1) Health & throughput, (2) Approval vs. handoff patterns, (3) Notable errors/warnings or "
-        "quota issues, and (4) 3-5 concrete next actions. Only state facts supported by the provided data."
+        "quota issues, and (4) 3-5 concrete next actions. Only state facts supported by the provided data.\n\n"
+        + MODEL_TIER_INSTRUCTIONS
     )
     user_prompt = "PR auto-review telemetry JSON:\n```json\n" + json.dumps(data, indent=2) + "\n```"
 
     started = time.monotonic()
-    body, usage = call_lmstudio(
-        config["base_url"],
-        config["model"],
-        system_prompt,
-        user_prompt,
-        temperature=float(config["temperature"]),
-        max_tokens=int(config["max_tokens"]),
-        timeout_seconds=int(config["timeout_seconds"]),
-    )
+    body, usage = _call_configured_model(config, system_prompt, user_prompt)
     elapsed = time.monotonic() - started
 
     report_path = out_dir / "review-log-digest.md"
@@ -372,7 +425,7 @@ def _is_test_file(relpath: str) -> bool:
 def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     days = int(config.get("docs_drift_days") or 14)
     git_log = run_cmd(["git", "-C", str(repo.path), "log", f"--since={days} days ago", "--stat", "-n", "25"], timeout=30)
-    log_text = git_log.stdout.strip()[:4000] or "(no recent commits)"
+    log_text = git_log.stdout.strip()[:8000] or "(no recent commits)"
 
     doc_files: list[Path] = []
     for name in DOC_CANDIDATES:
@@ -386,12 +439,12 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
                 doc_files.append(p)
 
     doc_sections: list[str] = []
-    budget = 10000
+    budget = 20000
     for doc_path in doc_files:
         if budget <= 0:
             break
         rel = doc_path.relative_to(repo.path)
-        content = doc_path.read_text(encoding="utf-8", errors="replace")[: min(3500, budget)]
+        content = doc_path.read_text(encoding="utf-8", errors="replace")[: min(6000, budget)]
         budget -= len(content)
         doc_sections.append(f"### `{rel}`\n```markdown\n{content}\n```")
 
@@ -400,7 +453,8 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
         "Only report concrete, high-confidence mismatches (stale paths, renamed commands, flags, "
         "removed scripts, contradicted workflows, or missing setup steps introduced by recent commits). "
         "Do NOT invent style nits. Output concise markdown with a prioritized checklist. "
-        "If no concrete drift is evident, say 'No clear drift detected.'"
+        "If no concrete drift is evident, say 'No clear drift detected.'\n\n"
+        + MODEL_TIER_INSTRUCTIONS
     )
     user_prompt = (
         f"Repository: `{repo.name}`\n\n"
@@ -409,15 +463,7 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
     )
 
     started = time.monotonic()
-    body, usage = call_lmstudio(
-        config["base_url"],
-        config["model"],
-        system_prompt,
-        user_prompt,
-        temperature=float(config["temperature"]),
-        max_tokens=int(config["max_tokens"]),
-        timeout_seconds=int(config["timeout_seconds"]),
-    )
+    body, usage = _call_configured_model(config, system_prompt, user_prompt)
     elapsed = time.monotonic() - started
 
     report_path = out_dir / f"{repo.name}-docs-drift.md"
@@ -502,7 +548,8 @@ def run_dead_code_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> 
         "actionable cleanup items and explicitly call out likely false positives (e.g. framework "
         "entry points, HTTP handlers, CLI commands, or exported package APIs). Group recommended "
         "cleanups into small, safe, single-concern PR slices. Do not invent file paths not present "
-        "in the provided JSON."
+        "in the provided JSON.\n\n"
+        + MODEL_TIER_INSTRUCTIONS
     )
     user_prompt = (
         f"Repository: `{repo.name}`\n\n"
@@ -510,15 +557,7 @@ def run_dead_code_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> 
     )
 
     started = time.monotonic()
-    body, usage = call_lmstudio(
-        config["base_url"],
-        config["model"],
-        system_prompt,
-        user_prompt,
-        temperature=float(config["temperature"]),
-        max_tokens=int(config["max_tokens"]),
-        timeout_seconds=int(config["timeout_seconds"]),
-    )
+    body, usage = _call_configured_model(config, system_prompt, user_prompt)
     elapsed = time.monotonic() - started
 
     report_path = out_dir / f"{repo.name}-dead-code.md"
@@ -608,15 +647,32 @@ def open_draft_pr_for_repo(repo: RepoInfo, date_str: str, repo_reports: list[dic
         run_cmd(["git", "-C", str(repo.path), "worktree", "prune"], timeout=15)
 
 
-def write_summary(out_dir: Path, date_str: str, model: str, results: list[dict[str, Any]], errors: list[str], draft_urls: list[str]) -> Path:
+def write_summary(
+    out_dir: Path,
+    date_str: str,
+    model: str,
+    results: list[dict[str, Any]],
+    errors: list[str],
+    draft_urls: list[str],
+    local_candidates: list[dict[str, str]] | None = None,
+) -> Path:
+    candidates = local_candidates if local_candidates is not None else extract_local_llm_candidates(results)
     summary_path = out_dir / "SUMMARY.md"
     lines = [
         f"# Nightly Local-Model Audit — {date_str}",
         "",
         f"- **Model:** `{model}`",
         f"- **Reports generated:** {len(results)}",
+        f"- **Local LLM candidates:** {len(candidates)}",
         f"- **Errors:** {len(errors)}",
         f"- **Total model time:** {sum(r['elapsed_seconds'] for r in results):.1f}s",
+        "",
+        "## Model Routing Tiers",
+        "",
+        "- **`[Local LLM]`** — Small, mechanical, low-risk edits (auto-PR candidate for local follow-up job)",
+        "- **`[Luna/Helium]`** — Straightforward, well-scoped edits across 1–3 files",
+        "- **`[Neon/Sol]`** — Cross-file changes, contract updates, test suites, moderate refactors",
+        "- **`[Carbon/Opus]`** — High-risk/complex work (architecture, auth, concurrency, migrations)",
         "",
         "## Reports",
         "",
@@ -627,6 +683,10 @@ def write_summary(out_dir: Path, date_str: str, model: str, results: list[dict[s
         lines.append(
             f"| `{r['job']}` | `{r['repo']}` | {r['elapsed_seconds']}s | {r['summary']} | [{Path(r['path']).name}]({r['path']}) |"
         )
+    if candidates:
+        lines.extend(["", "## Local LLM Automation Candidates", ""])
+        for cand in candidates:
+            lines.append(f"- **`{cand['repo']}`** (`{cand['job']}`): {cand['item']}")
     if draft_urls:
         lines.extend(["", "## Draft PRs Opened", ""])
         for url in draft_urls:
@@ -644,6 +704,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--jobs", help="Comma-separated jobs: digest,docs-drift,dead-code")
     parser.add_argument("--repo", action="append", help="Limit to specific repo name (repeatable).")
     parser.add_argument("--model", help="Override LM Studio model id.")
+    parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "none"), help="Override reasoning_effort.")
+    parser.add_argument("--max-tokens", type=int, help="Override max_tokens per request.")
+    parser.add_argument("--no-thinking", action="store_true", help="Disable chat template thinking for this run.")
     parser.add_argument("--days", type=int, help="Override digest lookback days.")
     parser.add_argument("--open-draft-prs", action="store_true", help="Open Draft PRs on GitHub with repo reports.")
     parser.add_argument("--dry-run", action="store_true", help="Print plan and check LM Studio without generating.")
@@ -656,6 +719,12 @@ def main() -> int:
     config = load_config()
     if args.model:
         config["model"] = args.model
+    if args.reasoning_effort:
+        config["reasoning_effort"] = args.reasoning_effort
+    if args.max_tokens:
+        config["max_tokens"] = args.max_tokens
+    if args.no_thinking:
+        config["enable_thinking"] = False
     if args.days:
         config["digest_days"] = args.days
     if args.open_draft_prs:
@@ -736,12 +805,14 @@ def main() -> int:
                     draft_urls.append(url)
                     log(f"Opened Draft PR for {repo.name}: {url}")
 
-        summary_path = write_summary(out_dir, date_str, config["model"], results, errors, draft_urls)
+        local_candidates = extract_local_llm_candidates(results)
+        summary_path = write_summary(out_dir, date_str, config["model"], results, errors, draft_urls, local_candidates=local_candidates)
         latest = {
             "date": date_str,
             "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "model": config["model"],
             "report_count": len(results),
+            "local_llm_candidates": len(local_candidates),
             "error_count": len(errors),
             "draft_pr_count": len(draft_urls),
             "summary_path": str(summary_path),

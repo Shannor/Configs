@@ -114,7 +114,11 @@ class NightlyAuditTests(unittest.TestCase):
         (self.repo.path / "README.md").write_text("# Demo\n", encoding="utf-8")
 
         with (
-            patch.object(nightly, "call_lmstudio", return_value=("## Findings\n- Looks good.", {"total_tokens": 123})),
+            patch.object(
+                nightly,
+                "call_lmstudio",
+                return_value=("## Findings\n- [Local LLM] Remove stray console.log in app.ts\n- [Carbon/Opus] Redesign auth", {"total_tokens": 123}),
+            ),
             patch.object(nightly, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")),
         ):
             r1 = nightly.run_digest_job(self.config, out_dir)
@@ -122,12 +126,47 @@ class NightlyAuditTests(unittest.TestCase):
             r3 = nightly.run_dead_code_job(self.repo, self.config, out_dir)
 
         summary = nightly.write_summary(out_dir, "2026-12-23", self.config["model"], [r1, r2, r3], [], [])
+        summary_text = summary.read_text(encoding="utf-8")
         self.assertTrue(Path(r1["path"]).is_file())
         self.assertTrue(Path(r2["path"]).is_file())
         self.assertTrue(Path(r3["path"]).is_file())
-        self.assertIn("review-log-digest.md", summary.read_text(encoding="utf-8"))
-        self.assertIn("oneTrickUI-docs-drift.md", summary.read_text(encoding="utf-8"))
-        self.assertIn("oneTrickUI-dead-code.md", summary.read_text(encoding="utf-8"))
+        self.assertIn("review-log-digest.md", summary_text)
+        self.assertIn("oneTrickUI-docs-drift.md", summary_text)
+        self.assertIn("oneTrickUI-dead-code.md", summary_text)
+        self.assertIn("## Model Routing Tiers", summary_text)
+        self.assertIn("## Local LLM Automation Candidates", summary_text)
+        self.assertIn("Local LLM candidates:** 2", summary_text)
+
+    def test_call_lmstudio_sends_reasoning_and_thinking_controls(self) -> None:
+        captured = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {"total_tokens": 42},
+                }).encode("utf-8")
+
+        def fake_urlopen(req, timeout=0):
+            captured["payload"] = json.loads(req.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return FakeResp()
+
+        with patch.object(nightly.urllib.request, "urlopen", side_effect=fake_urlopen):
+            text, usage = nightly._call_configured_model(self.config, "sys", "usr")
+
+        self.assertEqual(text, "ok")
+        self.assertEqual(usage, {"total_tokens": 42})
+        self.assertEqual(captured["payload"]["reasoning_effort"], "high")
+        self.assertEqual(captured["payload"]["chat_template_kwargs"], {"enable_thinking": True})
+        self.assertEqual(captured["payload"]["max_tokens"], 8192)
+        self.assertEqual(captured["timeout"], 600)
 
     def test_lmstudio_unreachable_exits_zero_on_scheduled_run(self) -> None:
         with (
