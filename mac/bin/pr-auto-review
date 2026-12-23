@@ -80,6 +80,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "exclude_repos": [],
     "print_timeout": "25m",
     "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
+    "gh_config_dir": "",
+    "gh_token": "",
+    "gh_app_id": "",
+    "gh_app_private_key_file": "",
+}
+
+_GITHUB_APP_CACHE: dict[str, dict[Any, Any]] = {
+    "installations": {},
+    "tokens": {},
+    "app_logins": {},
 }
 
 DURATION_RE = re.compile(r"^(\d+)\s*([smh]?)$")
@@ -202,6 +212,163 @@ def build_git_ssh_env(config: dict[str, Any]) -> dict[str, str] | None:
     return {"GIT_SSH_COMMAND": ssh_cmd}
 
 
+def parse_github_owner_repo(remote_url: str) -> tuple[str, str] | None:
+    match = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", remote_url.strip())
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _parse_github_timestamp(raw: str) -> float:
+    return dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+
+
+def _github_app_settings(config: dict[str, Any] | None) -> tuple[str, Path] | None:
+    if not config:
+        return None
+    app_id = str(config.get("gh_app_id") or "").strip()
+    raw_key = str(config.get("gh_app_private_key_file") or "").strip()
+    if not app_id and not raw_key:
+        return None
+    if not app_id or not raw_key:
+        raise RuntimeError("gh_app_id and gh_app_private_key_file must both be configured together")
+    key_path = Path(raw_key).expanduser()
+    if not key_path.is_file():
+        raise RuntimeError(f"GitHub App private key file not found: {key_path}")
+    return app_id, key_path
+
+
+def build_github_app_jwt(app_id: str, key_path: Path) -> str:
+    """Create a short-lived RS256 JWT for GitHub App authentication using openssl."""
+    now = int(time.time())
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload = _b64url(
+        json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}, separators=(",", ":")).encode("utf-8")
+    )
+    signing_input = f"{header}.{payload}"
+    res = subprocess.run(
+        ["openssl", "dgst", "-sha256", "-sign", str(key_path)],
+        input=signing_input.encode("ascii"),
+        capture_output=True,
+        timeout=15,
+    )
+    if res.returncode != 0 or not res.stdout:
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Failed signing GitHub App JWT with {key_path}: {err}")
+    return f"{signing_input}.{_b64url(res.stdout)}"
+
+
+def github_api_json(
+    url: str,
+    bearer_token: str,
+    *,
+    method: str = "GET",
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {bearer_token}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    data: bytes | None = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            parsed = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"GitHub API {method} {url} failed ({exc.code}): {body[:300]}") from exc
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        raise RuntimeError(f"GitHub API {method} {url} failed: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"GitHub API {method} {url} returned unexpected payload")
+    return parsed
+
+
+def get_github_app_bot_login(config: dict[str, Any]) -> str:
+    settings = _github_app_settings(config)
+    if not settings:
+        return ""
+    app_id, key_path = settings
+    cache_key = (app_id, str(key_path))
+    cached = _GITHUB_APP_CACHE["app_logins"].get(cache_key)
+    if cached:
+        return str(cached)
+    jwt_token = build_github_app_jwt(app_id, key_path)
+    data = github_api_json("https://api.github.com/app", jwt_token)
+    slug = str(data.get("slug") or "").strip()
+    bot_login = f"{slug}[bot]" if slug else ""
+    if bot_login:
+        _GITHUB_APP_CACHE["app_logins"][cache_key] = bot_login
+    return bot_login
+
+
+def get_github_app_installation_token(config: dict[str, Any], repo: RepoInfo) -> str:
+    """Mint and cache a 1-hour GitHub App installation access token for a repository."""
+    settings = _github_app_settings(config)
+    if not settings:
+        raise RuntimeError("GitHub App is not configured")
+    owner_repo = parse_github_owner_repo(repo.remote_url)
+    if not owner_repo:
+        raise RuntimeError(f"Cannot parse GitHub owner/repo from remote: {repo.remote_url}")
+    owner, repo_name = owner_repo
+    app_id, key_path = settings
+    inst_key = (app_id, str(key_path), owner.lower(), repo_name.lower())
+    jwt_token: str | None = None
+
+    installation_id = _GITHUB_APP_CACHE["installations"].get(inst_key)
+    if not installation_id:
+        jwt_token = build_github_app_jwt(app_id, key_path)
+        inst_data = github_api_json(f"https://api.github.com/repos/{owner}/{repo_name}/installation", jwt_token)
+        installation_id = inst_data.get("id")
+        if not installation_id:
+            raise RuntimeError(f"GitHub App installation missing id for {owner}/{repo_name}")
+        _GITHUB_APP_CACHE["installations"][inst_key] = installation_id
+
+    tok_key = (app_id, str(key_path), int(installation_id))
+    cached_tok = _GITHUB_APP_CACHE["tokens"].get(tok_key)
+    if cached_tok and time.time() < cached_tok[1] - 120:
+        return str(cached_tok[0])
+
+    jwt_token = jwt_token or build_github_app_jwt(app_id, key_path)
+    tok_data = github_api_json(
+        f"https://api.github.com/app/installations/{installation_id}/access_tokens",
+        jwt_token,
+        method="POST",
+        payload={},
+    )
+    token = str(tok_data.get("token") or "").strip()
+    if not token:
+        raise RuntimeError(f"GitHub App installation token response missing token for {owner}/{repo_name}")
+    raw_exp = str(tok_data.get("expires_at") or "").strip()
+    expires_at = _parse_github_timestamp(raw_exp) if raw_exp else time.time() + 3600
+    _GITHUB_APP_CACHE["tokens"][tok_key] = (token, expires_at)
+    return token
+
+
+def build_github_env(config: dict[str, Any] | None, repo: RepoInfo | None = None) -> dict[str, str] | None:
+    """Scope isolated GitHub CLI credentials to gh subprocesses when configured."""
+    if not config:
+        return None
+    env: dict[str, str] = {}
+    raw_dir = str(config.get("gh_config_dir") or "").strip()
+    if raw_dir:
+        env["GH_CONFIG_DIR"] = str(Path(raw_dir).expanduser())
+    token = str(config.get("gh_token") or "").strip()
+    if not token and _github_app_settings(config) and repo is not None and repo.platform == "github":
+        token = get_github_app_installation_token(config, repo)
+    if token:
+        env["GH_TOKEN"] = token
+    return env or None
+
+
 def load_config() -> dict[str, Any]:
     config = dict(DEFAULT_CONFIG)
     if USER_CONFIG_FILE.is_file():
@@ -258,7 +425,9 @@ def discover_repos(projects_dir: Path, exclude_repos: list[str]) -> list[RepoInf
     return repos
 
 
-def list_github_prs(repo: RepoInfo, pr_id: str | None = None) -> list[PullRequest]:
+def list_github_prs(
+    repo: RepoInfo, pr_id: str | None = None, gh_env: dict[str, str] | None = None
+) -> list[PullRequest]:
     selection = ["view", pr_id] if pr_id else ["list", "--state", "open"]
     fields = "number,title,body,author,headRefName,headRefOid,baseRefName,isDraft,updatedAt,url"
     if pr_id:
@@ -267,6 +436,7 @@ def list_github_prs(repo: RepoInfo, pr_id: str | None = None) -> list[PullReques
         ["gh", "pr", *selection, "--json", fields],
         cwd=repo.path,
         timeout=30,
+        extra_env=gh_env,
     )
     if res.returncode != 0:
         log(f"WARN: gh pr lookup failed for {repo.name}: {res.stderr.strip()}")
@@ -331,15 +501,23 @@ def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
     return prs
 
 
-def list_open_prs(repo: RepoInfo) -> list[PullRequest]:
+def list_open_prs(repo: RepoInfo, gh_env: dict[str, str] | None = None) -> list[PullRequest]:
     if repo.platform == "github":
-        return list_github_prs(repo)
+        return list_github_prs(repo, gh_env=gh_env)
     return list_bitbucket_prs(repo)
 
 
-def get_current_user_login(platform: str) -> str:
+def get_current_user_login(
+    platform: str, gh_env: dict[str, str] | None = None, config: dict[str, Any] | None = None
+) -> str:
     if platform == "github":
-        res = run_cmd(["gh", "api", "user", "--jq", ".login"], timeout=15)
+        if config and not str(config.get("gh_token") or "").strip() and _github_app_settings(config):
+            try:
+                return get_github_app_bot_login(config)
+            except RuntimeError as exc:
+                log(f"WARN: GitHub App login lookup failed: {exc}")
+                return ""
+        res = run_cmd(["gh", "api", "user", "--jq", ".login"], timeout=15, extra_env=gh_env)
         return res.stdout.strip() if res.returncode == 0 else ""
     return ""
 
@@ -377,12 +555,13 @@ def next_review_pass_index(entry: dict[str, Any], reviewer: str = DEFAULT_REVIEW
     return min(review_count, len(REVIEW_PASSES) - 1)
 
 
-def check_github_ci(pr: PullRequest) -> tuple[bool, str]:
+def check_github_ci(pr: PullRequest, gh_env: dict[str, str] | None = None) -> tuple[bool, str]:
     """Return (ready, reason) for GitHub PR checks; allow PRs with no or skipped-only checks."""
     res = run_cmd(
         ["gh", "pr", "checks", pr.pr_id, "--json", "bucket,name,state,workflow"],
         cwd=pr.repo.path,
         timeout=30,
+        extra_env=gh_env,
     )
     stdout = res.stdout.strip()
     if stdout:
@@ -536,9 +715,9 @@ def check_bitbucket_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, s
     return True, "ci-unverified"
 
 
-def check_pr_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, str]:
+def check_pr_ci(pr: PullRequest, config: dict[str, Any], gh_env: dict[str, str] | None = None) -> tuple[bool, str]:
     if pr.repo.platform == "github":
-        return check_github_ci(pr)
+        return check_github_ci(pr, gh_env=gh_env)
     return check_bitbucket_ci(pr, config)
 
 
@@ -548,6 +727,7 @@ def should_skip_pr(
     config: dict[str, Any],
     gh_user: str,
     targeted: bool = False,
+    gh_env: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     entry = state["prs"].get(pr.state_key) or {}
     review_count = get_review_count(entry)
@@ -571,14 +751,14 @@ def should_skip_pr(
         if entry.get("head_sha") == pr.head_sha:
             return True, "head-unchanged"
     if config.get("require_ci", True):
-        ci_ok, ci_reason = check_pr_ci(pr, config)
+        ci_ok, ci_reason = check_pr_ci(pr, config, gh_env=gh_env)
         if not ci_ok:
             return True, ci_reason
     return False, label
 
 
-def fetch_github_threads(pr: PullRequest) -> list[str]:
-    remote = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", pr.repo.remote_url)
+def fetch_github_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) -> list[str]:
+    remote = parse_github_owner_repo(pr.repo.remote_url)
     if not remote:
         return []
     query = """query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
@@ -595,9 +775,10 @@ def fetch_github_threads(pr: PullRequest) -> list[str]:
       }
     }"""
     result = run_cmd(
-        ["gh", "api", "graphql", "--paginate", "--slurp", "-f", f"query={query}", "-f", f"owner={remote[1]}",
-         "-f", f"repo={remote[2]}", "-F", f"number={pr.pr_id}"],
+        ["gh", "api", "graphql", "--paginate", "--slurp", "-f", f"query={query}", "-f", f"owner={remote[0]}",
+         "-f", f"repo={remote[1]}", "-F", f"number={pr.pr_id}"],
         cwd=pr.repo.path,
+        extra_env=gh_env,
     )
     if result.returncode != 0 or not result.stdout.strip():
         return []
@@ -614,10 +795,16 @@ def fetch_github_threads(pr: PullRequest) -> list[str]:
     return parts
 
 
-def fetch_existing_comments_text(pr: PullRequest, followup: bool) -> str:
+def fetch_existing_comments_text(
+    pr: PullRequest, followup: bool, gh_env: dict[str, str] | None = None
+) -> str:
     if pr.repo.platform == "github":
-        parts = fetch_github_threads(pr)
-        view_res = run_cmd(["gh", "pr", "view", pr.pr_id, "--json", "comments,reviews"], cwd=pr.repo.path)
+        parts = fetch_github_threads(pr, gh_env=gh_env)
+        view_res = run_cmd(
+            ["gh", "pr", "view", pr.pr_id, "--json", "comments,reviews"],
+            cwd=pr.repo.path,
+            extra_env=gh_env,
+        )
         if view_res.returncode == 0 and view_res.stdout.strip():
             data = json.loads(view_res.stdout)
             for c in data.get("comments") or []:
@@ -1146,6 +1333,8 @@ def post_github_review(
     hunks: dict[str, dict[str, set[int]]],
     focus: str,
     reviewer: str,
+    *,
+    gh_env: dict[str, str] | None = None,
 ) -> tuple[int, int]:
     inline_payload: list[dict[str, Any]] = []
     fallback_notes: list[str] = []
@@ -1161,7 +1350,11 @@ def post_github_review(
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
 
     summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer)
-    nwo_res = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=pr.repo.path)
+    nwo_res = run_cmd(
+        ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
+        cwd=pr.repo.path,
+        extra_env=gh_env,
+    )
     if nwo_res.returncode != 0:
         raise RuntimeError(f"gh repo view failed: {nwo_res.stderr.strip()}")
     nwo = nwo_res.stdout.strip()
@@ -1178,6 +1371,7 @@ def post_github_review(
             cwd=pr.repo.path,
             input_text=json.dumps(payload),
             timeout=60,
+            extra_env=gh_env,
         )
         if api_res.returncode == 0:
             return len(inline_payload), len(fallback_notes)
@@ -1192,6 +1386,7 @@ def post_github_review(
         cwd=pr.repo.path,
         input_text=summary_body,
         timeout=60,
+        extra_env=gh_env,
     )
     if rev_res.returncode != 0:
         raise RuntimeError(f"gh pr review failed: {rev_res.stderr.strip()}")
@@ -1279,12 +1474,13 @@ def self_approval_rejected(result: subprocess.CompletedProcess[str]) -> bool:
     return bool(SELF_APPROVAL_RE.search(f"{result.stderr}\n{result.stdout}"))
 
 
-def post_github_approval(pr: PullRequest, body: str) -> None:
+def post_github_approval(pr: PullRequest, body: str, gh_env: dict[str, str] | None = None) -> None:
     res = run_cmd(
         ["gh", "pr", "review", pr.pr_id, "--approve", "--body-file", "-"],
         cwd=pr.repo.path,
         input_text=body,
         timeout=60,
+        extra_env=gh_env,
     )
     if res.returncode == 0:
         return
@@ -1296,6 +1492,7 @@ def post_github_approval(pr: PullRequest, body: str) -> None:
         cwd=pr.repo.path,
         input_text=body,
         timeout=60,
+        extra_env=gh_env,
     )
     if comment.returncode != 0:
         raise RuntimeError(f"gh pr review comment failed: {comment.stderr.strip()}")
@@ -1329,9 +1526,9 @@ def post_bitbucket_approval(pr: PullRequest, body: str) -> None:
     raise RuntimeError(f"bb pullrequest approve failed: {approve.stderr.strip()}")
 
 
-def post_clean_approval(pr: PullRequest, body: str) -> None:
+def post_clean_approval(pr: PullRequest, body: str, gh_env: dict[str, str] | None = None) -> None:
     if pr.repo.platform == "github":
-        post_github_approval(pr, body)
+        post_github_approval(pr, body, gh_env=gh_env)
     else:
         post_bitbucket_approval(pr, body)
 
@@ -1490,9 +1687,12 @@ def review_single_pr(
     targets = list(target_reviewers or ([reviewer] if reviewer in ENSEMBLE_REVIEWERS else list(ENSEMBLE_REVIEWERS)))
     runners = list(active_reviewers or targets)
     git_ssh_env = build_git_ssh_env(config)
+    gh_env = build_github_env(config, pr.repo)
     wt_path, base_sha, head_sha = prepare_worktree(pr, git_ssh_env=git_ssh_env)
     try:
-        prompt = prepare_review_prompt(pr, wt_path, base_sha, head_sha, review_count, last_reviewed_head(previous))
+        prompt = prepare_review_prompt(
+            pr, wt_path, base_sha, head_sha, review_count, last_reviewed_head(previous), gh_env=gh_env
+        )
         succeeded, errors, run_metrics = _run_reviewers(
             runners, prompt, wt_path, str(config.get("print_timeout", "25m"))
         )
@@ -1546,7 +1746,9 @@ def review_single_pr(
             if verdict != "Approve":
                 log(f"Completed review {completed_pass_count} on {pr.state_key} ({focus}): no findings to post.")
                 return "no-findings"
-            post_clean_approval(pr, format_approval_body(review.get("overview") or "", focus, effective_reviewer))
+            post_clean_approval(
+                pr, format_approval_body(review.get("overview") or "", focus, effective_reviewer), gh_env=gh_env
+            )
             entry.update(status="reviewed", inline_count=0, folded_count=0)
             save_state(state)
             log(f"Approved review {completed_pass_count} on {pr.state_key} ({focus}): posted Approved / LGTM.")
@@ -1554,7 +1756,11 @@ def review_single_pr(
 
         hunks = collect_diff_hunk_lines(wt_path, base_sha)
         if pr.repo.platform == "github":
-            posted_inline, folded = post_github_review(pr, head_sha, review, hunks, focus, effective_reviewer)
+            posted_inline, folded = (
+                post_github_review(pr, head_sha, review, hunks, focus, effective_reviewer, gh_env=gh_env)
+                if gh_env is not None
+                else post_github_review(pr, head_sha, review, hunks, focus, effective_reviewer)
+            )
         else:
             posted_inline, folded = post_bitbucket_review(pr, review, hunks, focus, effective_reviewer)
         entry.update(status="reviewed", inline_count=posted_inline, folded_count=folded)
@@ -1570,7 +1776,7 @@ def review_single_pr(
 
 def prepare_review_prompt(
     pr: PullRequest, wt_path: Path, base_sha: str, head_sha: str, review_count: int, previous_head: str,
-    *, include_comments: bool = True,
+    *, include_comments: bool = True, gh_env: dict[str, str] | None = None,
 ) -> str:
     review_base = base_sha
     if previous_head and previous_head != head_sha:
@@ -1580,7 +1786,7 @@ def prepare_review_prompt(
     stat_res = run_cmd(["git", "diff", "--stat", f"{review_base}..HEAD"], cwd=wt_path, timeout=30)
     return build_review_prompt(
         pr, base_sha, head_sha,
-        fetch_existing_comments_text(pr, followup=bool(review_count)) if include_comments else "None.",
+        fetch_existing_comments_text(pr, followup=bool(review_count), gh_env=gh_env) if include_comments else "None.",
         fetch_linked_ticket_context(pr, include_related=review_count == 0),
         stat_res.stdout.strip() or "(no diff)",
         review_count, previous_head, review_base,
@@ -1643,18 +1849,29 @@ def project_repos(config: dict[str, Any]) -> list[RepoInfo]:
     return [repo for root in roots for repo in discover_repos(root, config.get("exclude_repos") or [])]
 
 
-def collect_all_prs(config: dict[str, Any]) -> list[PullRequest]:
-    return [pr for repo in project_repos(config) for pr in list_open_prs(repo)]
+def collect_all_prs(config: dict[str, Any], gh_env: dict[str, str] | None = None) -> list[PullRequest]:
+    prs: list[PullRequest] = []
+    for repo in project_repos(config):
+        repo_gh_env = gh_env
+        if repo.platform == "github" and repo_gh_env is None:
+            try:
+                repo_gh_env = build_github_env(config, repo)
+            except RuntimeError as exc:
+                log(f"WARN: GitHub auth failed for {repo.name}: {exc}")
+                continue
+        prs.extend(list_open_prs(repo, gh_env=repo_gh_env))
+    return prs
 
 
 def cmd_list(config: dict[str, Any], state: dict[str, Any]) -> int:
-    gh_user = get_current_user_login("github") if config.get("skip_self") else ""
+    gh_user = get_current_user_login("github", gh_env=build_github_env(config), config=config) if config.get("skip_self") else ""
     prs = collect_all_prs(config)
     if not prs:
         print("No open PRs found.")
         return 0
     for pr in prs:
-        skip, reason = should_skip_pr(pr, state, config, gh_user)
+        gh_env = build_github_env(config, pr.repo)
+        skip, reason = should_skip_pr(pr, state, config, gh_user, gh_env=gh_env)
         status = f"skip:{reason}" if skip else reason
         print(f"{pr.state_key:35s} {pr.head_sha[:10]:10s} [{status}] {pr.title}")
     return 0
@@ -1707,13 +1924,18 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
             log(f"ERROR: open PR #{args.pr} not found in repo {args.repo}")
             return 1
     else:
-        gh_user = get_current_user_login("github") if config.get("skip_self") else ""
+        gh_user = (
+            get_current_user_login("github", gh_env=build_github_env(config), config=config)
+            if config.get("skip_self")
+            else ""
+        )
         candidates = collect_all_prs(config)
 
     failures = 0
     eligible = 0
     for pr in candidates:
-        skip, reason = should_skip_pr(pr, state, config, gh_user, targeted=targeted)
+        gh_env = build_github_env(config, pr.repo)
+        skip, reason = should_skip_pr(pr, state, config, gh_user, targeted=targeted, gh_env=gh_env)
         if skip:
             if targeted:
                 log(f"Skipping {pr.state_key}: automated review limit reached.")
@@ -1820,7 +2042,12 @@ def main() -> int:
         for repo in project_repos(config):
             if repo.name != args.repo:
                 continue
-            prs = list_github_prs(repo, pr_id=args.pr) if repo.platform == "github" else list_open_prs(repo)
+            gh_env = build_github_env(config, repo)
+            prs = (
+                list_github_prs(repo, pr_id=args.pr, gh_env=gh_env)
+                if repo.platform == "github"
+                else list_open_prs(repo, gh_env=gh_env)
+            )
             candidates.extend(p for p in prs if p.pr_id == args.pr)
         if len(candidates) != 1:
             log(f"ERROR: expected one PR #{args.pr} in {args.repo}, found {len(candidates)}.")

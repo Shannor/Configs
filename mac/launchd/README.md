@@ -93,9 +93,30 @@ launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
   "max_reviews_per_pr": 3,
   "exclude_repos": [],
   "print_timeout": "25m",
-  "ssh_identity_file": "/Users/shannortrotty/.ssh/id_rsa"
+  "ssh_identity_file": "/Users/shannortrotty/.ssh/id_rsa",
+  "gh_config_dir": "",
+  "gh_token": "",
+  "gh_app_id": "",
+  "gh_app_private_key_file": ""
 }
 ```
+
+### Dedicated GitHub Reviewer (GitHub App or Bot Account)
+
+To post GitHub reviews as `<app-name>[bot]` or a separate bot user without affecting your personal `gh` CLI login (`~/.config/gh`):
+
+**Option 1 — GitHub App (recommended for `<app-name>[bot]` identity):**
+1. Create a GitHub App under **Settings → Developer settings → GitHub Apps → New GitHub App** (uncheck **Webhook → Active**) with repository permissions: **Pull requests** (Read and write), **Checks** (Read-only), **Commit statuses** (Read-only), and **Metadata** (Read-only).
+2. Generate and save its private key (e.g., `~/.config/pr-auto-review/github-app.pem`, `chmod 600`), install the App on your target account/org(s) and repositories, and note the **App ID**.
+3. Set `"gh_app_id"` and `"gh_app_private_key_file"` in `~/.config/pr-auto-review/config.json`. `pr-auto-review` signs short-lived JWTs with `openssl` and mints/caches 1-hour installation tokens per repository owner automatically.
+
+**Option 2 — Dedicated Bot User Account:**
+1. Add the bot account as a collaborator (or org team member) on the target repositories with at least **Read**/**Triage** access to review and comment, or **Write** if branch protection requires write-level approvals.
+2. Authenticate using either:
+   - An isolated `gh` config directory (`GH_CONFIG_DIR=~/.config/gh-reviewer gh auth login`), then set `"gh_config_dir": "~/.config/gh-reviewer"` in `~/.config/pr-auto-review/config.json`, **or**
+   - A PAT (`repo` + `read:org` for classic, or Pull Requests R/W + Checks R + Commit statuses R + Metadata R for fine-grained), set as `"gh_token"` in `~/.config/pr-auto-review/config.json` (`chmod 600 ~/.config/pr-auto-review/config.json`).
+
+All `gh_*` overrides are scoped strictly to `gh` subprocesses run by `pr-auto-review` (both `launchd` and manual CLI runs), leaving your interactive `gh` session untouched.
 
 ## Logs & State
 

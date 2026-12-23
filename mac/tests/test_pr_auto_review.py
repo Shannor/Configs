@@ -33,6 +33,9 @@ class AutoReviewTests(unittest.TestCase):
         self.enterContext(patch.object(auto_review, "STATE_DIR", state_dir))
         self.enterContext(patch.object(auto_review, "STATE_FILE", state_dir / "state.json"))
         self.enterContext(patch.object(auto_review, "BITBUCKET_CREDENTIALS_FILE", state_dir / "credentials.toml"))
+        self.enterContext(
+            patch.dict(auto_review._GITHUB_APP_CACHE, {"installations": {}, "tokens": {}, "app_logins": {}}, clear=True)
+        )
         self.log = self.enterContext(patch.object(auto_review, "log"))
         self.enterContext(patch.object(auto_review, "build_git_ssh_env"))
         self.enterContext(
@@ -46,6 +49,7 @@ class AutoReviewTests(unittest.TestCase):
         self.enterContext(patch.object(auto_review, "fetch_existing_comments_text", return_value="[Blocking] Missing auth"))
         self.enterContext(patch.object(auto_review, "fetch_linked_ticket_context", return_value="Ticket context"))
         self.run_agy_review = auto_review.run_agy_review
+        self.post_github_review = auto_review.post_github_review
         self.model = self.enterContext(patch.object(auto_review, "run_agy_review", return_value=CLEAN_REVIEW))
         self.codex = self.enterContext(patch.object(auto_review, "run_codex_review", return_value=CLEAN_REVIEW))
         self.github = self.enterContext(patch.object(auto_review, "post_github_review", return_value=(0, 0)))
@@ -551,3 +555,156 @@ class AutoReviewTests(unittest.TestCase):
             final_entry = auto_review.load_state()["prs"][self.pr.state_key]
             self.assertEqual(final_entry["review_count"], 1)
             self.assertNotIn("pending_reviewers", final_entry)
+
+    def test_github_credentials_are_scoped_to_gh_subprocesses(self) -> None:
+        self.config["gh_config_dir"] = "~/.config/gh-reviewer"
+        self.config["gh_token"] = "ghp_bot_token"
+        self.config["skip_self"] = True
+        expected_env = {
+            "GH_CONFIG_DIR": str(Path.home() / ".config" / "gh-reviewer"),
+            "GH_TOKEN": "ghp_bot_token",
+        }
+        self.assertIsNone(auto_review.build_github_env(dict(auto_review.DEFAULT_CONFIG)))
+        self.assertEqual(auto_review.build_github_env(self.config), expected_env)
+
+        def run(args, **kwargs):
+            if args[:3] == ["gh", "api", "user"]:
+                return subprocess.CompletedProcess(args, 0, "reviewer-bot\n", "")
+            if args[:3] == ["gh", "pr", "list"]:
+                payload = [{
+                    "number": 42,
+                    "title": "Update project",
+                    "body": "",
+                    "author": {"login": "Shannor", "name": "Shannor"},
+                    "headRefName": "feature",
+                    "baseRefName": "main",
+                    "headRefOid": "head-1",
+                    "isDraft": False,
+                    "updatedAt": "",
+                    "url": "",
+                }]
+                return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+            if args[:3] == ["gh", "repo", "view"]:
+                return subprocess.CompletedProcess(args, 0, "org/repo\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        self.command.side_effect = run
+        with patch.object(auto_review, "project_repos", return_value=[self.pr.repo]):
+            args = argparse.Namespace(repo=None, pr=None, dry_run=False, reviewer="agy")
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 0)
+
+        gh_calls = [call for call in self.command.call_args_list if call.args and call.args[0][0] == "gh"]
+        self.assertTrue(gh_calls)
+        self.assertTrue(all(call.kwargs.get("extra_env") == expected_env for call in gh_calls))
+
+        self.command.reset_mock()
+        inline_review = {
+            "overview": "One inline note.",
+            "recommended_verdict": "Comment only",
+            "inline_comments": [
+                {"path": "app.py", "line": 10, "side": "RIGHT", "severity": "Suggestion", "body": "Check nil."}
+            ],
+        }
+        self.post_github_review(
+            self.pr,
+            self.pr.head_sha,
+            inline_review,
+            {"app.py": {"RIGHT": {10}}},
+            "Correctness and safety",
+            "agy",
+            gh_env=expected_env,
+        )
+        post_gh_calls = [call for call in self.command.call_args_list if call.args and call.args[0][0] == "gh"]
+        self.assertEqual(len(post_gh_calls), 2)
+        self.assertTrue(all(call.kwargs.get("extra_env") == expected_env for call in post_gh_calls))
+
+    def test_github_app_jwt_and_per_installation_token_isolation(self) -> None:
+        key_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        priv_key = key_dir / "app.pem"
+        pub_key = key_dir / "app.pub"
+        subprocess.run(["openssl", "genrsa", "-out", str(priv_key), "2048"], check=True, capture_output=True)
+        subprocess.run(["openssl", "rsa", "-in", str(priv_key), "-pubout", "-out", str(pub_key)], check=True, capture_output=True)
+
+        jwt_token = auto_review.build_github_app_jwt("12345", priv_key)
+        signing_input, sig_b64 = jwt_token.rsplit(".", 1)
+        sig_bytes = auto_review.base64.urlsafe_b64decode(sig_b64 + "=" * (-len(sig_b64) % 4))
+        sig_file = key_dir / "sig.bin"
+        sig_file.write_bytes(sig_bytes)
+        verify = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-verify", str(pub_key), "-signature", str(sig_file)],
+            input=signing_input.encode("ascii"),
+            capture_output=True,
+        )
+        self.assertEqual(verify.returncode, 0)
+        header_b64, payload_b64 = signing_input.split(".")
+        header = json.loads(auto_review.base64.urlsafe_b64decode(header_b64 + "=" * (-len(header_b64) % 4)))
+        payload = json.loads(auto_review.base64.urlsafe_b64decode(payload_b64 + "=" * (-len(payload_b64) % 4)))
+        self.assertEqual(header["alg"], "RS256")
+        self.assertEqual(payload["iss"], "12345")
+
+        self.config["gh_app_id"] = "12345"
+        self.config["gh_app_private_key_file"] = str(priv_key)
+        self.config["skip_self"] = True
+        repo_a = auto_review.RepoInfo("repo-a", key_dir, "github", "git@github.com:org-a/repo-a.git")
+        repo_b = auto_review.RepoInfo("repo-b", key_dir, "github", "https://github.com/org-b/repo-b.git")
+        repo_missing = auto_review.RepoInfo("repo-missing", key_dir, "github", "git@github.com:org-c/repo-missing.git")
+
+        api_calls: list[str] = []
+
+        def fake_api(url: str, bearer_token: str, *, method: str = "GET", payload=None):
+            api_calls.append(url)
+            if url == "https://api.github.com/app":
+                return {"slug": "my-reviewer"}
+            if url == "https://api.github.com/repos/org-a/repo-a/installation":
+                return {"id": 101}
+            if url == "https://api.github.com/repos/org-b/repo-b/installation":
+                return {"id": 202}
+            if url == "https://api.github.com/repos/org-c/repo-missing/installation":
+                raise RuntimeError("GitHub API GET failed (404): Not Found")
+            if url == "https://api.github.com/app/installations/101/access_tokens":
+                return {"token": "ghs_org_a", "expires_at": "2099-01-01T00:00:00Z"}
+            if url == "https://api.github.com/app/installations/202/access_tokens":
+                return {"token": "ghs_org_b", "expires_at": "2099-01-01T00:00:00Z"}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        def fake_run(args, **kwargs):
+            if args[:3] == ["gh", "pr", "list"]:
+                token = (kwargs.get("extra_env") or {}).get("GH_TOKEN")
+                if token == "ghs_org_a":
+                    pr_list = [{
+                        "number": 7, "title": "PR A", "body": "",
+                        "author": {"login": "Shannor", "name": "Shannor"},
+                        "headRefName": "feat", "baseRefName": "main", "headRefOid": "head-a",
+                        "isDraft": False, "updatedAt": "", "url": "",
+                    }]
+                    return subprocess.CompletedProcess(args, 0, json.dumps(pr_list), "")
+                if token == "ghs_org_b":
+                    pr_list = [{
+                        "number": 8, "title": "PR B", "body": "",
+                        "author": {"login": "my-reviewer[bot]", "name": "my-reviewer[bot]"},
+                        "headRefName": "bot", "baseRefName": "main", "headRefOid": "head-b",
+                        "isDraft": False, "updatedAt": "", "url": "",
+                    }]
+                    return subprocess.CompletedProcess(args, 0, json.dumps(pr_list), "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        self.command.side_effect = fake_run
+        with (
+            patch.object(auto_review, "github_api_json", side_effect=fake_api),
+            patch.object(auto_review, "project_repos", return_value=[repo_a, repo_b, repo_missing]),
+        ):
+            args = argparse.Namespace(repo=None, pr=None, dry_run=False, reviewer="agy")
+            self.assertEqual(auto_review.cmd_run(args, self.config, auto_review.load_state()), 0)
+
+        # Only repo-a (authored by Shannor) should be reviewed; repo-b (authored by bot) skipped via skip_self;
+        # repo-missing warned & skipped without falling back to personal gh credentials.
+        self.model.assert_called_once()
+        self.assertTrue(any("GitHub auth failed for repo-missing" in c.args[0] for c in self.log.call_args_list))
+        self.assertFalse(any(c.args[0][:3] == ["gh", "api", "user"] for c in self.command.call_args_list if c.args))
+        list_calls = [c for c in self.command.call_args_list if c.args and c.args[0][:3] == ["gh", "pr", "list"]]
+        self.assertEqual([c.kwargs.get("extra_env") for c in list_calls], [{"GH_TOKEN": "ghs_org_a"}, {"GH_TOKEN": "ghs_org_b"}])
+        review_calls = [c for c in self.command.call_args_list if c.args and c.args[0][:3] == ["gh", "pr", "review"]]
+        self.assertEqual(len(review_calls), 1)
+        self.assertEqual(review_calls[0].kwargs.get("extra_env"), {"GH_TOKEN": "ghs_org_a"})
+        # Cached token reuse: access_tokens was called only once per installation even across list, ci, and review.
+        self.assertEqual(api_calls.count("https://api.github.com/app/installations/101/access_tokens"), 1)
