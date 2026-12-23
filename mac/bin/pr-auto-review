@@ -739,8 +739,6 @@ def should_skip_pr(
     label = f"retry:{'+'.join(pending)} · {focus}" if pending else focus
     if targeted:
         return False, label
-    if review_count and not pending:
-        return True, "follow-up-on-demand"
     if config.get("skip_drafts") and pr.is_draft:
         return True, "draft"
     if config.get("skip_self") and gh_user and pr.author_login == gh_user:
@@ -1093,17 +1091,29 @@ def build_review_prompt(
     review_count: int,
     previous_head: str,
     review_base: str,
+    max_reviews: int = len(REVIEW_PASSES),
 ) -> str:
     focus, instructions = REVIEW_PASSES[review_count]
+    pass_number = review_count + 1
+    is_final_pass = pass_number >= max_reviews
     scope = (
         "Review the changes since the last reviewed head and verify open blocking findings against the current code. "
         "Read surrounding files as needed to trace those changes or findings."
         if review_base != base_sha else
         "Review the full PR diff through this pass's focus."
     )
+    final_pass_note = (
+        f"\n9. **Final automated review pass ({pass_number} of {max_reviews}):** "
+        "No further automated review will run after this pass. If everything is ready, return `Approve` with an empty "
+        "`inline_comments` array to sign off. If actionable issues remain, include as much concrete detail as needed "
+        "(exact file/line locations, root cause, recommended fix, and what a human reviewer should verify) so the PR "
+        "can be handed off cleanly to a human reviewer."
+        if is_final_pass
+        else ""
+    )
     return f"""Perform a focused code review of this Pull Request in the current workspace.
 
-## Review Pass {review_count + 1}: {focus}
+## Review Pass {pass_number} of {max_reviews}: {focus}
 {instructions}
 
 ## PR Details
@@ -1140,7 +1150,7 @@ def build_review_prompt(
 5. Check the linked and in-play tickets before flagging missing logic or partial wiring. For work assigned to another ticket, verify that this PR leaves a safe intermediate state and compatible contracts.
 6. Verify open blocking findings against this head and mention any that persist in the overview. Avoid duplicate inline comments. Use the full PR diff only as needed to validate new comment anchors (`RIGHT` = exact 1-indexed line on `HEAD`, `LEFT` = deleted line on `{base_sha}`).
 7. Scope the overview to this pass. Use `Request changes` for a concrete current blocker and describe it in the overview if there is no suitable new inline anchor. Use `Comment only` for new nonblocking findings, or return `Approve` with an empty `inline_comments` array if there is no actionable feedback. The runner approves the PR and posts an Approved / LGTM comment for that empty result.
-8. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.
+8. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.{final_pass_note}
 """
 
 
@@ -1302,12 +1312,22 @@ def run_codex_review(
     return review
 
 
+def format_human_handoff_note(pass_number: int, max_reviews: int) -> str:
+    return (
+        "### Handing Off to Human Reviewer\n\n"
+        f"This was automated review pass {pass_number} of {max_reviews}. "
+        "No further automated reviews will run on this PR. Please have a human reviewer "
+        "review the remaining feedback above and make the final merge decision."
+    )
+
+
 def format_summary_body(
     overview: str,
     recommended_verdict: str,
     fallback_notes: list[str],
     focus: str,
     reviewer: str,
+    handoff_note: str | None = None,
 ) -> str:
     lines = [
         f"**Automated PR Review** (`{REVIEWER_LABELS[reviewer]}`)",
@@ -1319,6 +1339,8 @@ def format_summary_body(
     ]
     if fallback_notes:
         lines.extend(["", "### Additional Findings", *fallback_notes])
+    if handoff_note:
+        lines.extend(["", handoff_note])
     return "\n".join(lines).strip()
 
 
@@ -1335,6 +1357,7 @@ def post_github_review(
     reviewer: str,
     *,
     gh_env: dict[str, str] | None = None,
+    handoff_note: str | None = None,
 ) -> tuple[int, int]:
     inline_payload: list[dict[str, Any]] = []
     fallback_notes: list[str] = []
@@ -1349,7 +1372,9 @@ def post_github_review(
         else:
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
 
-    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer)
+    summary_body = format_summary_body(
+        review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer, handoff_note=handoff_note
+    )
     nwo_res = run_cmd(
         ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"],
         cwd=pr.repo.path,
@@ -1379,7 +1404,9 @@ def post_github_review(
         log(f"WARN: bundled GitHub review failed ({api_res.stderr.strip()}); folding inline comments into summary")
         for item in inline_payload:
             fallback_notes.append(f"- `{item['path']}:{item['line']}` — {item['body']}")
-        summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer)
+        summary_body = format_summary_body(
+            review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer, handoff_note=handoff_note
+        )
 
     rev_res = run_cmd(
         ["gh", "pr", "review", pr.pr_id, "--comment", "--body-file", "-"],
@@ -1399,6 +1426,8 @@ def post_bitbucket_review(
     hunks: dict[str, dict[str, set[int]]],
     focus: str,
     reviewer: str,
+    *,
+    handoff_note: str | None = None,
 ) -> tuple[int, int]:
     posted_inline = 0
     fallback_notes: list[str] = []
@@ -1440,7 +1469,9 @@ def post_bitbucket_review(
             log(f"WARN: bb inline comment failed on {path}:{line}: {res.stderr.strip()}")
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
 
-    summary_body = format_summary_body(review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer)
+    summary_body = format_summary_body(
+        review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer, handoff_note=handoff_note
+    )
     sum_res = run_cmd(
         [
             "bb",
@@ -1686,12 +1717,20 @@ def review_single_pr(
     focus, _ = REVIEW_PASSES[review_count]
     targets = list(target_reviewers or ([reviewer] if reviewer in ENSEMBLE_REVIEWERS else list(ENSEMBLE_REVIEWERS)))
     runners = list(active_reviewers or targets)
+    max_reviews = review_limit(config)
     git_ssh_env = build_git_ssh_env(config)
     gh_env = build_github_env(config, pr.repo)
     wt_path, base_sha, head_sha = prepare_worktree(pr, git_ssh_env=git_ssh_env)
     try:
         prompt = prepare_review_prompt(
-            pr, wt_path, base_sha, head_sha, review_count, last_reviewed_head(previous), gh_env=gh_env
+            pr,
+            wt_path,
+            base_sha,
+            head_sha,
+            review_count,
+            last_reviewed_head(previous),
+            gh_env=gh_env,
+            max_reviews=max_reviews,
         )
         succeeded, errors, run_metrics = _run_reviewers(
             runners, prompt, wt_path, str(config.get("print_timeout", "25m"))
@@ -1726,10 +1765,17 @@ def review_single_pr(
         verdict = review["recommended_verdict"]
         has_findings = bool(review["inline_comments"]) or verdict == "Request changes"
         completed_pass_count = get_review_count(previous) if is_retry else review_count + 1
+        is_final_pass = completed_pass_count >= max_reviews
+        handoff_note = (
+            format_human_handoff_note(completed_pass_count, max_reviews)
+            if is_final_pass and verdict != "Approve"
+            else None
+        )
+        should_post_feedback = has_findings or handoff_note is not None
         entry: dict[str, Any] = {
             "head_sha": head_sha,
             "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "status": "review_complete" if has_findings else "checked_no_findings",
+            "status": "review_complete" if should_post_feedback else "checked_no_findings",
             "review_count": completed_pass_count,
             "review_focus": focus,
             "reviewer": effective_reviewer,
@@ -1739,10 +1785,12 @@ def review_single_pr(
         }
         if remaining_pending:
             entry["pending_reviewers"] = remaining_pending
+        if handoff_note:
+            entry["handed_off"] = True
         # Record the completed model run before publishing, which can fail partway.
         state["prs"][pr.state_key] = entry
         save_state(state)
-        if not has_findings:
+        if not should_post_feedback:
             if verdict != "Approve":
                 log(f"Completed review {completed_pass_count} on {pr.state_key} ({focus}): no findings to post.")
                 return "no-findings"
@@ -1756,18 +1804,27 @@ def review_single_pr(
 
         hunks = collect_diff_hunk_lines(wt_path, base_sha)
         if pr.repo.platform == "github":
-            posted_inline, folded = (
-                post_github_review(pr, head_sha, review, hunks, focus, effective_reviewer, gh_env=gh_env)
-                if gh_env is not None
-                else post_github_review(pr, head_sha, review, hunks, focus, effective_reviewer)
+            gh_kwargs: dict[str, Any] = {}
+            if gh_env is not None:
+                gh_kwargs["gh_env"] = gh_env
+            if handoff_note is not None:
+                gh_kwargs["handoff_note"] = handoff_note
+            posted_inline, folded = post_github_review(
+                pr, head_sha, review, hunks, focus, effective_reviewer, **gh_kwargs
             )
         else:
-            posted_inline, folded = post_bitbucket_review(pr, review, hunks, focus, effective_reviewer)
+            bb_kwargs: dict[str, Any] = {}
+            if handoff_note is not None:
+                bb_kwargs["handoff_note"] = handoff_note
+            posted_inline, folded = post_bitbucket_review(
+                pr, review, hunks, focus, effective_reviewer, **bb_kwargs
+            )
         entry.update(status="reviewed", inline_count=posted_inline, folded_count=folded)
         save_state(state)
+        suffix = ", handed off to human" if handoff_note else ""
         log(
             f"Posted review {completed_pass_count} on {pr.state_key} ({focus}, {effective_reviewer}): "
-            f"verdict={verdict}, inline={posted_inline}, folded={folded}"
+            f"verdict={verdict}, inline={posted_inline}, folded={folded}{suffix}"
         )
         return "posted"
     finally:
@@ -1776,7 +1833,7 @@ def review_single_pr(
 
 def prepare_review_prompt(
     pr: PullRequest, wt_path: Path, base_sha: str, head_sha: str, review_count: int, previous_head: str,
-    *, include_comments: bool = True, gh_env: dict[str, str] | None = None,
+    *, include_comments: bool = True, gh_env: dict[str, str] | None = None, max_reviews: int = len(REVIEW_PASSES),
 ) -> str:
     review_base = base_sha
     if previous_head and previous_head != head_sha:
@@ -1790,6 +1847,7 @@ def prepare_review_prompt(
         fetch_linked_ticket_context(pr, include_related=review_count == 0),
         stat_res.stdout.strip() or "(no diff)",
         review_count, previous_head, review_base,
+        max_reviews=max_reviews,
     )
 
 

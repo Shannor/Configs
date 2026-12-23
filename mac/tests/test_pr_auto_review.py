@@ -88,26 +88,89 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(self.run_review(), 0)
         self.assertEqual(self.model.call_count, 1)
 
+        # New commit triggers pass 2 automatically on a scheduled run; unchanged head is skipped.
         self.pr = dataclasses.replace(self.pr, head_sha="head-2")
         self.assertEqual(self.run_review(), 0)
-        self.assertEqual(self.model.call_count, 1)
-        self.assertEqual(self.run_review(targeted=True), 0)
+        self.assertEqual(self.model.call_count, 2)
+        self.assertEqual(self.run_review(), 0)
+        self.assertEqual(self.model.call_count, 2)
+
+        # Another commit triggers pass 3 automatically; further commits stop at the 3-pass cap.
         self.pr = dataclasses.replace(self.pr, head_sha="head-3")
+        self.assertEqual(self.run_review(), 0)
+        self.assertEqual(self.model.call_count, 3)
+        self.pr = dataclasses.replace(self.pr, head_sha="head-4")
         self.assertEqual(self.run_review(), 0)
         self.assertEqual(self.run_review(targeted=True), 0)
         self.assertEqual(self.model.call_count, 3)
         self.github.assert_not_called()
 
         prompts = [call.args[0] for call in self.model.call_args_list]
-        self.assertIn("Correctness and safety", prompts[0])
-        self.assertIn("Architecture and performance", prompts[1])
+        self.assertIn("Review Pass 1 of 3: Correctness and safety", prompts[0])
+        self.assertNotIn("Final automated review pass", prompts[0])
+        self.assertIn("Review Pass 2 of 3: Architecture and performance", prompts[1])
         self.assertIn("git diff head-1..HEAD", prompts[1])
-        self.assertIn("Fix verification and test coverage", prompts[2])
+        self.assertNotIn("Final automated review pass", prompts[1])
+        self.assertIn("Review Pass 3 of 3: Fix verification and test coverage", prompts[2])
+        self.assertIn("Final automated review pass (3 of 3)", prompts[2])
         self.assertIn("Last reviewed head: head-2", prompts[2])
         entry = auto_review.load_state()["prs"][self.pr.state_key]
         self.assertEqual(entry["review_count"], 3)
         self.assertEqual(entry["status"], "reviewed")
         self.assertEqual(entry["verdict"], "Approve")
+        self.assertNotIn("handed_off", entry)
+
+    def test_final_pass_with_findings_hands_off_to_human(self) -> None:
+        self.model.return_value = BLOCKING_REVIEW
+        self.assertEqual(self.run_review(), 0)
+        self.assertNotIn("handoff_note", self.github.call_args.kwargs)
+
+        self.pr = dataclasses.replace(self.pr, head_sha="head-2")
+        self.assertEqual(self.run_review(), 0)
+        self.assertNotIn("handoff_note", self.github.call_args.kwargs)
+
+        self.pr = dataclasses.replace(self.pr, head_sha="head-3")
+        self.assertEqual(self.run_review(), 0)
+        handoff_note = self.github.call_args.kwargs.get("handoff_note") or ""
+        self.assertIn("Handing Off to Human Reviewer", handoff_note)
+        self.assertIn("3 of 3", handoff_note)
+        entry = auto_review.load_state()["prs"][self.pr.state_key]
+        self.assertEqual(entry["review_count"], 3)
+        self.assertTrue(entry["handed_off"])
+        self.assertEqual(entry["status"], "reviewed")
+
+        rendered = auto_review.format_summary_body(
+            BLOCKING_REVIEW["overview"],
+            BLOCKING_REVIEW["recommended_verdict"],
+            [],
+            "Fix verification and test coverage",
+            "agy",
+            handoff_note=handoff_note,
+        )
+        self.assertIn("### Handing Off to Human Reviewer", rendered)
+
+    def test_final_pass_comment_only_without_inline_comments_posts_handoff(self) -> None:
+        auto_review.save_state({
+            "prs": {
+                self.pr.state_key: {
+                    "head_sha": "head-2",
+                    "review_count": 2,
+                    "status": "reviewed",
+                }
+            }
+        })
+        self.pr = dataclasses.replace(self.pr, head_sha="head-3")
+        self.model.return_value = {
+            "overview": "Remaining edge case to double-check manually.",
+            "recommended_verdict": "Comment only",
+            "inline_comments": [],
+        }
+        self.assertEqual(self.run_review(), 0)
+        self.github.assert_called_once()
+        self.assertIn("Handing Off to Human Reviewer", self.github.call_args.kwargs.get("handoff_note") or "")
+        entry = auto_review.load_state()["prs"][self.pr.state_key]
+        self.assertTrue(entry["handed_off"])
+        self.assertEqual(entry["review_count"], 3)
 
     def test_model_failure_can_retry_but_publishing_failure_uses_slot(self) -> None:
         self.config["max_reviews_per_pr"] = 1
