@@ -55,5 +55,18 @@ for plist_file in "$SCRIPT_DIR"/launchd/*.plist; do
   fi
 done
 
+# Link SwiftBar plugins and register SwiftBar as a Login Item
+if [ -d "/Applications/SwiftBar.app" ]; then
+  SWIFTBAR_PLUGINS_DIR="$HOME/Library/Application Support/SwiftBar/Plugins"
+  mkdir -p "$SWIFTBAR_PLUGINS_DIR"
+  for plugin in "$SCRIPT_DIR"/swiftbar/*; do
+    [ -f "$plugin" ] && [ "$(basename "$plugin")" != "README.md" ] && ln -sf "$plugin" "$SWIFTBAR_PLUGINS_DIR/$(basename "$plugin")"
+  done
+  defaults write com.ameba.SwiftBar PluginDirectory -string "$SWIFTBAR_PLUGINS_DIR"
+  if ! osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null | grep -qw "SwiftBar"; then
+    osascript -e 'tell application "System Events" to make login item at end with properties {path:"/Applications/SwiftBar.app", hidden:false}' >/dev/null
+  fi
+fi
+
 # Setup AI agent skills
 "$SCRIPT_DIR/../ai/setup-skills.sh"

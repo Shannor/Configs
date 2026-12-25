@@ -128,6 +128,7 @@ All `gh_*` overrides are scoped strictly to `gh` subprocesses run by `pr-auto-re
 - State file: `~/.local/state/pr-auto-review/state.json`
 - Lock file: `~/.local/state/pr-auto-review/run.lock`
 - Logs: `~/.local/state/pr-auto-review/launchd.log` and `~/.local/state/pr-auto-review/launchd.err.log`
+- Menu bar monitor: [SwiftBar setup and maintenance](../swiftbar/README.md)
 
 Each attempted PR has a `Review metrics` log line with the outcome, total elapsed time, model time, prompt length, and provider-reported input, output, thinking, cache-read, and total tokens. Counters the provider does not report appear as `unavailable`.
 
