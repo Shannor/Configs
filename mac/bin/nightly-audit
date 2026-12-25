@@ -39,7 +39,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "base_url": DEFAULT_BASE_URL,
     "model": DEFAULT_MODEL,
     "temperature": 0.1,
-    "max_tokens": 8192,
+    "max_tokens": 16384,
+    "context_length": 65536,
     "reasoning_effort": "high",
     "enable_thinking": True,
     "timeout_seconds": 600,
@@ -171,6 +172,22 @@ def list_lmstudio_models(base_url: str, timeout: int = 10) -> list[str]:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8") or "{}")
     return [str(item.get("id") or "") for item in payload.get("data") or [] if item.get("id")]
+
+
+def ensure_model_loaded(model: str, context_length: int) -> None:
+    lms_bin = shutil.which("lms") or str(Path.home() / ".lmstudio" / "bin" / "lms")
+    if not Path(lms_bin).is_file():
+        return
+    try:
+        ps = run_cmd([lms_bin, "ps"], timeout=15)
+        if ps.returncode == 0 and model in ps.stdout:
+            return
+        log(f"Loading {model} with context_length={context_length}...")
+        res = run_cmd([lms_bin, "load", model, "-c", str(context_length), "-y"], timeout=180)
+        if res.returncode != 0:
+            log(f"WARN: lms load failed (exit {res.returncode}): {(res.stderr or res.stdout).strip()[:200]}")
+    except Exception as exc:
+        log(f"WARN: unable to pre-load model via lms: {exc}")
 
 
 def call_lmstudio(
@@ -314,17 +331,32 @@ def _call_configured_model(config: dict[str, Any], system_prompt: str, user_prom
     enable_thinking = config.get("enable_thinking")
     if enable_thinking is not None:
         enable_thinking = bool(enable_thinking)
-    return call_lmstudio(
-        config["base_url"],
-        config["model"],
-        system_prompt,
-        user_prompt,
-        temperature=float(config["temperature"]),
-        max_tokens=int(config["max_tokens"]),
-        timeout_seconds=int(config["timeout_seconds"]),
-        reasoning_effort=effort,
-        enable_thinking=enable_thinking,
-    )
+    try:
+        return call_lmstudio(
+            config["base_url"],
+            config["model"],
+            system_prompt,
+            user_prompt,
+            temperature=float(config["temperature"]),
+            max_tokens=int(config["max_tokens"]),
+            timeout_seconds=int(config["timeout_seconds"]),
+            reasoning_effort=effort,
+            enable_thinking=enable_thinking,
+        )
+    except RuntimeError as exc:
+        if "empty content" in str(exc) and (enable_thinking or effort):
+            return call_lmstudio(
+                config["base_url"],
+                config["model"],
+                system_prompt,
+                user_prompt,
+                temperature=float(config["temperature"]),
+                max_tokens=int(config["max_tokens"]),
+                timeout_seconds=int(config["timeout_seconds"]),
+                reasoning_effort=None,
+                enable_thinking=False,
+            )
+        raise
 
 
 MODEL_TIER_INSTRUCTIONS = (
@@ -706,6 +738,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model", help="Override LM Studio model id.")
     parser.add_argument("--reasoning-effort", choices=("low", "medium", "high", "none"), help="Override reasoning_effort.")
     parser.add_argument("--max-tokens", type=int, help="Override max_tokens per request.")
+    parser.add_argument("--context-length", type=int, help="Override LM Studio context length when loading the model.")
     parser.add_argument("--no-thinking", action="store_true", help="Disable chat template thinking for this run.")
     parser.add_argument("--days", type=int, help="Override digest lookback days.")
     parser.add_argument("--open-draft-prs", action="store_true", help="Open Draft PRs on GitHub with repo reports.")
@@ -723,6 +756,8 @@ def main() -> int:
         config["reasoning_effort"] = args.reasoning_effort
     if args.max_tokens:
         config["max_tokens"] = args.max_tokens
+    if args.context_length:
+        config["context_length"] = args.context_length
     if args.no_thinking:
         config["enable_thinking"] = False
     if args.days:
@@ -771,6 +806,9 @@ def main() -> int:
         results: list[dict[str, Any]] = []
         errors: list[str] = []
         draft_urls: list[str] = []
+
+        if config.get("context_length"):
+            ensure_model_loaded(config["model"], int(config["context_length"]))
 
         if "digest" in jobs:
             log(f"Running digest with {config['model']}...")

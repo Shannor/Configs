@@ -45,6 +45,44 @@ class NightlyAuditTests(unittest.TestCase):
             all_cfg = dict(self.config, all_repos=True)
             self.assertEqual([r.name for r in nightly.select_repos(all_cfg)], ["backend", "webapp", "sattchel"])
 
+    def test_call_configured_model_retries_without_thinking_on_empty_content(self) -> None:
+        calls: list[dict] = []
+
+        def fake_call(*args, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError("LM Studio returned empty content")
+            return ("ok", {"total_tokens": 10})
+
+        with patch.object(nightly, "call_lmstudio", side_effect=fake_call):
+            body, usage = nightly._call_configured_model(self.config, "sys", "usr")
+
+        self.assertEqual(body, "ok")
+        self.assertEqual(usage, {"total_tokens": 10})
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0]["enable_thinking"])
+        self.assertEqual(calls[0]["reasoning_effort"], "high")
+        self.assertFalse(calls[1]["enable_thinking"])
+        self.assertIsNone(calls[1]["reasoning_effort"])
+
+    def test_ensure_model_loaded_skips_when_already_loaded_or_loads_with_context(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_cmd(args, **kw):
+            calls.append(args)
+            if args[1] == "ps":
+                return subprocess.CompletedProcess(args, 0, "No models are currently loaded.\n", "")
+            return subprocess.CompletedProcess(args, 0, "loaded\n", "")
+
+        with (
+            patch.object(nightly.shutil, "which", return_value="/usr/bin/true"),
+            patch.object(nightly, "run_cmd", side_effect=fake_cmd),
+        ):
+            nightly.ensure_model_loaded("qwen/qwen4-35b-a3b", 65536)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1], ["/usr/bin/true", "load", "qwen/qwen4-35b-a3b", "-c", "65536", "-y"])
+
     def test_collect_digest_data_aggregates_metrics_and_verdicts(self) -> None:
         now = dt.datetime.now()
         ts = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -165,7 +203,7 @@ class NightlyAuditTests(unittest.TestCase):
         self.assertEqual(usage, {"total_tokens": 42})
         self.assertEqual(captured["payload"]["reasoning_effort"], "high")
         self.assertEqual(captured["payload"]["chat_template_kwargs"], {"enable_thinking": True})
-        self.assertEqual(captured["payload"]["max_tokens"], 8192)
+        self.assertEqual(captured["payload"]["max_tokens"], 16384)
         self.assertEqual(captured["timeout"], 600)
 
     def test_lmstudio_unreachable_exits_zero_on_scheduled_run(self) -> None:
