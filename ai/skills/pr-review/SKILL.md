@@ -37,6 +37,8 @@ git remote get-url origin
 - **`bitbucket.org`** -> Platform is **Bitbucket**. Verify `which bb`.
 - **`github.com`** -> Platform is **GitHub**. Verify `which gh`.
 
+For unattended runs when 1Password is locked, shared Bitbucket (`[bitbucket]`) and GitHub App (`[github]` — `app_id`, `private_key_file`) credentials live in `~/.config/mmr/credentials.toml` (never print secret values).
+
 ### 1.2 Resolve the Target PR
 If the user provided a PR ID/number, branch name, or URL, use it directly. Otherwise:
 - **Bitbucket**:

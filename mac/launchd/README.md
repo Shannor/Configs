@@ -121,7 +121,7 @@ To post GitHub reviews as `<app-name>[bot]` or a separate bot user without affec
    - An isolated `gh` config directory (`GH_CONFIG_DIR=~/.config/gh-reviewer gh auth login`), then set `"gh_config_dir": "~/.config/gh-reviewer"` in `~/.config/pr-auto-review/config.json`, **or**
    - A PAT (`repo` + `read:org` for classic, or Pull Requests R/W + Checks R + Commit statuses R + Metadata R for fine-grained), set as `"gh_token"` in `~/.config/pr-auto-review/config.json` (`chmod 600 ~/.config/pr-auto-review/config.json`).
 
-All `gh_*` overrides are scoped strictly to `gh` subprocesses run by `pr-auto-review` (both `launchd` and manual CLI runs), leaving your interactive `gh` session untouched.
+All `gh_*` overrides are scoped strictly to `gh` subprocesses run by `pr-auto-review` (both `launchd` and manual CLI runs), leaving your interactive `gh` session untouched. When not set in `~/.config/pr-auto-review/config.json`, `pr-auto-review` also reads `[github]` (`app_id`, `private_key_file`, `token`, `config_dir`) from `~/.config/mmr/credentials.toml` alongside `[bitbucket]`.
 
 ## Logs & State
 

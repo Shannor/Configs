@@ -102,9 +102,16 @@ def log(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
-def run_cmd(args: list[str], cwd: Path | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    args: list[str],
+    cwd: Path | None = None,
+    timeout: int = 60,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+    if extra_env:
+        env.update(extra_env)
     return subprocess.run(
         args,
         cwd=str(cwd) if cwd else None,
@@ -114,6 +121,13 @@ def run_cmd(args: list[str], cwd: Path | None = None, timeout: int = 60) -> subp
         stdin=subprocess.DEVNULL,
         env=env,
     )
+
+
+def _unattended_git_ssh_env() -> dict[str, str] | None:
+    key_path = Path.home() / ".ssh" / "id_rsa"
+    if not key_path.is_file():
+        return None
+    return {"GIT_SSH_COMMAND": f"ssh -o IdentityAgent=none -i {key_path} -o IdentitiesOnly=yes"}
 
 
 def load_config() -> dict[str, Any]:
@@ -629,9 +643,10 @@ def open_draft_pr_for_repo(repo: RepoInfo, date_str: str, repo_reports: list[dic
         shutil.rmtree(wt_path, ignore_errors=True)
     wt_path.parent.mkdir(parents=True, exist_ok=True)
 
+    ssh_env = _unattended_git_ssh_env()
     head_ref = run_cmd(["git", "-C", str(repo.path), "symbolic-ref", "refs/remotes/origin/HEAD"], timeout=15)
     base_branch = head_ref.stdout.strip().rsplit("/", 1)[-1] if head_ref.returncode == 0 else "main"
-    run_cmd(["git", "-C", str(repo.path), "fetch", "origin", base_branch], timeout=60)
+    run_cmd(["git", "-C", str(repo.path), "fetch", "origin", base_branch], timeout=60, extra_env=ssh_env)
     add_res = run_cmd(
         ["git", "-C", str(repo.path), "worktree", "add", "-B", branch, str(wt_path), f"origin/{base_branch}"],
         timeout=60,
@@ -648,13 +663,13 @@ def open_draft_pr_for_repo(repo: RepoInfo, date_str: str, repo_reports: list[dic
 
         run_cmd(["git", "-C", str(wt_path), "add", str(dest.relative_to(wt_path))], timeout=20)
         commit_res = run_cmd(
-            ["git", "-C", str(wt_path), "commit", "-m", f"Add nightly audit report for {date_str}"],
+            ["git", "-C", str(wt_path), "-c", "commit.gpgsign=false", "commit", "-m", f"Add nightly audit report for {date_str}"],
             timeout=20,
         )
         if commit_res.returncode != 0:
             log(f"No draft PR changes to commit for {repo.name}")
             return None
-        push_res = run_cmd(["git", "-C", str(wt_path), "push", "-u", "origin", branch], timeout=60)
+        push_res = run_cmd(["git", "-C", str(wt_path), "push", "-u", "origin", branch], timeout=60, extra_env=ssh_env)
         if push_res.returncode != 0:
             log(f"WARN: push failed for {repo.name}: {push_res.stderr.strip()}")
             return None

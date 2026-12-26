@@ -31,6 +31,8 @@ git remote get-url origin
 - If `github.com` -> Platform is **GitHub**. Use `gh` CLI tool.
   - Verify CLI: `which gh` (ensure installed).
 
+For unattended runs when 1Password is locked, shared Bitbucket (`[bitbucket]`) and GitHub App (`[github]` — `app_id`, `private_key_file`) credentials live in `~/.config/mmr/credentials.toml` (never print secret values). For non-interactive git commits/pushes, bypass 1Password with `-c commit.gpgsign=false` and `GIT_SSH_COMMAND="ssh -o IdentityAgent=none -i ~/.ssh/id_rsa -o IdentitiesOnly=yes"`.
+
 ### 1.2 Identify the PR
 1. Determine current branch:
    ```bash

@@ -380,6 +380,24 @@ def load_config() -> dict[str, Any]:
             user_cfg = json.load(f)
         if isinstance(user_cfg, dict):
             config.update(user_cfg)
+    if BITBUCKET_CREDENTIALS_FILE.is_file():
+        try:
+            creds = tomllib.loads(BITBUCKET_CREDENTIALS_FILE.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            log(f"WARN: failed reading {BITBUCKET_CREDENTIALS_FILE}: {exc}")
+            creds = {}
+        gh_creds = creds.get("github") if isinstance(creds, dict) else None
+        if isinstance(gh_creds, dict):
+            for cfg_key, toml_key in (
+                ("gh_app_id", "app_id"),
+                ("gh_app_private_key_file", "private_key_file"),
+                ("gh_token", "token"),
+                ("gh_config_dir", "config_dir"),
+            ):
+                if not str(config.get(cfg_key) or "").strip():
+                    val = str(gh_creds.get(toml_key) or "").strip()
+                    if val:
+                        config[cfg_key] = val
     return config
 
 
