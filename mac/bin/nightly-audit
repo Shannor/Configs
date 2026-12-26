@@ -452,7 +452,7 @@ def _should_skip_relpath(relpath: str) -> bool:
     if any(part in padded for part in IGNORE_PATH_PARTS):
         return True
     name = os.path.basename(relpath)
-    if name.endswith((".min.js", ".generated.ts", ".gen.go", ".pb.go", "_gen.go", ".d.ts")):
+    if name.endswith((".min.js", ".generated.ts", ".gen.ts", ".gen.tsx", ".gen.js", ".gen.go", ".pb.go", "_gen.go", ".d.ts")):
         return True
     return False
 

@@ -206,6 +206,14 @@ class NightlyAuditTests(unittest.TestCase):
         self.assertEqual(captured["payload"]["max_tokens"], 16384)
         self.assertEqual(captured["timeout"], 600)
 
+    def test_should_skip_relpath_ignores_generated_files(self) -> None:
+        self.assertTrue(nightly._should_skip_relpath("app/api/types.gen.ts"))
+        self.assertTrue(nightly._should_skip_relpath("app/api/sdk.gen.ts"))
+        self.assertTrue(nightly._should_skip_relpath("app/api/client/client.gen.ts"))
+        self.assertTrue(nightly._should_skip_relpath("app/api/types.gen.tsx"))
+        self.assertTrue(nightly._should_skip_relpath("app/api/types.gen.js"))
+        self.assertFalse(nightly._should_skip_relpath("app/lib/metrics.ts"))
+
     def test_lmstudio_unreachable_exits_zero_on_scheduled_run(self) -> None:
         with (
             patch.object(sys, "argv", ["nightly-audit"]),
