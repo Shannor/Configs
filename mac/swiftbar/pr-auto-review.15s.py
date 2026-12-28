@@ -418,16 +418,16 @@ def main() -> int:
         err_count = int(audit.get("error_count") or 0)
         suffix = f", {err_count} err" if err_count else ""
         label = f"{audit.get('date', 'latest')} · {audit.get('report_count', 0)} reports{suffix}"
-        print(menu_item(label, bash="open", param1=str(audit["summary_path"]), terminal="false", size="12"))
+        print(menu_item(label, bash="/usr/bin/open", param1=str(audit["summary_path"]), terminal="false", size="12"))
     else:
         print(menu_item("No audit report yet", color=muted, size="12"))
-    print(menu_item("Run Nightly Audit Now", bash=str(NIGHTLY_AUDIT_BIN), terminal="true", size="12"))
+    print(menu_item("Run Nightly Audit Now", bash="/opt/homebrew/bin/python3", param1=str(NIGHTLY_AUDIT_BIN), terminal="true", size="12"))
 
     print("---")
     script = str(Path(__file__).resolve())
     print(menu_item("Refresh Queue Now", bash="/opt/homebrew/bin/python3", param1=script, param2="--refresh", terminal="false", refresh="true"))
-    print(menu_item("Open launchd.log", bash="open", param1=str(LOG_FILE), terminal="false"))
-    print(menu_item("Run Dry-Run in Terminal", bash=str(PR_AUTO_REVIEW_BIN), param1="--dry-run", terminal="true"))
+    print(menu_item("Open launchd.log", bash="/usr/bin/open", param1=str(LOG_FILE), terminal="false"))
+    print(menu_item("Run Dry-Run in Terminal", bash="/opt/homebrew/bin/python3", param1=str(PR_AUTO_REVIEW_BIN), param2="--dry-run", terminal="true"))
     return 0
 
 
