@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Check branch diff size against empirical 3-pass PR review heuristics."""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
+PR_STATE_FILE = STATE_DIR / "state.json"
+HEURISTIC_FILE = STATE_DIR / "size-heuristic.json"
+DEFAULT_REPO_ROOTS = (
+    Path.home() / "Documents" / "projects",
+    Path.home() / "WebStormProjects",
+)
+
+DEFAULT_THRESHOLDS = {
+    "warn_src_files": 6,
+    "warn_src_lines": 300,
+    "split_src_files": 10,
+    "split_src_lines": 700,
+}
+
+IGNORE_PARTS = ("/mocks/", "/generated/", "/gen/", "/__tests__/", "/tests/", "/vendor/", "/node_modules/")
+IGNORE_SUFFIXES = (
+    "_test.go",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.jsx",
+    ".spec.ts",
+    ".spec.tsx",
+    ".gen.ts",
+    ".gen.go",
+    ".pb.go",
+    "_gen.go",
+    ".d.ts",
+)
+IGNORE_NAMES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "go.sum", "changelog.ts"}
+
+
+def run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        text=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+    )
+
+
+def is_test_or_generated(relpath: str) -> bool:
+    p = relpath.lower()
+    name = os.path.basename(p)
+    if any(part in f"/{p}" for part in IGNORE_PARTS):
+        return True
+    if name.endswith(IGNORE_SUFFIXES) or name in IGNORE_NAMES:
+        return True
+    return False
+
+
+def detect_base_ref(repo: Path, explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    sym = run_git(["symbolic-ref", "refs/remotes/origin/HEAD"], repo)
+    if sym.returncode == 0 and sym.stdout.strip():
+        return sym.stdout.strip()
+    for candidate in ("origin/main", "origin/master", "main", "master"):
+        if run_git(["rev-parse", "--verify", candidate], repo).returncode == 0:
+            return candidate
+    return "HEAD"
+
+
+def parse_numstat(output: str) -> dict[str, Any]:
+    files = src_files = ins = dels = src_ins = src_dels = 0
+    area_lines: dict[str, int] = collections.Counter()
+    area_files: dict[str, int] = collections.Counter()
+    per_file: list[tuple[int, str]] = []
+
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        add_s, del_s, path = parts
+        add_i = int(add_s) if add_s.isdigit() else 0
+        del_i = int(del_s) if del_s.isdigit() else 0
+        churn = add_i + del_i
+        files += 1
+        ins += add_i
+        dels += del_i
+        if not is_test_or_generated(path):
+            src_files += 1
+            src_ins += add_i
+            src_dels += del_i
+            per_file.append((churn, path))
+            top = "/".join(path.split("/")[:3]) if "/" in path else "."
+            area_lines[top] += churn
+            area_files[top] += 1
+
+    per_file.sort(reverse=True)
+    top_areas = [
+        {"area": area, "src_files": area_files[area], "src_lines": lines}
+        for area, lines in area_lines.most_common(4)
+    ]
+    return {
+        "files": files,
+        "lines": ins + dels,
+        "insertions": ins,
+        "deletions": dels,
+        "src_files": src_files,
+        "src_lines": src_ins + src_dels,
+        "top_areas": top_areas,
+        "largest_files": [{"path": p, "lines": c} for c, p in per_file[:5]],
+    }
+
+
+def load_thresholds() -> tuple[dict[str, int], str]:
+    if HEURISTIC_FILE.is_file():
+        try:
+            data = json.loads(HEURISTIC_FILE.read_text(encoding="utf-8"))
+            raw = data.get("thresholds") if isinstance(data, dict) else None
+            if isinstance(raw, dict):
+                merged = dict(DEFAULT_THRESHOLDS)
+                for key in DEFAULT_THRESHOLDS:
+                    if isinstance(raw.get(key), int) and raw[key] > 0:
+                        merged[key] = raw[key]
+                return merged, f"calibrated ({data.get('calibrated_at', 'unknown')})"
+        except (OSError, json.JSONDecodeError):
+            pass
+    return dict(DEFAULT_THRESHOLDS), "default (2026-12-28 baseline)"
+
+
+def evaluate_size(stats: dict[str, Any], thresholds: dict[str, int]) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    sf = int(stats["src_files"])
+    sl = int(stats["src_lines"])
+
+    if sf >= thresholds["split_src_files"]:
+        reasons.append(f"{sf} non-test/gen files >= split limit {thresholds['split_src_files']}")
+    if sl >= thresholds["split_src_lines"]:
+        reasons.append(f"{sl} non-test/gen lines >= split limit {thresholds['split_src_lines']}")
+    if reasons:
+        return "SPLIT", reasons
+
+    if sf > thresholds["warn_src_files"]:
+        reasons.append(f"{sf} non-test/gen files > warn limit {thresholds['warn_src_files']}")
+    if sl > thresholds["warn_src_lines"]:
+        reasons.append(f"{sl} non-test/gen lines > warn limit {thresholds['warn_src_lines']}")
+    if reasons:
+        return "WARN", reasons
+
+    return "OK", []
+
+
+def check_current_repo(repo: Path, base_ref: str | None = None) -> dict[str, Any]:
+    base = detect_base_ref(repo, base_ref)
+    mb_res = run_git(["merge-base", base, "HEAD"], repo)
+    diff_target = mb_res.stdout.strip() if mb_res.returncode == 0 and mb_res.stdout.strip() else base
+    numstat = run_git(["diff", "--numstat", diff_target], repo)
+    if numstat.returncode != 0:
+        raise RuntimeError(f"git diff failed: {numstat.stderr.strip()}")
+    stats = parse_numstat(numstat.stdout)
+    thresholds, source = load_thresholds()
+    verdict, reasons = evaluate_size(stats, thresholds)
+    return {
+        "repo": str(repo),
+        "base": base,
+        "merge_base": diff_target[:12],
+        "verdict": verdict,
+        "reasons": reasons,
+        "thresholds": thresholds,
+        "threshold_source": source,
+        "stats": stats,
+    }
+
+
+def _percentile(vals: list[int], pct: float) -> int:
+    s = sorted(vals)
+    return s[min(len(s) - 1, int(round((pct / 100.0) * (len(s) - 1))))]
+
+
+def _cohort_summary(rows: list[dict[str, int]]) -> dict[str, Any]:
+    if not rows:
+        return {"count": 0}
+    sf = [r["src_files"] for r in rows]
+    sl = [r["src_lines"] for r in rows]
+    return {
+        "count": len(rows),
+        "src_files_median": round(statistics.median(sf), 1),
+        "src_files_p75": _percentile(sf, 75),
+        "src_files_p90": _percentile(sf, 90),
+        "src_lines_median": round(statistics.median(sl), 1),
+        "src_lines_p75": _percentile(sl, 75),
+        "src_lines_p90": _percentile(sl, 90),
+    }
+
+
+def _diff_stats_for_sha(repo: Path, base: str, sha: str) -> dict[str, int] | None:
+    if run_git(["cat-file", "-e", f"{sha}^{{commit}}"], repo).returncode != 0:
+        return None
+    anc = run_git(["merge-base", "--is-ancestor", sha, base], repo).returncode == 0
+    if anc:
+        merges = run_git(["log", "--merges", "--format=%H %P", f"{sha}..{base}"], repo).stdout.splitlines()
+        target_range = None
+        for line in merges:
+            parts = line.split()
+            if len(parts) >= 3 and sha in parts[2:]:
+                target_range = f"{parts[1]}...{parts[2]}"
+                break
+        if not target_range:
+            return None
+    else:
+        target_range = f"{base}...{sha}"
+    res = run_git(["diff", "--numstat", target_range], repo)
+    if res.returncode != 0:
+        return None
+    st = parse_numstat(res.stdout)
+    return st if st["files"] > 0 else None
+
+
+def discover_local_repos() -> dict[str, Path]:
+    found: dict[str, Path] = {}
+    for root in DEFAULT_REPO_ROOTS:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if entry.is_dir() and (entry / ".git").is_dir() and entry.name not in found:
+                found[entry.name] = entry
+    return found
+
+
+def derive_thresholds(cohorts: dict[str, dict[str, Any]]) -> dict[str, int]:
+    p3_bad = cohorts.get("p3_not_approved") or {}
+    p3_ok = cohorts.get("p3_approved") or {}
+    if p3_bad.get("count", 0) < 3 or p3_ok.get("count", 0) < 3:
+        return dict(DEFAULT_THRESHOLDS)
+    warn_files = max(4, min(8, int(p3_ok["src_files_p90"])))
+    warn_lines = max(200, min(500, int(round(p3_ok["src_lines_p90"] / 50.0) * 50)))
+    split_files = max(warn_files + 2, int(round((p3_ok["src_files_p90"] + p3_bad["src_files_median"]) / 2)))
+    split_lines = max(
+        warn_lines + 200,
+        int(round(((p3_ok["src_lines_p90"] + p3_bad["src_lines_median"]) / 2) / 50.0) * 50),
+    )
+    return {
+        "warn_src_files": warn_files,
+        "warn_src_lines": warn_lines,
+        "split_src_files": split_files,
+        "split_src_lines": split_lines,
+    }
+
+
+def calibrate() -> dict[str, Any]:
+    if not PR_STATE_FILE.is_file():
+        raise RuntimeError(f"PR state file not found: {PR_STATE_FILE}")
+    state = json.loads(PR_STATE_FILE.read_text(encoding="utf-8"))
+    repos = discover_local_repos()
+    bases = {name: detect_base_ref(path) for name, path in repos.items()}
+
+    groups: dict[str, list[dict[str, int]]] = {
+        "p3_not_approved": [],
+        "p3_approved": [],
+        "p12_approved": [],
+    }
+    for key, entry in (state.get("prs") or {}).items():
+        m = re.match(r"^(?:github|bitbucket):([^#]+)#(\d+)$", key)
+        if not m or m[1] not in repos or not entry.get("head_sha"):
+            continue
+        rc = int(entry.get("review_count") or 0)
+        verdict = str(entry.get("verdict") or "")
+        ho = bool(entry.get("handed_off"))
+        if rc >= 3 and (ho or verdict in ("Request changes", "Changes requested")):
+            grp = "p3_not_approved"
+        elif rc >= 3 and "Approve" in verdict:
+            grp = "p3_approved"
+        elif 1 <= rc < 3 and "Approve" in verdict:
+            grp = "p12_approved"
+        else:
+            continue
+        st = _diff_stats_for_sha(repos[m[1]], bases[m[1]], str(entry["head_sha"]))
+        if st:
+            groups[grp].append(st)
+
+    cohorts = {k: _cohort_summary(v) for k, v in groups.items()}
+    thresholds = derive_thresholds(cohorts)
+    payload = {
+        "calibrated_at": dt.date.today().isoformat(),
+        "cohorts": cohorts,
+        "thresholds": thresholds,
+    }
+    HEURISTIC_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = HEURISTIC_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(HEURISTIC_FILE)
+    return payload
+
+
+def print_check_report(report: dict[str, Any]) -> None:
+    st = report["stats"]
+    th = report["thresholds"]
+    print(f"PR size check: {report['verdict']} (base: {report['base']})")
+    print(
+        f"  Non-test/gen: {st['src_files']} files, {st['src_lines']} lines "
+        f"(warn: {th['warn_src_files']}f/{th['warn_src_lines']}l, split: {th['split_src_files']}f/{th['split_src_lines']}l)"
+    )
+    print(f"  All changes:  {st['files']} files, {st['lines']} lines (+{st['insertions']}/-{st['deletions']})")
+    if report["reasons"]:
+        print("  Reasons:")
+        for reason in report["reasons"]:
+            print(f"    - {reason}")
+    if report["verdict"] in ("WARN", "SPLIT"):
+        print("  Recommendation: consider splitting into stacked PRs or separate prep/behavior commits.")
+        if st["top_areas"]:
+            print("  Largest areas:")
+            for area in st["top_areas"]:
+                print(f"    - {area['area']}: {area['src_files']} files, {area['src_lines']} lines")
+
+
+def print_calibration_report(payload: dict[str, Any]) -> None:
+    print(f"Calibrated PR size heuristic ({payload['calibrated_at']}) -> {HEURISTIC_FILE}")
+    for name, c in payload["cohorts"].items():
+        if not c.get("count"):
+            print(f"  {name:18s}: n=0")
+            continue
+        print(
+            f"  {name:18s}: n={c['count']:2d} | "
+            f"src_files med={c['src_files_median']} p90={c['src_files_p90']} | "
+            f"src_lines med={c['src_lines_median']} p90={c['src_lines_p90']}"
+        )
+    th = payload["thresholds"]
+    print(
+        f"  Thresholds        : warn={th['warn_src_files']}f/{th['warn_src_lines']}l, "
+        f"split={th['split_src_files']}f/{th['split_src_lines']}l"
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--calibrate", action="store_true", help="Recompute heuristic from pr-auto-review state and local repos.")
+    parser.add_argument("--base", help="Override base git ref (default: origin/HEAD).")
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+    parser.add_argument("--strict", action="store_true", help="Exit 2 when verdict is SPLIT.")
+    args = parser.parse_args()
+
+    if args.calibrate:
+        payload = calibrate()
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print_calibration_report(payload)
+        return 0
+
+    report = check_current_repo(Path.cwd(), args.base)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print_check_report(report)
+    if args.strict and report["verdict"] == "SPLIT":
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

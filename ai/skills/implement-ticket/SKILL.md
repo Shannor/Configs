@@ -60,7 +60,7 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
      - **Go (`.go`) changes**: Follow the **`use-modern-go`** skill (`../use-modern-go/SKILL.md`) and query the Modern Go Guidelines CLI before editing, then follow **`golang-review`** (`../golang-review/SKILL.md`) for pointer/GC discipline and `O(n)` collection patterns.
    - Make the required code changes inside the worktree directory.
    - Stay strictly within the ticket's scope—avoid unrequested refactors, defensive wrappers, or premature helpers that inflate review size.
-   - If the diff starts exceeding ~6–8 non-test/non-generated source files or ~300 lines of logic, or mixes a prep refactor with new behavior, flag it to the user before finishing so you can split it into stacked PRs or separate prep/behavior commits.
+   - Run `pr-size-check` inside the worktree before moving on. If it reports `WARN` or `SPLIT` (calibrated from historical 3-pass unapproved PRs; run `pr-size-check --calibrate` to refresh), flag the recommendation and top changed areas to the user so you can split the work into stacked PRs or smaller subtasks before finishing.
    - Add or update unit/component/adapter tests covering the acceptance criteria.
 3. **Add Changes to the Changelog (`app/data/changelog.ts`, UI repos)**:
    - When working in a frontend repo with `app/data/changelog.ts`, follow the `add-changelog` skill (`.agents/skills/add-changelog/SKILL.md`):
