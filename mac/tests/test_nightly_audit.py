@@ -214,6 +214,22 @@ class NightlyAuditTests(unittest.TestCase):
         self.assertTrue(nightly._should_skip_relpath("app/api/types.gen.js"))
         self.assertFalse(nightly._should_skip_relpath("app/lib/metrics.ts"))
 
+    def test_extract_local_llm_candidates_skips_noise_and_keeps_headings(self) -> None:
+        report = self.tmp / "oneTrick-dead-code.md"
+        report.write_text(
+            "### Slice 1 — Delete unused helper\n"
+            "- **Tier:** `[Local LLM]` — single-file edit\n"
+            "- **Bottom line:** No `[Local LLM]` cleanup here\n"
+            "- [ ] `[Local LLM]` Update README path\n",
+            encoding="utf-8",
+        )
+        cands = nightly.extract_local_llm_candidates([
+            {"repo": "oneTrick", "job": "dead-code", "path": str(report)},
+        ])
+        self.assertEqual(len(cands), 2)
+        self.assertIn("Slice 1 — Delete unused helper", cands[0]["item"])
+        self.assertIn("Update README path", cands[1]["item"])
+
     def test_lmstudio_unreachable_exits_zero_on_scheduled_run(self) -> None:
         with (
             patch.object(sys, "argv", ["nightly-audit"]),

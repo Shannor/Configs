@@ -14,7 +14,7 @@ Every run writes a combined `SUMMARY.md` (with model-tier routing labels — `[L
 
 ## Default Repos
 
-- **EventX:** `backend`, `webapp`, `mobile`
+- **EventX:** `backend`, `webapp`
 - **OneTrick:** `oneTrick`, `oneTrickUI`
 - **Configs:** `Configs`
 
@@ -55,7 +55,7 @@ Because `pr-auto-review` skips draft PRs by default, automated Draft PRs opened 
   "reasoning_effort": "high",
   "enable_thinking": true,
   "timeout_seconds": 600,
-  "repos": ["backend", "webapp", "mobile", "oneTrick", "oneTrickUI", "Configs"],
+  "repos": ["backend", "webapp", "oneTrick", "oneTrickUI", "Configs"],
   "all_repos": false,
   "jobs": ["digest", "docs-drift", "dead-code"],
   "digest_days": 1,

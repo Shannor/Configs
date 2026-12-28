@@ -30,7 +30,7 @@ PR_REVIEW_STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
 PR_REVIEW_STATE_FILE = PR_REVIEW_STATE_DIR / "state.json"
 PR_REVIEW_LOG_FILE = PR_REVIEW_STATE_DIR / "launchd.log"
 
-DEFAULT_REPOS = ["backend", "webapp", "mobile", "oneTrick", "oneTrickUI", "Configs"]
+DEFAULT_REPOS = ["backend", "webapp", "oneTrick", "oneTrickUI", "Configs"]
 DEFAULT_JOBS = ("digest", "docs-drift", "dead-code")
 DEFAULT_MODEL = "qwen/qwen4-35b-a3b"
 DEFAULT_BASE_URL = "http://localhost:1234/v1"
@@ -384,7 +384,7 @@ MODEL_TIER_INSTRUCTIONS = (
 
 
 def extract_local_llm_candidates(results: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Collect lines tagged [Local LLM] from generated markdown reports."""
+    """Collect actionable lines tagged [Local LLM] from generated markdown reports."""
     candidates: list[dict[str, str]] = []
     for r in results:
         if r.get("repo") == "all":
@@ -393,15 +393,34 @@ def extract_local_llm_candidates(results: list[dict[str, Any]]) -> list[dict[str
             text = Path(r["path"]).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
+        last_heading = ""
         for line in text.splitlines():
             stripped = line.strip()
-            if "[Local LLM]" in stripped and stripped.startswith(("-", "*", "|")):
-                candidates.append({
-                    "repo": str(r["repo"]),
-                    "job": str(r["job"]),
-                    "item": stripped[:220],
-                    "path": str(r["path"]),
-                })
+            if stripped.startswith("#"):
+                last_heading = stripped.lstrip("#").strip()
+                continue
+            if "[Local LLM]" not in stripped:
+                continue
+            if stripped.startswith(("**Bottom line", "**Summary")):
+                continue
+            if not stripped.startswith(("-", "*", "|")):
+                continue
+            cleaned = re.sub(r"^(?:[-*]\s*(?:\[[ xX]\]\s*)?)", "", stripped)
+            label_only = re.sub(r"^\*{0,2}Tier:?\*{0,2}\s*`?\[Local LLM\]`?", "", cleaned, flags=re.IGNORECASE).strip(" -—:`*")
+            if re.match(r"^\*{0,2}Tier:?\*{0,2}\b", cleaned, flags=re.IGNORECASE) and last_heading:
+                item = f"{last_heading} `[Local LLM]`" + (f" — {label_only}" if label_only else "")
+            elif re.match(r"^\*{0,2}Bottom line:?\*{0,2}\b", cleaned, flags=re.IGNORECASE):
+                continue
+            elif not label_only:
+                continue
+            else:
+                item = stripped
+            candidates.append({
+                "repo": str(r["repo"]),
+                "job": str(r["job"]),
+                "item": item[:220],
+                "path": str(r["path"]),
+            })
     return candidates
 
 
@@ -414,8 +433,12 @@ def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     system_prompt = (
         "You are a concise engineering operations analyst. Analyze the provided PR auto-review "
         "metrics and logs. Note: pr_runs counts individual review passes while verdicts counts "
-        "each unique PR's latest verdict in state.json; codex includes cached input in total_tokens "
-        "while agy reports cache reads separately. Write a practical markdown morning digest covering: "
+        "each unique PR's latest verdict in state.json; outcomes_by_reviewer counts per-run "
+        "reviewer outcomes across passes (not unique PRs); parentheticals like "
+        "'(Fix verification and test coverage, ensemble)' in posted/handoff log lines are the "
+        "review pass focus label, NOT the PR title (real PR titles live in state.json); "
+        "codex includes cached input in total_tokens while agy reports cache reads separately. "
+        "Write a practical markdown morning digest covering: "
         "(1) Health & throughput, (2) Approval vs. handoff patterns, (3) Notable errors/warnings or "
         "quota issues, and (4) 3-5 concrete next actions. Only state facts supported by the provided data.\n\n"
         + MODEL_TIER_INSTRUCTIONS
@@ -485,13 +508,20 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
                 doc_files.append(p)
 
     doc_sections: list[str] = []
-    budget = 20000
+    budget = 80000
+    per_doc_limit = 20000
     for doc_path in doc_files:
         if budget <= 0:
             break
         rel = doc_path.relative_to(repo.path)
-        content = doc_path.read_text(encoding="utf-8", errors="replace")[: min(6000, budget)]
-        budget -= len(content)
+        raw = doc_path.read_text(encoding="utf-8", errors="replace")
+        cap = min(per_doc_limit, budget)
+        if len(raw) > cap:
+            content = raw[:cap] + f"\n\n[truncated at {cap} chars of {len(raw)} for audit context]"
+            budget = max(0, budget - cap)
+        else:
+            content = raw
+            budget -= len(content)
         doc_sections.append(f"### `{rel}`\n```markdown\n{content}\n```")
 
     system_prompt = (
