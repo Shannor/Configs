@@ -856,6 +856,16 @@ def main() -> int:
             ensure_model_loaded(config["model"], int(config["context_length"]))
 
         if "digest" in jobs:
+            pr_size_bin = Path.home() / ".local" / "bin" / "pr-size-check"
+            if pr_size_bin.is_file():
+                try:
+                    cal = run_cmd([str(pr_size_bin), "--calibrate"], timeout=120)
+                    if cal.returncode == 0:
+                        log(f"Calibrated PR size heuristic: {(cal.stdout or '').splitlines()[-1].strip()}")
+                    else:
+                        log(f"WARN: pr-size-check --calibrate failed: {(cal.stderr or cal.stdout).strip()[:200]}")
+                except Exception as exc:
+                    log(f"WARN: pr-size-check --calibrate failed: {exc}")
             log(f"Running digest with {config['model']}...")
             try:
                 res = run_digest_job(config, out_dir)
