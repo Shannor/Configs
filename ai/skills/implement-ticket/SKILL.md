@@ -100,16 +100,13 @@ Follow this workflow whenever implementing a YouTrack (`OT-*`) or Jira (`EX-*`) 
    - Verify in a follow-up check (`lsof -i :<port>` / `curl -s -o /dev/null -w "%{http_code}\n" http://localhost:<port>/`) that the detached server remained alive after the spawn command exited.
    - *(Tip: Stop a detached server manually via `lsof -ti :<port> | xargs kill`, or let `wt remove` / `wt step prune` tear it down automatically.)*
 3. **Identify Demo User(s) & Deep Links That Showcase the Change**:
-   - **CRITICAL RULE**: Always print the full, complete `http://localhost:<port>/...` URLs directly in your chat message for local runs **no matter what** (never omit the raw URLs or rely solely on artifact cards).
+   - **CRITICAL RULE**: Always format every URL as a clickable Markdown link following **`clickable-links`** (`../clickable-links/SKILL.md`) — **never** wrap preview URLs in backticks or fenced code blocks, which are not clickable in JetBrains Air.
    - Provide the user with:
-     - **Base Dev URL & Port**: `http://localhost:<port>`
+     - **Base Dev URL & Port**: `[http://localhost:<port>](http://localhost:<port>)`
      - **Demo User(s)**: Specify the exact user profile(s), character(s), and snapshot/session IDs that demonstrate the feature change:
-       - **Owner / Authenticated View**: Use the local `/action/dev-login` endpoint so the user can authenticate in one click without Bungie OAuth:
-         ```text
-         http://localhost:<port>/action/dev-login?userId=TTXWDT9pzDEA0XiO1iAc&redirectTo=/profile/TTXWDT9pzDEA0XiO1iAc/c/2305843009261519028/loadouts/<snapshotId>
-         ```
+       - **Owner / Authenticated View**: Use the local `/action/dev-login` endpoint so the user can authenticate in one click without Bungie OAuth, rendered as a clickable link (e.g., `[Owner — Loadout preview](http://localhost:<port>/action/dev-login?userId=TTXWDT9pzDEA0XiO1iAc&redirectTo=/profile/TTXWDT9pzDEA0XiO1iAc/c/2305843009261519028/loadouts/<snapshotId>)`).
          *(Default test user: **Zone 6 Weegee** — `userId`: `TTXWDT9pzDEA0XiO1iAc`, Hunter `characterId`: `2305843009261519028`).*
-       - **Public / Non-Owner View** (if relevant for comparison): Provide the direct `/profile/<userId>/...` URL or a secondary `userId` via `/action/dev-login?userId=<otherUserId>&redirectTo=...`.
+       - **Public / Non-Owner View** (if relevant for comparison): Provide a clickable link to `/profile/<userId>/...` or a secondary `userId` via `/action/dev-login?userId=<otherUserId>&redirectTo=...`.
 4. **Capture Verification Evidence**:
    - While the preview is running, collect the screenshots and short recording described in `make-pr` for changed UI flows, including flows directly affected by backend changes. For backend-only work, capture the result of exercising the changed behavior directly.
 5. **Ask for Review**:
