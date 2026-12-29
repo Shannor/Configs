@@ -388,7 +388,11 @@ def load_config() -> dict[str, Any]:
         except (OSError, tomllib.TOMLDecodeError) as exc:
             log(f"WARN: failed reading {BITBUCKET_CREDENTIALS_FILE}: {exc}")
             creds = {}
-        gh_creds = creds.get("github") if isinstance(creds, dict) else None
+        gh_creds = (
+            creds.get("github_reviewer")
+            if isinstance(creds, dict) and isinstance(creds.get("github_reviewer"), dict)
+            else (creds.get("github") if isinstance(creds, dict) else None)
+        )
         if isinstance(gh_creds, dict):
             for cfg_key, toml_key in (
                 ("gh_app_id", "app_id"),

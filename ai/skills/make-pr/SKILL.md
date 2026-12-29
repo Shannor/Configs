@@ -42,7 +42,7 @@ Squash all commits on the current feature/bugfix branch into one well-crafted co
    - **GitHub**: Run `which gh` — if not found, inform the user to install it (`brew install gh`) and HALT.
    - **Bitbucket**: Run `which bb` — if not found, inform the user to install it and HALT.
 4. Check branch size with `pr-size-check` (if installed). If it reports `WARN` or `SPLIT`, mention the verdict and top changed areas before proceeding so the user can split the work into stacked PRs if desired.
-5. For unattended runs when 1Password is locked, shared Bitbucket (`[bitbucket]`) and GitHub App (`[github]` — `app_id`, `private_key_file`) credentials live in `~/.config/mmr/credentials.toml` (never print secret values). For non-interactive git commits/pushes, bypass 1Password with `-c commit.gpgsign=false` and `GIT_SSH_COMMAND="ssh -o IdentityAgent=none -i ~/.ssh/id_rsa -o IdentitiesOnly=yes"`.
+5. For unattended runs when 1Password is locked, shared Bitbucket (`[bitbucket]`) and GitHub App credentials live in `~/.config/mmr/credentials.toml` (`[github]` is the author bot for opening PRs; `[github_reviewer]` is the separate reviewer bot for `pr-auto-review` — never print secret values). For non-interactive git commits/pushes, bypass 1Password with `-c commit.gpgsign=false` and `GIT_SSH_COMMAND="ssh -o IdentityAgent=none -i ~/.ssh/id_rsa -o IdentitiesOnly=yes"`.
 
 ### 1.3 Extract Ticket Number, Resolve Ticket URL & Map Follow-Up Tickets in Play
 
