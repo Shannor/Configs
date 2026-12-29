@@ -47,3 +47,6 @@ osascript -e 'tell application "System Events" to delete login item "SwiftBar"'
 - `~/.local/state/pr-auto-review/launchd.log`
 - `~/.local/state/pr-auto-review/queue-cache.json`
 - `~/.local/state/nightly-audit/latest.json`
+- `~/.local/state/factory-triage/latest.json`
+- `~/.local/state/factory-triage/run.lock`
+- `~/.local/state/factory-triage/launchd.log`

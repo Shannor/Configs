@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""YouTrack-only factory ticket triage & handoff organizer (hook-ready)."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+CONFIG_FILE = Path.home() / ".config" / "factory-triage" / "config.json"
+STATE_DIR = Path.home() / ".local" / "state" / "factory-triage"
+LATEST_FILE = STATE_DIR / "latest.json"
+LOCK_FILE = STATE_DIR / "run.lock"
+LOG_FILE = STATE_DIR / "launchd.log"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "project": "OT",
+    "youtrack_bin": "/opt/homebrew/bin/youtrack",
+    "base_url": "https://gruntt.youtrack.cloud",
+    "focus_epics": ["OT-162", "OT-65"],
+    "promote_to_ready": True,
+    "backlog_stage": "Backlog",
+    "ready_stage": "Ready",
+    "active_stages": ["In Progress", "In Review"],
+    "tags": {
+        "focus": "factory-focus",
+        "agent_ready": "handoff:agent-ready",
+        "human_review": "handoff:human-review",
+        "blocked": "handoff:blocked",
+        "qa": "handoff:qa",
+    },
+}
+
+SUBTASK_OUTWARD_ID = "185-3s"
+DEPEND_INWARD_ID = "185-1t"
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def load_config() -> dict[str, Any]:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_FILE.is_file():
+        user = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        for k, v in user.items():
+            if k == "tags" and isinstance(v, dict):
+                cfg["tags"].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def run_yt(yt_bin: str, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [yt_bin, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def extract_field(issue: dict[str, Any], name: str, default: str = "") -> str:
+    for cf in issue.get("customFields") or []:
+        if cf.get("name") == name:
+            val = cf.get("value")
+            if isinstance(val, dict):
+                return str(val.get("name") or default)
+            if isinstance(val, str):
+                return val
+            return default
+    return default
+
+
+def extract_tags(issue: dict[str, Any]) -> set[str]:
+    return {str(t.get("name")) for t in (issue.get("tags") or []) if t.get("name")}
+
+
+def issue_url(base_url: str, issue_id: str) -> str:
+    return f"{base_url.rstrip('/')}/issue/{issue_id}"
+
+
+def fetch_unresolved_issues(config: dict[str, Any]) -> list[dict[str, Any]]:
+    project = config["project"]
+    res = run_yt(
+        config["youtrack_bin"],
+        [
+            "issue", "list",
+            "--query", f"project: {project} #Unresolved",
+            "--fields", "idReadable,summary,tags(name),customFields(name,value(name))",
+            "--json",
+            "--quiet",
+        ],
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"youtrack issue list failed: {res.stderr.strip() or res.stdout.strip()}")
+    data = json.loads(res.stdout)
+    return data if isinstance(data, list) else []
+
+
+def fetch_links(config: dict[str, Any], issue_id: str) -> list[dict[str, Any]]:
+    res = run_yt(
+        config["youtrack_bin"],
+        ["issue", "link", "list", issue_id, "--json", "--quiet"],
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"youtrack issue link list {issue_id} failed: {res.stderr.strip() or res.stdout.strip()}")
+    data = json.loads(res.stdout)
+    return data if isinstance(data, list) else []
+
+
+def linked_ids_by_link_id(links: list[dict[str, Any]], link_id: str) -> list[str]:
+    result: list[str] = []
+    for entry in links:
+        if entry.get("id") == link_id:
+            for item in entry.get("issues") or []:
+                rid = item.get("idReadable")
+                if rid:
+                    result.append(str(rid))
+    return result
+
+
+def compute_plan(
+    issues: list[dict[str, Any]],
+    focus_epics: list[str],
+    subtasks_by_epic: dict[str, list[str]],
+    blockers_by_issue: dict[str, list[str]],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    tags_cfg = config["tags"]
+    t_focus = tags_cfg["focus"]
+    t_ready = tags_cfg["agent_ready"]
+    t_human = tags_cfg["human_review"]
+    t_blocked = tags_cfg["blocked"]
+    t_qa = tags_cfg["qa"]
+    backlog_stage = config["backlog_stage"]
+    ready_stage = config["ready_stage"]
+    active_stages = set(config["active_stages"])
+    base_url = config["base_url"]
+
+    by_id = {str(i["idReadable"]): i for i in issues if i.get("idReadable")}
+    unresolved_ids = set(by_id.keys())
+
+    effective_epics: list[str] = []
+    for eid in focus_epics:
+        if eid in by_id and eid not in effective_epics:
+            effective_epics.append(eid)
+    for iid, iss in sorted(by_id.items()):
+        if t_focus in extract_tags(iss) and iid not in effective_epics:
+            effective_epics.append(iid)
+
+    focus_children: dict[str, str] = {}
+    for eid in effective_epics:
+        for cid in subtasks_by_epic.get(eid, []):
+            if cid in unresolved_ids and cid not in focus_children:
+                focus_children[cid] = eid
+
+    active: list[dict[str, Any]] = []
+    ready: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+    human_review: list[dict[str, Any]] = []
+    promotions: list[dict[str, Any]] = []
+    tag_changes: list[dict[str, Any]] = []
+
+    def summary_row(issue: dict[str, Any], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        iid = str(issue["idReadable"])
+        row: dict[str, Any] = {
+            "id": iid,
+            "summary": str(issue.get("summary") or ""),
+            "stage": extract_field(issue, "Stage"),
+            "subsystem": extract_field(issue, "Subsystem"),
+            "priority": extract_field(issue, "Priority"),
+            "tags": sorted(extract_tags(issue)),
+            "url": issue_url(base_url, iid),
+        }
+        if iid in focus_children:
+            row["epic"] = focus_children[iid]
+        if extra:
+            row.update(extra)
+        return row
+
+    for iid in sorted(by_id.keys()):
+        iss = by_id[iid]
+        stage = extract_field(iss, "Stage")
+        tags = extract_tags(iss)
+        unresolved_blockers = [b for b in blockers_by_issue.get(iid, []) if b in unresolved_ids]
+        is_human_gate = (t_human in tags) or (t_qa in tags)
+        is_focus_child = iid in focus_children
+
+        if is_human_gate:
+            human_review.append(summary_row(iss))
+
+        if unresolved_blockers:
+            blocked.append(summary_row(iss, {"blockers": unresolved_blockers}))
+            if t_blocked not in tags:
+                tag_changes.append({"id": iid, "action": "add", "tag": t_blocked})
+            if t_ready in tags:
+                tag_changes.append({"id": iid, "action": "remove", "tag": t_ready})
+            continue
+
+        if stage in active_stages:
+            active.append(summary_row(iss))
+            if t_blocked in tags:
+                tag_changes.append({"id": iid, "action": "remove", "tag": t_blocked})
+            continue
+
+        if stage == ready_stage:
+            if not is_human_gate:
+                ready.append(summary_row(iss))
+                if t_ready not in tags:
+                    tag_changes.append({"id": iid, "action": "add", "tag": t_ready})
+            if t_blocked in tags:
+                tag_changes.append({"id": iid, "action": "remove", "tag": t_blocked})
+            continue
+
+        if (
+            config.get("promote_to_ready", True)
+            and stage == backlog_stage
+            and is_focus_child
+            and not is_human_gate
+        ):
+            promotions.append({
+                "id": iid,
+                "epic": focus_children[iid],
+                "summary": str(iss.get("summary") or ""),
+                "subsystem": extract_field(iss, "Subsystem"),
+                "from_stage": stage,
+                "to_stage": ready_stage,
+                "url": issue_url(base_url, iid),
+            })
+            if t_blocked in tags:
+                tag_changes.append({"id": iid, "action": "remove", "tag": t_blocked})
+            if t_ready not in tags:
+                tag_changes.append({"id": iid, "action": "add", "tag": t_ready})
+            ready.append(summary_row(iss, {"stage": ready_stage, "promoted": True}))
+
+    return {
+        "focus_epics": [
+            {
+                "id": eid,
+                "summary": str(by_id[eid].get("summary") or ""),
+                "priority": extract_field(by_id[eid], "Priority"),
+                "stage": extract_field(by_id[eid], "Stage"),
+                "url": issue_url(base_url, eid),
+            }
+            for eid in effective_epics
+            if eid in by_id
+        ],
+        "counts": {
+            "unresolved": len(by_id),
+            "active": len(active),
+            "ready": len(ready),
+            "blocked": len(blocked),
+            "human_review": len(human_review),
+            "promoted": len(promotions),
+            "tag_changes": len(tag_changes),
+        },
+        "active": active,
+        "ready": ready,
+        "blocked": blocked,
+        "human_review": human_review,
+        "promotions": promotions,
+        "tag_changes": tag_changes,
+    }
+
+
+def apply_plan(plan: dict[str, Any], config: dict[str, Any]) -> list[str]:
+    yt_bin = config["youtrack_bin"]
+    errors: list[str] = []
+
+    for promo in plan["promotions"]:
+        res = run_yt(
+            yt_bin,
+            ["issue", "field", "set", promo["id"], "Stage", "--value", promo["to_stage"], "--quiet"],
+        )
+        if res.returncode != 0:
+            err = f"Stage promote failed for {promo['id']}: {res.stderr.strip() or res.stdout.strip()}"
+            log(f"ERROR: {err}")
+            errors.append(err)
+        else:
+            log(f"Promoted {promo['id']} ({promo['epic']}) Backlog -> {promo['to_stage']}: {promo['summary']}")
+
+    for change in plan["tag_changes"]:
+        sub = "add" if change["action"] == "add" else "remove"
+        res = run_yt(
+            yt_bin,
+            ["issue", "tag", sub, change["id"], change["tag"], "--quiet"],
+        )
+        if res.returncode != 0:
+            err = f"Tag {sub} {change['tag']} failed for {change['id']}: {res.stderr.strip() or res.stdout.strip()}"
+            log(f"ERROR: {err}")
+            errors.append(err)
+        else:
+            log(f"Tag {sub} {change['tag']} on {change['id']}")
+
+    return errors
+
+
+def write_latest(snapshot: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = LATEST_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, LATEST_FILE)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="YouTrack-only factory ticket organizer (hook-ready).")
+    parser.add_argument("--dry-run", action="store_true", help="Preview Stage/tag updates without mutating YouTrack.")
+    parser.add_argument("--json", action="store_true", help="Print result snapshot as JSON.")
+    parser.add_argument(
+        "--trigger",
+        choices=("scheduled", "hook", "manual"),
+        default="scheduled",
+        help="Record what triggered this run.",
+    )
+    parser.add_argument("--ticket", help="Optional ticket ID when invoked from a completion hook.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    config = load_config()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    lock_fp = LOCK_FILE.open("w", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not args.json:
+                log("Another factory-triage run is already in progress; skipping.")
+            return 0
+
+        started = time.monotonic()
+        trigger_info = f"trigger={args.trigger}" + (f" ticket={args.ticket}" if args.ticket else "")
+        if not args.json:
+            log(f"Starting factory-triage ({config['project']}, {trigger_info}, dry_run={args.dry_run})")
+
+        issues = fetch_unresolved_issues(config)
+        by_id = {str(i["idReadable"]): i for i in issues if i.get("idReadable")}
+        t_focus = config["tags"]["focus"]
+
+        effective_epics: list[str] = list(dict.fromkeys(
+            [eid for eid in config.get("focus_epics", []) if eid in by_id]
+            + [iid for iid, iss in sorted(by_id.items()) if t_focus in extract_tags(iss)]
+        ))
+
+        subtasks_by_epic: dict[str, list[str]] = {}
+        inspect_ids: set[str] = set()
+        for eid in effective_epics:
+            links = fetch_links(config, eid)
+            subs = linked_ids_by_link_id(links, SUBTASK_OUTWARD_ID)
+            subtasks_by_epic[eid] = subs
+            inspect_ids.update(s for s in subs if s in by_id)
+
+        active_and_ready = set(config["active_stages"]) | {config["ready_stage"]}
+        handoff_tags = {
+            config["tags"]["agent_ready"],
+            config["tags"]["blocked"],
+            config["tags"]["human_review"],
+            config["tags"]["qa"],
+        }
+        for iid, iss in by_id.items():
+            if extract_field(iss, "Stage") in active_and_ready or (extract_tags(iss) & handoff_tags):
+                inspect_ids.add(iid)
+
+        blockers_by_issue: dict[str, list[str]] = {}
+        for iid in sorted(inspect_ids):
+            links = fetch_links(config, iid)
+            blockers_by_issue[iid] = linked_ids_by_link_id(links, DEPEND_INWARD_ID)
+
+        plan = compute_plan(issues, effective_epics, subtasks_by_epic, blockers_by_issue, config)
+        errors: list[str] = []
+        if not args.dry_run:
+            errors = apply_plan(plan, config)
+
+        elapsed = round(time.monotonic() - started, 2)
+        snapshot: dict[str, Any] = {
+            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "trigger": args.trigger,
+            "ticket": args.ticket,
+            "dry_run": args.dry_run,
+            "project": config["project"],
+            "elapsed_seconds": elapsed,
+            **plan,
+            "errors": errors,
+        }
+        if not args.dry_run:
+            write_latest(snapshot)
+
+        if args.json:
+            print(json.dumps(snapshot, indent=2))
+        else:
+            c = plan["counts"]
+            log(
+                f"Done in {elapsed}s: active={c['active']} ready={c['ready']} "
+                f"blocked={c['blocked']} human={c['human_review']} "
+                f"promoted={c['promoted']} tag_changes={c['tag_changes']} errors={len(errors)}"
+            )
+            if args.dry_run:
+                for p in plan["promotions"]:
+                    log(f"  [dry-run] promote {p['id']} ({p['epic']}) Backlog -> {p['to_stage']}: {p['summary']}")
+                for ch in plan["tag_changes"]:
+                    log(f"  [dry-run] tag {ch['action']} {ch['tag']} on {ch['id']}")
+
+        return 1 if errors else 0
+    except Exception as exc:
+        if not args.json:
+            log(f"ERROR: {exc}")
+        return 1
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fp.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

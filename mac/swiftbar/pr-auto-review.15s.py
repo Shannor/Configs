@@ -22,6 +22,11 @@ CACHE_FILE = STATE_DIR / "queue-cache.json"
 PR_AUTO_REVIEW_BIN = Path.home() / ".local" / "bin" / "pr-auto-review"
 NIGHTLY_AUDIT_LATEST_FILE = Path.home() / ".local" / "state" / "nightly-audit" / "latest.json"
 NIGHTLY_AUDIT_BIN = Path.home() / ".local" / "bin" / "nightly-audit"
+FACTORY_TRIAGE_DIR = Path.home() / ".local" / "state" / "factory-triage"
+FACTORY_TRIAGE_LATEST_FILE = FACTORY_TRIAGE_DIR / "latest.json"
+FACTORY_TRIAGE_LOCK_FILE = FACTORY_TRIAGE_DIR / "run.lock"
+FACTORY_TRIAGE_LOG_FILE = FACTORY_TRIAGE_DIR / "launchd.log"
+FACTORY_TRIAGE_BIN = Path.home() / ".local" / "bin" / "factory-triage"
 
 CACHE_TTL_SECONDS = 90
 FALLBACK_AVG_SECONDS = 90.0
@@ -92,11 +97,11 @@ def short_pr_id(key: str) -> str:
     return f"{proj} {pr_num}" if proj else pr_num
 
 
-def is_runner_locked() -> bool:
-    if not LOCK_FILE.exists():
+def is_lock_held(lock_path: Path) -> bool:
+    if not lock_path.exists():
         return False
     try:
-        with LOCK_FILE.open("r", encoding="utf-8") as fp:
+        with lock_path.open("r", encoding="utf-8") as fp:
             try:
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -105,6 +110,10 @@ def is_runner_locked() -> bool:
             return False
     except OSError:
         return False
+
+
+def is_runner_locked() -> bool:
+    return is_lock_held(LOCK_FILE)
 
 
 def parse_ts(raw: str) -> float | None:
@@ -267,6 +276,88 @@ def load_nightly_audit_latest() -> dict[str, Any] | None:
         return None
 
 
+def load_factory_triage_latest() -> dict[str, Any] | None:
+    try:
+        data = json.loads(FACTORY_TRIAGE_LATEST_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def fmt_iso_age(raw: str | None, now: float) -> str:
+    if not raw:
+        return ""
+    try:
+        ts = dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        return f"{fmt_duration(now - ts)} ago"
+    except ValueError:
+        return ""
+
+
+def render_factory_section(now: float, muted: str, warn: str, err_color: str) -> None:
+    factory = load_factory_triage_latest()
+    hook_running = is_lock_held(FACTORY_TRIAGE_LOCK_FILE)
+    status_suffix = "running now" if hook_running else "idle"
+    if not hook_running and factory:
+        age = fmt_iso_age(factory.get("updated_at"), now)
+        trig = factory.get("trigger") or "scheduled"
+        status_suffix = f"{trig} · {age}" if age else trig
+
+    print(menu_item(f"Factory · YouTrack (OT) · {status_suffix}", color=muted, size="12"))
+    if not factory:
+        print(menu_item("No triage snapshot yet", color=muted, size="12"))
+    else:
+        counts = factory.get("counts") or {}
+        errs = factory.get("errors") or []
+        summary = (
+            f"Active {counts.get('active', 0)} · Ready {counts.get('ready', 0)} · "
+            f"Blocked {counts.get('blocked', 0)} · Human {counts.get('human_review', 0)}"
+        )
+        summary_color = err_color if errs else None
+        print(menu_item(summary, color=summary_color, size="12"))
+
+        epics = factory.get("focus_epics") or []
+        if epics:
+            print(menu_item(f"Focus Epics ({len(epics)})", color=muted, size="12"))
+            for ep in epics:
+                prio = ep.get("priority") or "Normal"
+                print(
+                    menu_item(
+                        f"{ep['id']} [{prio}] {clean_text(ep.get('summary') or '', 42)}",
+                        href=ep.get("url") or None,
+                        prefix="--",
+                    )
+                )
+
+        for label, key, item_color in (
+            ("Active", "active", None),
+            ("Ready", "ready", None),
+            ("Blocked", "blocked", warn),
+            ("Needs Human", "human_review", warn),
+        ):
+            rows = factory.get(key) or []
+            if not rows:
+                continue
+            print(menu_item(f"{label} ({len(rows)})", color=item_color, size="12"))
+            for row in rows:
+                sub = f"[{row['subsystem']}] " if row.get("subsystem") else ""
+                extra = ""
+                if key == "blocked" and row.get("blockers"):
+                    extra = f" (by {', '.join(row['blockers'])})"
+                print(
+                    menu_item(
+                        f"{row['id']} {sub}{clean_text(row.get('summary') or '', 38)}{extra}",
+                        href=row.get("url") or None,
+                        prefix="--",
+                    )
+                )
+
+    print(menu_item("Run Factory Triage Now", bash="/opt/homebrew/bin/python3", param1=str(FACTORY_TRIAGE_BIN), param2="--trigger", param3="manual", terminal="true", size="12"))
+    print(menu_item("Dry-Run Factory Triage", bash="/opt/homebrew/bin/python3", param1=str(FACTORY_TRIAGE_BIN), param2="--dry-run", param3="--trigger", param4="manual", terminal="true", size="12"))
+    if FACTORY_TRIAGE_LOG_FILE.exists():
+        print(menu_item("Open factory-triage.log", bash="/usr/bin/open", param1=str(FACTORY_TRIAGE_LOG_FILE), terminal="false", size="12"))
+
+
 def menu_item(label: str, *, href: str | None = None, color: str | None = None, prefix: str = "", **extra: str) -> str:
     params = []
     if href:
@@ -410,6 +501,9 @@ def main() -> int:
                     size="12",
                 )
             )
+
+    print("---")
+    render_factory_section(now, muted, warn, err_color)
 
     print("---")
     audit = load_nightly_audit_latest()
