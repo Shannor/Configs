@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Automated PR comment fixer scoped to self-authored PRs."""
+from __future__ import annotations
+
+import argparse
+import base64
+import dataclasses
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+USER_CONFIG_FILE = Path.home() / ".config" / "pr-auto-fix" / "config.json"
+CREDENTIALS_FILE = Path.home() / ".config" / "mmr" / "credentials.toml"
+STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-fix"
+STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = STATE_DIR / "run.lock"
+WORKTREE_ROOT = Path("/tmp/pr-auto-fix-worktrees")
+MARKER = "<!-- pr-auto-fix -->"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "projects_dir": str(Path.home() / "Documents" / "projects"),
+    "additional_projects_dirs": [str(Path.home() / "WebStormProjects")],
+    "exclude_repos": [],
+    "allowed_authors": [
+        "Shannor",
+        "Shannor Trotty",
+        "1-trick-ticket-bot[bot]",
+        "557058:1b5dd6dd-6103-400f-a8ad-27908ec32931",
+    ],
+    "skip_drafts": True,
+    "max_fix_rounds_per_pr": 2,
+    "agent": "codex",
+    "codex_model": "gpt-6.2-sol",
+    "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
+    "run_checks": True,
+    "timeout_seconds": 600,
+}
+
+RESULT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["results", "commit_message"],
+    "properties": {
+        "commit_message": {"type": "string"},
+        "results": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["thread_id", "decision", "summary", "files_changed"],
+                "properties": {
+                    "thread_id": {"type": "string"},
+                    "decision": {"type": "string", "enum": ["fixed", "human_review"]},
+                    "summary": {"type": "string"},
+                    "files_changed": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+    },
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class RepoInfo:
+    name: str
+    path: Path
+    platform: str
+    remote_url: str
+
+
+@dataclasses.dataclass(frozen=True)
+class PullRequest:
+    repo: RepoInfo
+    pr_id: str
+    title: str
+    author: str
+    source_branch: str
+    dest_branch: str
+    head_sha: str
+    is_draft: bool
+    url: str = ""
+
+    @property
+    def state_key(self) -> str:
+        return f"{self.repo.platform}:{self.repo.name}#{self.pr_id}"
+
+
+@dataclasses.dataclass(frozen=True)
+class ReviewThread:
+    thread_id: str
+    reply_target_id: str
+    path: str
+    line: int | None
+    author: str
+    body: str
+    already_handled: bool = False
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def run_cmd(
+    args: list[str],
+    cwd: Path | None = None,
+    timeout: int = 60,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    if extra_env:
+        env.update(extra_env)
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        env=env,
+    )
+
+
+def load_config() -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    if USER_CONFIG_FILE.is_file():
+        data = json.loads(USER_CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            cfg.update(data)
+    return cfg
+
+
+def load_state() -> dict[str, Any]:
+    if not STATE_FILE.is_file():
+        return {"prs": {}}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) and isinstance(data.get("prs"), dict) else {"prs": {}}
+    except (OSError, json.JSONDecodeError):
+        return {"prs": {}}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(STATE_FILE)
+
+
+def build_git_ssh_env(config: dict[str, Any]) -> dict[str, str] | None:
+    raw = str(config.get("ssh_identity_file") or "").strip()
+    if not raw:
+        return None
+    key_path = Path(raw).expanduser()
+    if not key_path.is_file():
+        return None
+    return {"GIT_SSH_COMMAND": f"ssh -o IdentityAgent=none -i {key_path} -o IdentitiesOnly=yes"}
+
+
+def is_allowed_author(author: str, allowed_authors: list[str]) -> bool:
+    norm = author.strip().lower()
+    if not norm:
+        return False
+    return norm in {a.strip().lower() for a in allowed_authors if a.strip()}
+
+
+def discover_repos(config: dict[str, Any]) -> list[RepoInfo]:
+    roots = [config["projects_dir"], *(config.get("additional_projects_dirs") or [])]
+    excluded = set(config.get("exclude_repos") or [])
+    seen: set[str] = set()
+    repos: list[RepoInfo] = []
+    for raw_root in roots:
+        root = Path(raw_root).expanduser().resolve()
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if entry.name in excluded or entry.name in seen or not entry.is_dir():
+                continue
+            if not (entry / ".git").is_dir():
+                continue
+            res = run_cmd(["git", "-C", str(entry), "remote", "get-url", "origin"], timeout=15)
+            if res.returncode != 0:
+                continue
+            remote = res.stdout.strip()
+            if "github.com" in remote:
+                platform = "github"
+            elif "bitbucket.org" in remote:
+                platform = "bitbucket"
+            else:
+                continue
+            seen.add(entry.name)
+            repos.append(RepoInfo(name=entry.name, path=entry, platform=platform, remote_url=remote))
+    return repos
+
+
+def parse_github_owner_repo(remote_url: str) -> tuple[str, str] | None:
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?$", remote_url)
+    return (m[1], m[2]) if m else None
+
+
+def list_open_prs(repo: RepoInfo) -> list[PullRequest]:
+    if repo.platform == "github":
+        res = run_cmd(
+            ["gh", "pr", "list", "--state", "open", "--json", "number,title,author,headRefName,baseRefName,headRefOid,isDraft,url"],
+            cwd=repo.path,
+            timeout=30,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        items = json.loads(res.stdout)
+        return [
+            PullRequest(
+                repo=repo,
+                pr_id=str(item["number"]),
+                title=str(item.get("title") or ""),
+                author=str((item.get("author") or {}).get("login") or ""),
+                source_branch=str(item.get("headRefName") or ""),
+                dest_branch=str(item.get("baseRefName") or "main"),
+                head_sha=str(item.get("headRefOid") or ""),
+                is_draft=bool(item.get("isDraft")),
+                url=str(item.get("url") or ""),
+            )
+            for item in items
+            if isinstance(item, dict)
+        ]
+
+    res = run_cmd(["bb", "pr", "list", "-o", "json"], cwd=repo.path, timeout=30)
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    payload = json.loads(res.stdout)
+    values = payload.get("values", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+    prs: list[PullRequest] = []
+    for item in values:
+        if not isinstance(item, dict) or str(item.get("state") or "OPEN").upper() != "OPEN":
+            continue
+        author_obj = item.get("author") or {}
+        author = str(author_obj.get("nickname") or author_obj.get("display_name") or author_obj.get("account_id") or "")
+        src = (item.get("source") or {}).get("branch") or {}
+        dst = (item.get("destination") or {}).get("branch") or {}
+        commit = (item.get("source") or {}).get("commit") or {}
+        links = item.get("links") or {}
+        html_url = str((links.get("html") or {}).get("href") or "")
+        prs.append(
+            PullRequest(
+                repo=repo,
+                pr_id=str(item.get("id") or ""),
+                title=str(item.get("title") or ""),
+                author=author,
+                source_branch=str(src.get("name") or ""),
+                dest_branch=str(dst.get("name") or "main"),
+                head_sha=str(commit.get("hash") or ""),
+                is_draft=bool(item.get("draft")),
+                url=html_url,
+            )
+        )
+    return prs
+
+
+def fetch_github_threads(pr: PullRequest) -> list[ReviewThread]:
+    parsed = parse_github_owner_repo(pr.repo.remote_url)
+    if not parsed:
+        return []
+    owner, name = parsed
+    query = """
+    query($owner: String!, $repo: String!, $pr: Int!) {
+      repository(owner: $owner, name: $repo) {
+        pullRequest(number: $pr) {
+          reviewThreads(first: 100) {
+            nodes {
+              id
+              isResolved
+              path
+              line
+              comments(first: 20) {
+                nodes { id databaseId author { login } body }
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+    res = run_cmd(
+        ["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={name}", "-F", f"pr={int(pr.pr_id)}"],
+        cwd=pr.repo.path,
+        timeout=30,
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    data = json.loads(res.stdout)
+    nodes = (((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("reviewThreads", {}).get("nodes") or []
+    threads: list[ReviewThread] = []
+    for node in nodes:
+        if node.get("isResolved"):
+            continue
+        comments = (node.get("comments") or {}).get("nodes") or []
+        if not comments:
+            continue
+        handled = any(MARKER in str(c.get("body") or "") for c in comments)
+        first = comments[0]
+        threads.append(
+            ReviewThread(
+                thread_id=str(node["id"]),
+                reply_target_id=str(first.get("databaseId") or first.get("id") or ""),
+                path=str(node.get("path") or ""),
+                line=node.get("line"),
+                author=str((first.get("author") or {}).get("login") or ""),
+                body="\n\n".join(f"{(c.get('author') or {}).get('login', 'unknown')}: {c.get('body', '')}" for c in comments[:4]),
+                already_handled=handled,
+            )
+        )
+    return threads
+
+
+def fetch_bitbucket_threads(pr: PullRequest) -> list[ReviewThread]:
+    res = run_cmd(["bb", "pullrequest", "comment", "list", "--pullrequest", pr.pr_id, "-o", "json"], cwd=pr.repo.path, timeout=30)
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    payload = json.loads(res.stdout)
+    comments = payload.get("values", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+    replies_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for c in comments:
+        parent = c.get("parent")
+        if isinstance(parent, dict) and parent.get("id") is not None:
+            replies_by_parent.setdefault(str(parent["id"]), []).append(c)
+
+    threads: list[ReviewThread] = []
+    for c in comments:
+        if c.get("parent") or c.get("resolution") is not None or c.get("deleted"):
+            continue
+        inline = c.get("inline") or {}
+        if not inline.get("path"):
+            continue
+        cid = str(c["id"])
+        raw_body = str((c.get("content") or {}).get("raw") or "")
+        replies = replies_by_parent.get(cid, [])
+        handled = MARKER in raw_body or any(MARKER in str((r.get("content") or {}).get("raw") or "") for r in replies)
+        user = c.get("user") or {}
+        author = str(user.get("display_name") or user.get("nickname") or "unknown")
+        threads.append(
+            ReviewThread(
+                thread_id=cid,
+                reply_target_id=cid,
+                path=str(inline.get("path") or ""),
+                line=inline.get("to") or inline.get("from"),
+                author=author,
+                body=raw_body,
+                already_handled=handled,
+            )
+        )
+    return threads
+
+
+def fetch_unresolved_threads(pr: PullRequest) -> list[ReviewThread]:
+    if pr.repo.platform == "github":
+        return fetch_github_threads(pr)
+    return fetch_bitbucket_threads(pr)
+
+
+def build_agent_prompt(pr: PullRequest, threads: list[ReviewThread]) -> str:
+    thread_lines = []
+    for t in threads:
+        loc = f"{t.path}:{t.line}" if t.line else t.path
+        thread_lines.append(
+            f"### Thread `{t.thread_id}` ({loc}) by `{t.author}`\n{t.body.strip()}\n"
+        )
+    return (
+        f"You are fixing review comments on PR #{pr.pr_id} ({pr.title}) in `{pr.repo.name}`.\n\n"
+        "Follow these skills if applicable: `pr-comments-review`, `use-modern-go` (for `.go`), "
+        "and `react-typescript-review` (for `.ts`/`.tsx`).\n\n"
+        "Rules:\n"
+        "- Only fix comments that are clear, well-scoped, and safe to change without product or architectural judgment.\n"
+        "- If a comment is complex, ambiguous, high-risk (auth, schema migration, concurrency, cross-service contract), "
+        "or requires a human design decision, DO NOT edit code for it — mark `decision: \"human_review\"` with a concise reason.\n"
+        "- Keep edits minimal and strictly scoped to the feedback.\n"
+        "- Return ONLY JSON matching the requested schema.\n\n"
+        "## Unresolved Review Threads\n\n"
+        + "\n".join(thread_lines)
+    )
+
+
+def run_agent(config: dict[str, Any], wt_path: Path, prompt: str) -> dict[str, Any]:
+    agent = str(config.get("agent") or "codex")
+    timeout = int(config.get("timeout_seconds") or 600)
+    with tempfile.TemporaryDirectory() as tmp:
+        schema_path = Path(tmp) / "schema.json"
+        out_path = Path(tmp) / "result.json"
+        schema_path.write_text(json.dumps(RESULT_SCHEMA), encoding="utf-8")
+        if agent == "codex":
+            cmd = [
+                "codex", "exec",
+                "-m", str(config.get("codex_model") or "gpt-6.2-sol"),
+                "--full-auto",
+                "--output-schema", str(schema_path),
+                "-o", str(out_path),
+                prompt,
+            ]
+        else:
+            cmd = ["agy", "--print", prompt]
+        res = run_cmd(cmd, cwd=wt_path, timeout=timeout)
+        if res.returncode != 0:
+            raise RuntimeError(f"{agent} exited {res.returncode}: {(res.stderr or res.stdout).strip()[:300]}")
+        raw = out_path.read_text(encoding="utf-8") if out_path.is_file() else res.stdout
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not match:
+        raise RuntimeError(f"{agent} did not return valid JSON")
+    parsed = json.loads(match.group(0))
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):
+        raise RuntimeError(f"{agent} JSON missing 'results' array")
+    return parsed
+
+
+def harness_check_cmd(repo_name: str) -> list[str] | None:
+    bin_dir = Path.home() / ".local" / "bin"
+    if repo_name == "webapp" and (bin_dir / "eventx-ui-harness").is_file():
+        return [str(bin_dir / "eventx-ui-harness"), "check"]
+    if repo_name == "oneTrick" and (bin_dir / "onetrick-harness").is_file():
+        return [str(bin_dir / "onetrick-harness"), "check", "--scope", "backend"]
+    if repo_name == "oneTrickUI" and (bin_dir / "onetrick-harness").is_file():
+        return [str(bin_dir / "onetrick-harness"), "check", "--scope", "ui"]
+    return None
+
+
+def run_repo_checks(wt_path: Path, repo_name: str = "") -> tuple[bool, str]:
+    checks: list[list[str]] = []
+    harness_cmd = harness_check_cmd(repo_name)
+    if harness_cmd:
+        checks.append(harness_cmd)
+    else:
+        if (wt_path / "go.mod").is_file():
+            checks.append(["go", "vet", "./..."])
+            checks.append(["go", "test", "./..."])
+        pkg_json = wt_path / "package.json"
+        if pkg_json.is_file():
+            try:
+                scripts = (json.loads(pkg_json.read_text(encoding="utf-8")).get("scripts") or {})
+            except (OSError, json.JSONDecodeError):
+                scripts = {}
+            if "typecheck" in scripts:
+                checks.append(["npm", "run", "typecheck"])
+            if "test" in scripts:
+                checks.append(["npm", "test"])
+
+    for cmd in checks:
+        res = run_cmd(cmd, cwd=wt_path, timeout=300)
+        if res.returncode != 0:
+            tail = (res.stderr or res.stdout).strip()[-400:]
+            return False, f"`{' '.join(cmd)}` failed: {tail}"
+    return True, "checks passed"
+
+
+def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) -> None:
+    full_body = f"{body.strip()}\n\n{MARKER}"
+    if pr.repo.platform == "github":
+        parsed = parse_github_owner_repo(pr.repo.remote_url)
+        if not parsed:
+            return
+        owner, name = parsed
+        run_cmd(
+            [
+                "gh", "api", f"repos/{owner}/{name}/pulls/{pr.pr_id}/comments/{thread.reply_target_id}/replies",
+                "-f", f"body={full_body}",
+            ],
+            cwd=pr.repo.path,
+            timeout=30,
+        )
+        if resolve:
+            mutation = """
+            mutation($id: ID!) {
+              resolveReviewThread(input: {threadId: $id}) {
+                thread { isResolved }
+              }
+            }
+            """
+            run_cmd(["gh", "api", "graphql", "-f", f"query={mutation}", "-f", f"id={thread.thread_id}"], cwd=pr.repo.path, timeout=30)
+        return
+
+    run_cmd(
+        [
+            "bb", "pullrequest", "comment", "create",
+            "--pullrequest", pr.pr_id,
+            "--parent", thread.reply_target_id,
+            "--content", full_body,
+        ],
+        cwd=pr.repo.path,
+        timeout=30,
+    )
+
+
+def handle_pr(pr: PullRequest, threads: list[ReviewThread], config: dict[str, Any], state: dict[str, Any]) -> None:
+    ssh_env = build_git_ssh_env(config)
+    wt_path = WORKTREE_ROOT / f"{pr.repo.name}-{pr.pr_id}"
+    WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
+    if wt_path.exists():
+        run_cmd(["git", "-C", str(pr.repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+        shutil.rmtree(wt_path, ignore_errors=True)
+
+    run_cmd(["git", "-C", str(pr.repo.path), "fetch", "origin", pr.source_branch], timeout=60, extra_env=ssh_env)
+    add_res = run_cmd(
+        ["git", "-C", str(pr.repo.path), "worktree", "add", "--detach", str(wt_path), f"origin/{pr.source_branch}"],
+        timeout=60,
+    )
+    if add_res.returncode != 0:
+        log(f"WARN: failed to create worktree for {pr.state_key}: {add_res.stderr.strip()}")
+        return
+
+    try:
+        prompt = build_agent_prompt(pr, threads)
+        agent_out = run_agent(config, wt_path, prompt)
+        results_by_id = {str(r.get("thread_id")): r for r in agent_out.get("results") or [] if isinstance(r, dict)}
+        dirty = bool(run_cmd(["git", "-C", str(wt_path), "status", "--porcelain"], timeout=15).stdout.strip())
+        pushed_sha = ""
+
+        if dirty:
+            ok, detail = run_repo_checks(wt_path, pr.repo.name) if config.get("run_checks", True) else (True, "checks skipped")
+            if ok:
+                msg = str(agent_out.get("commit_message") or f"Address review feedback on PR #{pr.pr_id}").strip()
+                run_cmd(["git", "-C", str(wt_path), "add", "-A"], timeout=30)
+                c_res = run_cmd(["git", "-C", str(wt_path), "-c", "commit.gpgsign=false", "commit", "-m", msg], timeout=30)
+                if c_res.returncode == 0:
+                    p_res = run_cmd(
+                        ["git", "-C", str(wt_path), "push", "origin", f"HEAD:refs/heads/{pr.source_branch}"],
+                        timeout=60,
+                        extra_env=ssh_env,
+                    )
+                    if p_res.returncode == 0:
+                        pushed_sha = run_cmd(["git", "-C", str(wt_path), "rev-parse", "--short", "HEAD"], timeout=15).stdout.strip()
+                        log(f"Pushed auto-fix commit {pushed_sha} to {pr.state_key} ({pr.source_branch})")
+                    else:
+                        log(f"WARN: push failed for {pr.state_key}: {p_res.stderr.strip()}")
+            else:
+                log(f"Checks failed on {pr.state_key}; leaving for human review: {detail}")
+
+        entry = state.setdefault("prs", {}).setdefault(pr.state_key, {"handled_threads": [], "fix_rounds": 0})
+        handled_ids = set(entry.get("handled_threads") or [])
+        for t in threads:
+            r = results_by_id.get(t.thread_id) or {"decision": "human_review", "summary": "No clear automated fix produced."}
+            decision = str(r.get("decision") or "human_review")
+            summary = str(r.get("summary") or "").strip()
+            if decision == "fixed" and pushed_sha:
+                reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
+                post_reply(pr, t, reply, resolve=True)
+            else:
+                reply = f"Leaving for human judgment: {summary or 'Requires manual review or verification.'}"
+                post_reply(pr, t, reply, resolve=False)
+            handled_ids.add(t.thread_id)
+
+        entry["handled_threads"] = sorted(handled_ids)
+        entry["fix_rounds"] = int(entry.get("fix_rounds") or 0) + 1
+        entry["last_sha"] = pushed_sha or pr.head_sha
+        entry["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        save_state(state)
+    finally:
+        run_cmd(["git", "-C", str(pr.repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+        shutil.rmtree(wt_path, ignore_errors=True)
+        run_cmd(["git", "-C", str(pr.repo.path), "worktree", "prune"], timeout=15)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--list", action="store_true", help="List eligible self-authored PRs with unresolved threads.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview eligible threads without running agent or pushing.")
+    parser.add_argument("--seed", action="store_true", help="Mark current unresolved threads as handled without editing.")
+    parser.add_argument("--repo", help="Target a specific repo name.")
+    parser.add_argument("--pr", help="Target a specific PR ID.")
+    parser.add_argument("--agent", choices=("codex", "agy"), help="Override agent runner.")
+    parser.add_argument("--allow-any-author", action="store_true", help="Bypass author allowlist (manual runs only).")
+    args = parser.parse_args()
+
+    config = load_config()
+    if args.agent:
+        config["agent"] = args.agent
+
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    with LOCK_FILE.open("w", encoding="utf-8") as lock_fp:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            log("Another pr-auto-fix run is already active; exiting.")
+            return 0
+
+        state = load_state()
+        repos = discover_repos(config)
+        if args.repo:
+            repos = [r for r in repos if r.name == args.repo]
+
+        max_rounds = int(config.get("max_fix_rounds_per_pr") or 2)
+        allowed = list(config.get("allowed_authors") or [])
+        eligible: list[tuple[PullRequest, list[ReviewThread]]] = []
+
+        for repo in repos:
+            for pr in list_open_prs(repo):
+                if args.pr and pr.pr_id != str(args.pr):
+                    continue
+                if not args.allow_any_author and not is_allowed_author(pr.author, allowed):
+                    continue
+                if config.get("skip_drafts", True) and pr.is_draft and not args.pr:
+                    continue
+                entry = (state.get("prs") or {}).get(pr.state_key) or {}
+                if int(entry.get("fix_rounds") or 0) >= max_rounds and not args.pr:
+                    continue
+                seen = set(entry.get("handled_threads") or [])
+                threads = [t for t in fetch_unresolved_threads(pr) if not t.already_handled and t.thread_id not in seen]
+                if threads:
+                    eligible.append((pr, threads))
+
+        if args.seed:
+            for pr, threads in eligible:
+                entry = state.setdefault("prs", {}).setdefault(pr.state_key, {"handled_threads": [], "fix_rounds": 0})
+                entry["handled_threads"] = sorted(set(entry.get("handled_threads") or []) | {t.thread_id for t in threads})
+            save_state(state)
+            log(f"Seeded {sum(len(t) for _, t in eligible)} thread(s) across {len(eligible)} PR(s).")
+            return 0
+
+        if args.list or args.dry_run:
+            if not eligible:
+                log("No eligible self-authored PRs with unhandled review threads.")
+                return 0
+            for pr, threads in eligible:
+                log(f"{pr.state_key} ({pr.author}): {len(threads)} thread(s) — {pr.title}")
+                if args.dry_run:
+                    for t in threads:
+                        loc = f"{t.path}:{t.line}" if t.line else t.path
+                        log(f"  - [{t.thread_id}] {loc} by {t.author}")
+            return 0
+
+        for pr, threads in eligible:
+            log(f"Auto-fixing {len(threads)} thread(s) on {pr.state_key} ({pr.title})...")
+            try:
+                handle_pr(pr, threads, config, state)
+            except Exception as exc:
+                log(f"ERROR handling {pr.state_key}: {exc}")
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

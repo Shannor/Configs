@@ -1,0 +1,52 @@
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+
+CONFIGS_REPO = Path(__file__).resolve().parents[2]
+loader = importlib.machinery.SourceFileLoader("pr_auto_fix", str(CONFIGS_REPO / "mac/bin/pr-auto-fix"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = mod
+loader.exec_module(mod)
+
+
+class PrAutoFixTests(unittest.TestCase):
+    def test_is_allowed_author_matches_case_insensitively(self) -> None:
+        allowed = ["Shannor", "1-trick-ticket-bot[bot]"]
+        self.assertTrue(mod.is_allowed_author("Shannor", allowed))
+        self.assertTrue(mod.is_allowed_author("shannor", allowed))
+        self.assertTrue(mod.is_allowed_author("1-trick-ticket-bot[bot]", allowed))
+        self.assertFalse(mod.is_allowed_author("teammate", allowed))
+        self.assertFalse(mod.is_allowed_author("", allowed))
+
+    def test_build_agent_prompt_includes_threads_and_human_escalation_rule(self) -> None:
+        repo = mod.RepoInfo("oneTrick", Path("/tmp/oneTrick"), "github", "git@github.com:Shannor/OneTrick.git")
+        pr = mod.PullRequest(repo, "42", "Fix bug", "Shannor", "fix/42", "main", "abc123", False)
+        threads = [
+            mod.ReviewThread("t1", "101", "core/service.go", 25, "reviewer", "Check nil pointer"),
+        ]
+        prompt = mod.build_agent_prompt(pr, threads)
+        self.assertIn("core/service.go:25", prompt)
+        self.assertIn("human_review", prompt)
+        self.assertIn("pr-comments-review", prompt)
+        self.assertIn("use-modern-go", prompt)
+
+    def test_parse_github_owner_repo(self) -> None:
+        self.assertEqual(mod.parse_github_owner_repo("git@github.com:Shannor/OneTrick.git"), ("Shannor", "OneTrick"))
+        self.assertEqual(mod.parse_github_owner_repo("https://github.com/Shannor/OneTrickUI"), ("Shannor", "OneTrickUI"))
+        self.assertIsNone(mod.parse_github_owner_repo("git@bitbucket.org:yeroinc/backend.git"))
+
+    def test_harness_check_cmd_maps_known_repos(self) -> None:
+        self.assertEqual(mod.harness_check_cmd("webapp")[-1], "check")
+        self.assertIn("eventx-ui-harness", mod.harness_check_cmd("webapp")[0])
+        self.assertEqual(mod.harness_check_cmd("oneTrick")[-2:], ["--scope", "backend"])
+        self.assertEqual(mod.harness_check_cmd("oneTrickUI")[-2:], ["--scope", "ui"])
+        self.assertIsNone(mod.harness_check_cmd("other-repo"))
+
+
+if __name__ == "__main__":
+    unittest.main()
