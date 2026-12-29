@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Local signature-verified webhook listener for pr-auto-review and pr-auto-fix."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import http.server
+import json
+import os
+import subprocess
+import sys
+import threading
+import tomllib
+from pathlib import Path
+from typing import Any
+
+CONFIG_FILE = Path.home() / ".config" / "pr-webhook" / "config.json"
+CREDENTIALS_FILE = Path.home() / ".config" / "mmr" / "credentials.toml"
+PR_AUTO_REVIEW_BIN = Path.home() / ".local" / "bin" / "pr-auto-review"
+PR_AUTO_FIX_BIN = Path.home() / ".local" / "bin" / "pr-auto-fix"
+
+
+def load_secrets() -> tuple[str, str]:
+    gh_secret = os.environ.get("GITHUB_WEBHOOK_SECRET", "").strip()
+    bb_secret = os.environ.get("BITBUCKET_WEBHOOK_SECRET", "").strip()
+    if CONFIG_FILE.is_file():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                gh_secret = gh_secret or str(cfg.get("github_secret") or "").strip()
+                bb_secret = bb_secret or str(cfg.get("bitbucket_secret") or "").strip()
+        except (OSError, json.JSONDecodeError):
+            pass
+    if CREDENTIALS_FILE.is_file():
+        try:
+            creds = tomllib.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+            wh = creds.get("webhook") if isinstance(creds, dict) else None
+            if isinstance(wh, dict):
+                gh_secret = gh_secret or str(wh.get("github_secret") or "").strip()
+                bb_secret = bb_secret or str(wh.get("bitbucket_secret") or "").strip()
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    return gh_secret, bb_secret
+
+
+def verify_github_signature(body: bytes, header_value: str, secret: str) -> bool:
+    if not secret or not header_value.startswith("sha256="):
+        return False
+    expected = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, header_value)
+
+
+def verify_bitbucket_signature(body: bytes, header_value: str, secret: str) -> bool:
+    if not secret or not header_value:
+        return False
+    algo, _, sig = header_value.partition("=")
+    if not sig:
+        return False
+    digest = hashlib.sha256 if algo == "sha256" else hashlib.sha1
+    expected = f"{algo}=" + hmac.new(secret.encode(), body, digest).hexdigest()
+    return hmac.compare_digest(expected, header_value)
+
+
+def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | None:
+    repo = str((payload.get("repository") or {}).get("name") or "").strip()
+    if repo == "OneTrick":
+        repo = "oneTrick"
+    elif repo == "OneTrickUI":
+        repo = "oneTrickUI"
+
+    if event == "pull_request" and payload.get("action") in ("opened", "reopened", "synchronize", "ready_for_review"):
+        pr = payload.get("pull_request") or {}
+        if pr.get("draft"):
+            return None
+        pr_id = str(pr.get("number") or "").strip()
+        if repo and pr_id:
+            return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", pr_id]
+
+    if event == "pull_request_review_comment" and payload.get("action") == "created":
+        body = str((payload.get("comment") or {}).get("body") or "")
+        if "<!-- pr-auto-fix -->" in body:
+            return None
+        pr_id = str((payload.get("pull_request") or {}).get("number") or "").strip()
+        if repo and pr_id:
+            return [str(PR_AUTO_FIX_BIN), "--repo", repo, "--pr", pr_id]
+
+    if event == "check_suite" and payload.get("action") == "completed":
+        cs = payload.get("check_suite") or {}
+        if cs.get("conclusion") == "success":
+            prs = cs.get("pull_requests") or []
+            if prs and prs[0].get("number") and repo:
+                return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", str(prs[0]["number"])]
+    return None
+
+
+def dispatch_bitbucket_event(event: str, payload: dict[str, Any]) -> list[str] | None:
+    repo = str((payload.get("repository") or {}).get("name") or "").strip()
+    pr_id = str((payload.get("pullrequest") or {}).get("id") or "").strip()
+    if not (repo and pr_id):
+        return None
+    if event in ("pullrequest:created", "pullrequest:updated"):
+        return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", pr_id]
+    if event == "pullrequest:comment_created":
+        raw = str(((payload.get("comment") or {}).get("content") or {}).get("raw") or "")
+        if "<!-- pr-auto-fix -->" in raw:
+            return None
+        return [str(PR_AUTO_FIX_BIN), "--repo", repo, "--pr", pr_id]
+    return None
+
+
+def spawn_command(cmd: list[str]) -> None:
+    def _run() -> None:
+        env = os.environ.copy()
+        env["PATH"] = f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+        subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, check=False)
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def make_handler(gh_secret: str, bb_secret: str) -> type[http.server.BaseHTTPRequestHandler]:
+    class WebhookHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._reply(200, {"ok": True})
+                return
+            self._reply(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+
+            if self.path == "/github":
+                sig = self.headers.get("X-Hub-Signature-256") or ""
+                if not verify_github_signature(body, sig, gh_secret):
+                    self._reply(401, {"error": "invalid signature"})
+                    return
+                event = self.headers.get("X-GitHub-Event") or ""
+                payload = json.loads(body.decode("utf-8") or "{}")
+                cmd = dispatch_github_event(event, payload)
+            elif self.path == "/bitbucket":
+                sig = self.headers.get("X-Hub-Signature") or ""
+                if not verify_bitbucket_signature(body, sig, bb_secret):
+                    self._reply(401, {"error": "invalid signature"})
+                    return
+                event = self.headers.get("X-Event-Key") or ""
+                payload = json.loads(body.decode("utf-8") or "{}")
+                cmd = dispatch_bitbucket_event(event, payload)
+            else:
+                self._reply(404, {"error": "not found"})
+                return
+
+            if cmd:
+                spawn_command(cmd)
+                self._reply(202, {"dispatched": cmd})
+            else:
+                self._reply(200, {"ignored": True, "event": event})
+
+        def _reply(self, code: int, data: dict[str, Any]) -> None:
+            raw = json.dumps(data).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            print(f"[pr-webhook] {fmt % args}", flush=True)
+
+    return WebhookHandler
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8787)
+    args = parser.parse_args()
+
+    gh_secret, bb_secret = load_secrets()
+    if not (gh_secret or bb_secret):
+        print("ERROR: configure github_secret / bitbucket_secret in ~/.config/mmr/credentials.toml [webhook] or env", file=sys.stderr)
+        return 1
+    server = http.server.ThreadingHTTPServer((args.host, args.port), make_handler(gh_secret, bb_secret))
+    print(f"[pr-webhook] listening on http://{args.host}:{args.port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
