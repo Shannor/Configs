@@ -37,6 +37,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "Shannor Trotty",
         "Shannor Agent",
         "1-trick-ticket-bot[bot]",
+        "app/1-trick-ticket-bot",
         "557058:1b5dd6dd-6103-400f-a8ad-27908ec32931",
     ],
     "skip_drafts": True,

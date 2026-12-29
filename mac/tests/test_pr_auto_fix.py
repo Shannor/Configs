@@ -16,10 +16,11 @@ loader.exec_module(mod)
 
 class PrAutoFixTests(unittest.TestCase):
     def test_is_allowed_author_matches_case_insensitively(self) -> None:
-        allowed = ["Shannor", "1-trick-ticket-bot[bot]"]
+        allowed = ["Shannor", "1-trick-ticket-bot[bot]", "app/1-trick-ticket-bot"]
         self.assertTrue(mod.is_allowed_author("Shannor", allowed))
         self.assertTrue(mod.is_allowed_author("shannor", allowed))
         self.assertTrue(mod.is_allowed_author("1-trick-ticket-bot[bot]", allowed))
+        self.assertTrue(mod.is_allowed_author("app/1-trick-ticket-bot", allowed))
         self.assertFalse(mod.is_allowed_author("teammate", allowed))
         self.assertFalse(mod.is_allowed_author("", allowed))
 
