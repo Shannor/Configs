@@ -843,3 +843,30 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(review_calls[0].kwargs.get("extra_env"), {"GH_TOKEN": "ghs_org_a"})
         # Cached token reuse: access_tokens was called only once per installation even across list, ci, and review.
         self.assertEqual(api_calls.count("https://api.github.com/app/installations/101/access_tokens"), 1)
+
+    def test_run_post_review_hooks_executes_configured_hook_with_env(self) -> None:
+        cfg = dict(self.config, post_review_hooks=["echo {repo}#{pr}"])
+        auto_review.run_post_review_hooks(
+            self.pr,
+            cfg,
+            verdict="Request changes",
+            inline_count=2,
+            handed_off=False,
+        )
+        self.command.assert_called_once()
+        args, kwargs = self.command.call_args
+        self.assertEqual(args[0], ["/bin/bash", "-c", "echo webapp#42"])
+        self.assertEqual(kwargs["extra_env"]["PR_REVIEW_VERDICT"], "Request changes")
+        self.assertEqual(kwargs["extra_env"]["PR_REVIEW_INLINE_COUNT"], "2")
+        self.assertEqual(kwargs["extra_env"]["PR_REVIEW_HANDED_OFF"], "false")
+
+    def test_run_post_review_hooks_skips_auto_fix_when_handed_off(self) -> None:
+        cfg = dict(self.config, auto_fix_after_review=True)
+        auto_review.run_post_review_hooks(
+            self.pr,
+            cfg,
+            verdict="Request changes",
+            inline_count=2,
+            handed_off=True,
+        )
+        self.command.assert_not_called()

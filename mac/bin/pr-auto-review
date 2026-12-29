@@ -86,6 +86,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "gh_token": "",
     "gh_app_id": "",
     "gh_app_private_key_file": "",
+    "auto_fix_after_review": False,
+    "post_review_hooks": [],
 }
 
 _GITHUB_APP_CACHE: dict[str, dict[Any, Any]] = {
@@ -1916,6 +1918,13 @@ def review_single_pr(
             f"Posted review {completed_pass_count} on {pr.state_key} ({focus}, {effective_reviewer}): "
             f"verdict={verdict}, inline={posted_inline}, folded={folded}{suffix}"
         )
+        run_post_review_hooks(
+            pr,
+            config,
+            verdict=verdict,
+            inline_count=posted_inline,
+            handed_off=bool(handoff_note),
+        )
         return "approved" if should_approve else "posted"
     finally:
         cleanup_worktree(pr.repo.path, wt_path)
@@ -2204,6 +2213,53 @@ def parse_args() -> argparse.Namespace:
         parser.error("--head requires --compare-output.")
     args.reviewer = args.reviewer or DEFAULT_REVIEWER
     return args
+
+
+def run_post_review_hooks(
+    pr: PullRequest,
+    config: dict[str, Any],
+    *,
+    verdict: str,
+    inline_count: int,
+    handed_off: bool,
+) -> None:
+    """Invoke configured post-review shell hooks and optional pr-auto-fix runner."""
+    hooks = [str(h).strip() for h in (config.get("post_review_hooks") or []) if str(h).strip()]
+    if config.get("auto_fix_after_review") and inline_count > 0 and not handed_off:
+        auto_fix_bin = Path.home() / ".local" / "bin" / "pr-auto-fix"
+        if auto_fix_bin.is_file():
+            hooks.append(f"{auto_fix_bin} --repo {{repo}} --pr {{pr}}")
+    if not hooks:
+        return
+
+    hook_env = {
+        "PR_REVIEW_REPO": pr.repo.name,
+        "PR_REVIEW_PR": pr.pr_id,
+        "PR_REVIEW_PLATFORM": pr.repo.platform,
+        "PR_REVIEW_VERDICT": verdict,
+        "PR_REVIEW_INLINE_COUNT": str(inline_count),
+        "PR_REVIEW_HANDED_OFF": "true" if handed_off else "false",
+        "PR_REVIEW_HEAD_SHA": pr.head_sha,
+        "PR_REVIEW_AUTHOR": pr.author,
+    }
+    fmt_ctx = {
+        "repo": pr.repo.name,
+        "pr": pr.pr_id,
+        "platform": pr.repo.platform,
+        "verdict": verdict,
+        "inline_count": str(inline_count),
+    }
+    for template in hooks:
+        try:
+            cmd = template.format(**fmt_ctx)
+        except KeyError:
+            cmd = template
+        try:
+            res = run_cmd(["/bin/bash", "-c", cmd], cwd=pr.repo.path, timeout=900, extra_env=hook_env)
+            if res.returncode != 0:
+                log(f"WARN: post-review hook failed (exit {res.returncode}) for {pr.state_key}: {(res.stderr or res.stdout).strip()[:200]}")
+        except Exception as exc:
+            log(f"WARN: post-review hook error for {pr.state_key}: {exc}")
 
 
 def main() -> int:

@@ -102,9 +102,17 @@ launchctl bootout "gui/$(id -u)/com.shannortrotty.pr-auto-review"
   "gh_config_dir": "",
   "gh_token": "",
   "gh_app_id": "",
-  "gh_app_private_key_file": ""
+  "gh_app_private_key_file": "",
+  "auto_fix_after_review": false,
+  "post_review_hooks": []
 }
 ```
+
+### Post-Review Hooks & Auto-Fix (`pr-auto-fix`)
+
+Set `"auto_fix_after_review": true` in `~/.config/pr-auto-review/config.json` to automatically invoke `pr-auto-fix --repo {repo} --pr {pr}` whenever inline comments are posted (and the PR has not been handed off). `pr-auto-fix` only acts on self-authored PRs, verifies edits with `eventx-ui-harness` / `onetrick-harness`, and leaves complex items unresolved with a human-judgment note.
+
+You can also register custom shell commands in `"post_review_hooks"`. Each hook supports `{repo}`, `{pr}`, `{platform}`, `{verdict}`, and `{inline_count}` placeholders and receives `PR_REVIEW_*` environment variables (`PR_REVIEW_REPO`, `PR_REVIEW_PR`, `PR_REVIEW_PLATFORM`, `PR_REVIEW_VERDICT`, `PR_REVIEW_INLINE_COUNT`, `PR_REVIEW_HANDED_OFF`, `PR_REVIEW_HEAD_SHA`, `PR_REVIEW_AUTHOR`).
 
 ### Dedicated GitHub Reviewer (GitHub App or Bot Account)
 
