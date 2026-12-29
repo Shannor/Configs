@@ -402,7 +402,7 @@ def run_agent(config: dict[str, Any], wt_path: Path, prompt: str) -> dict[str, A
             cmd = [
                 "codex", "exec",
                 "-m", str(config.get("codex_model") or "gpt-6.2-sol"),
-                "--full-auto",
+                "--approve-for-me",
                 "--output-schema", str(schema_path),
                 "-o", str(out_path),
                 prompt,
