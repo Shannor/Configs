@@ -47,6 +47,19 @@ class PrAutoFixTests(unittest.TestCase):
         self.assertEqual(mod.harness_check_cmd("oneTrickUI")[-2:], ["--scope", "ui"])
         self.assertIsNone(mod.harness_check_cmd("other-repo"))
 
+    def test_post_reply_uses_bitbucket_comment_flag(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        repo = mod.RepoInfo("webapp", Path("/tmp/webapp"), "bitbucket", "git@bitbucket.org:yeroinc/webapp.git")
+        pr = mod.PullRequest(repo, "392", "Test", "Shannor", "fix/392", "main", "abc", False)
+        thread = mod.ReviewThread("934179696", "934179696", "a.ts", 10, "reviewer", "fix this")
+        with patch.object(mod, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")) as mock_cmd:
+            self.assertTrue(mod.post_reply(pr, thread, "Fixed", resolve=False))
+        args = mock_cmd.call_args.args[0]
+        self.assertIn("--comment", args)
+        self.assertNotIn("--content", args)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -461,14 +461,15 @@ def run_repo_checks(wt_path: Path, repo_name: str = "") -> tuple[bool, str]:
     return True, "checks passed"
 
 
-def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) -> None:
+def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) -> bool:
     full_body = f"{body.strip()}\n\n{MARKER}"
     if pr.repo.platform == "github":
         parsed = parse_github_owner_repo(pr.repo.remote_url)
         if not parsed:
-            return
+            log(f"WARN: could not parse GitHub owner/repo for {pr.state_key}")
+            return False
         owner, name = parsed
-        run_cmd(
+        res = run_cmd(
             [
                 "gh", "api", f"repos/{owner}/{name}/pulls/{pr.pr_id}/comments/{thread.reply_target_id}/replies",
                 "-f", f"body={full_body}",
@@ -476,6 +477,9 @@ def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) 
             cwd=pr.repo.path,
             timeout=30,
         )
+        if res.returncode != 0:
+            log(f"WARN: failed posting GitHub reply on {pr.state_key} thread {thread.thread_id}: {(res.stderr or res.stdout).strip()[:240]}")
+            return False
         if resolve:
             mutation = """
             mutation($id: ID!) {
@@ -484,19 +488,25 @@ def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) 
               }
             }
             """
-            run_cmd(["gh", "api", "graphql", "-f", f"query={mutation}", "-f", f"id={thread.thread_id}"], cwd=pr.repo.path, timeout=30)
-        return
+            res_r = run_cmd(["gh", "api", "graphql", "-f", f"query={mutation}", "-f", f"id={thread.thread_id}"], cwd=pr.repo.path, timeout=30)
+            if res_r.returncode != 0:
+                log(f"WARN: failed resolving GitHub thread {thread.thread_id} on {pr.state_key}: {(res_r.stderr or res_r.stdout).strip()[:240]}")
+        return True
 
-    run_cmd(
+    res = run_cmd(
         [
             "bb", "pullrequest", "comment", "create",
             "--pullrequest", pr.pr_id,
             "--parent", thread.reply_target_id,
-            "--content", full_body,
+            "--comment", full_body,
         ],
         cwd=pr.repo.path,
         timeout=30,
     )
+    if res.returncode != 0:
+        log(f"WARN: failed posting Bitbucket reply on {pr.state_key} thread {thread.thread_id}: {(res.stderr or res.stdout).strip()[:240]}")
+        return False
+    return True
 
 
 def handle_pr(pr: PullRequest, threads: list[ReviewThread], config: dict[str, Any], state: dict[str, Any]) -> None:
@@ -551,11 +561,12 @@ def handle_pr(pr: PullRequest, threads: list[ReviewThread], config: dict[str, An
             summary = str(r.get("summary") or "").strip()
             if decision == "fixed" and pushed_sha:
                 reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
-                post_reply(pr, t, reply, resolve=True)
+                posted = post_reply(pr, t, reply, resolve=True)
             else:
                 reply = f"Leaving for human judgment: {summary or 'Requires manual review or verification.'}"
-                post_reply(pr, t, reply, resolve=False)
-            handled_ids.add(t.thread_id)
+                posted = post_reply(pr, t, reply, resolve=False)
+            if posted:
+                handled_ids.add(t.thread_id)
 
         entry["handled_threads"] = sorted(handled_ids)
         entry["fix_rounds"] = int(entry.get("fix_rounds") or 0) + 1
