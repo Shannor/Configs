@@ -461,6 +461,78 @@ def run_repo_checks(wt_path: Path, repo_name: str = "") -> tuple[bool, str]:
     return True, "checks passed"
 
 
+def bitbucket_auth_header() -> str | None:
+    if not CREDENTIALS_FILE.is_file():
+        return None
+    try:
+        creds = tomllib.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    bb = creds.get("bitbucket") if isinstance(creds, dict) else None
+    if not isinstance(bb, dict):
+        return None
+    email = str(bb.get("email") or "").strip()
+    api_token = str(bb.get("api_token") or "").strip()
+    if not (email and api_token):
+        return None
+    return "Basic " + base64.b64encode(f"{email}:{api_token}".encode()).decode()
+
+
+def parse_bitbucket_workspace_repo(remote_url: str) -> tuple[str, str] | None:
+    m = re.search(r"bitbucket\.org[:/]([^/]+)/([^/]+?)(?:\.git)?$", remote_url)
+    return (m[1], m[2]) if m else None
+
+
+def resolve_bitbucket_comment(pr: PullRequest, comment_id: str) -> bool:
+    auth = bitbucket_auth_header()
+    parsed = parse_bitbucket_workspace_repo(pr.repo.remote_url)
+    if not auth or not parsed:
+        return False
+    workspace, repo_slug = parsed
+    url = f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repo_slug}/pullrequests/{pr.pr_id}/comments/{comment_id}/resolve"
+    req = urllib.request.Request(url, data=b"{}", headers={"Authorization": auth, "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=20):
+            return True
+    except urllib.error.HTTPError as exc:
+        log(f"WARN: failed resolving Bitbucket thread {comment_id} on {pr.state_key}: HTTP {exc.code}")
+        return False
+    except OSError as exc:
+        log(f"WARN: failed resolving Bitbucket thread {comment_id} on {pr.state_key}: {exc}")
+        return False
+
+
+def post_summary_comment(
+    pr: PullRequest,
+    pushed_sha: str,
+    fixed_items: list[str],
+    human_items: list[str],
+) -> bool:
+    lines = ["**`pr-auto-fix` summary**"]
+    if pushed_sha:
+        lines.append(f"- **Commit pushed:** `{pushed_sha}` (verified via repo checks/harness)")
+    if fixed_items:
+        lines.append(f"- **Fixed & resolved ({len(fixed_items)}):**")
+        lines.extend(f"  - {item}" for item in fixed_items)
+    if human_items:
+        lines.append(f"- **Left for human judgment ({len(human_items)}):**")
+        lines.extend(f"  - {item}" for item in human_items)
+    body = "\n".join(lines) + f"\n\n{MARKER}"
+
+    if pr.repo.platform == "github":
+        res = run_cmd(["gh", "pr", "comment", pr.pr_id, "--body", body], cwd=pr.repo.path, timeout=30)
+    else:
+        res = run_cmd(
+            ["bb", "pullrequest", "comment", "create", "--pullrequest", pr.pr_id, "--comment", body],
+            cwd=pr.repo.path,
+            timeout=30,
+        )
+    if res.returncode != 0:
+        log(f"WARN: failed posting summary comment on {pr.state_key}: {(res.stderr or res.stdout).strip()[:240]}")
+        return False
+    return True
+
+
 def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) -> bool:
     full_body = f"{body.strip()}\n\n{MARKER}"
     if pr.repo.platform == "github":
@@ -506,6 +578,8 @@ def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) 
     if res.returncode != 0:
         log(f"WARN: failed posting Bitbucket reply on {pr.state_key} thread {thread.thread_id}: {(res.stderr or res.stdout).strip()[:240]}")
         return False
+    if resolve:
+        resolve_bitbucket_comment(pr, thread.thread_id)
     return True
 
 
@@ -555,18 +629,29 @@ def handle_pr(pr: PullRequest, threads: list[ReviewThread], config: dict[str, An
 
         entry = state.setdefault("prs", {}).setdefault(pr.state_key, {"handled_threads": [], "fix_rounds": 0})
         handled_ids = set(entry.get("handled_threads") or [])
+        fixed_items: list[str] = []
+        human_items: list[str] = []
         for t in threads:
             r = results_by_id.get(t.thread_id) or {"decision": "human_review", "summary": "No clear automated fix produced."}
             decision = str(r.get("decision") or "human_review")
             summary = str(r.get("summary") or "").strip()
+            loc = f"`{t.path}:{t.line}`" if t.line else f"`{t.path}`"
             if decision == "fixed" and pushed_sha:
                 reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
                 posted = post_reply(pr, t, reply, resolve=True)
+                if posted:
+                    fixed_items.append(f"{loc} — {summary}")
             else:
-                reply = f"Leaving for human judgment: {summary or 'Requires manual review or verification.'}"
+                reason = summary or "Requires manual review or verification."
+                reply = f"Leaving for human judgment: {reason}"
                 posted = post_reply(pr, t, reply, resolve=False)
+                if posted:
+                    human_items.append(f"{loc} — {reason}")
             if posted:
                 handled_ids.add(t.thread_id)
+
+        if fixed_items or human_items:
+            post_summary_comment(pr, pushed_sha, fixed_items, human_items)
 
         entry["handled_threads"] = sorted(handled_ids)
         entry["fix_rounds"] = int(entry.get("fix_rounds") or 0) + 1

@@ -54,11 +54,31 @@ class PrAutoFixTests(unittest.TestCase):
         repo = mod.RepoInfo("webapp", Path("/tmp/webapp"), "bitbucket", "git@bitbucket.org:yeroinc/webapp.git")
         pr = mod.PullRequest(repo, "392", "Test", "Shannor", "fix/392", "main", "abc", False)
         thread = mod.ReviewThread("934179696", "934179696", "a.ts", 10, "reviewer", "fix this")
-        with patch.object(mod, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")) as mock_cmd:
-            self.assertTrue(mod.post_reply(pr, thread, "Fixed", resolve=False))
+        with (
+            patch.object(mod, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")) as mock_cmd,
+            patch.object(mod, "resolve_bitbucket_comment") as mock_resolve,
+        ):
+            self.assertTrue(mod.post_reply(pr, thread, "Fixed", resolve=True))
         args = mock_cmd.call_args.args[0]
         self.assertIn("--comment", args)
         self.assertNotIn("--content", args)
+        mock_resolve.assert_called_once_with(pr, "934179696")
+
+    def test_post_summary_comment_posts_overview_summary(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        repo = mod.RepoInfo("webapp", Path("/tmp/webapp"), "bitbucket", "git@bitbucket.org:yeroinc/webapp.git")
+        pr = mod.PullRequest(repo, "392", "Test", "Shannor", "fix/392", "main", "abc", False)
+        with patch.object(mod, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")) as mock_cmd:
+            ok = mod.post_summary_comment(pr, "bcea66f6", ["`a.ts:10` — fixed"], ["`b.ts:20` — needs design call"])
+        self.assertTrue(ok)
+        args = mock_cmd.call_args.args[0]
+        self.assertIn("--comment", args)
+        body = args[args.index("--comment") + 1]
+        self.assertIn("bcea66f6", body)
+        self.assertIn("Fixed & resolved (1)", body)
+        self.assertIn("Left for human judgment (1)", body)
 
 
 if __name__ == "__main__":
