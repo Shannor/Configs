@@ -77,6 +77,13 @@ class FactoryTriageTests(unittest.TestCase):
         self.assertIn(("OT-202", "add", "handoff:agent-ready"), changes)
         self.assertNotIn(("OT-203", "add", "handoff:agent-ready"), changes)
 
+    def test_find_new_human_reviews_diffs_against_previous_snapshot(self) -> None:
+        previous = {"human_review": [{"id": "OT-172"}]}
+        current = [{"id": "OT-172"}, {"id": "OT-173"}, {"id": "OT-174"}]
+        new_items = ft.find_new_human_reviews(previous, current)
+        self.assertEqual([r["id"] for r in new_items], ["OT-173", "OT-174"])
+        self.assertEqual([r["id"] for r in ft.find_new_human_reviews(None, current)], ["OT-172", "OT-173", "OT-174"])
+
     def test_swiftbar_renders_factory_section(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             latest = Path(tmp) / "latest.json"

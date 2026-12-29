@@ -411,6 +411,13 @@ def main() -> int:
         color = None
         sfimage = "checkmark.circle"
 
+    factory_latest = load_factory_triage_latest()
+    human_count = int(((factory_latest or {}).get("counts") or {}).get("human_review") or 0)
+    if human_count > 0:
+        title = f"{title} · H:{human_count}"
+        if color is None:
+            color = "#9A4A00,#FFD60A"
+
     print(menu_item(title, color=color, sfimage=sfimage))
     print("---")
 

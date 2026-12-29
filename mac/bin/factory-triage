@@ -303,6 +303,33 @@ def apply_plan(plan: dict[str, Any], config: dict[str, Any]) -> list[str]:
     return errors
 
 
+def load_previous_latest() -> dict[str, Any] | None:
+    try:
+        data = json.loads(LATEST_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def find_new_human_reviews(previous: dict[str, Any] | None, current_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen = {
+        str(row.get("id"))
+        for row in ((previous or {}).get("human_review") or [])
+        if isinstance(row, dict) and row.get("id")
+    }
+    return [row for row in current_rows if row.get("id") and str(row["id"]) not in seen]
+
+
+def notify_macos(title: str, message: str) -> None:
+    escaped_title = title.replace("\\", "\\\\").replace('"', '\\"')
+    escaped_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+    script = f'display notification "{escaped_msg}" with title "{escaped_title}"'
+    try:
+        subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def write_latest(snapshot: dict[str, Any]) -> None:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = LATEST_FILE.with_suffix(".json.tmp")
@@ -393,7 +420,15 @@ def main(argv: list[str] | None = None) -> int:
             "errors": errors,
         }
         if not args.dry_run:
+            previous = load_previous_latest()
+            newly_flagged = find_new_human_reviews(previous, plan["human_review"])
             write_latest(snapshot)
+            if newly_flagged:
+                ids = ", ".join(row["id"] for row in newly_flagged[:4])
+                suffix = f" (+{len(newly_flagged) - 4} more)" if len(newly_flagged) > 4 else ""
+                notify_macos("Factory: Needs Review", f"{ids}{suffix}")
+                if not args.json:
+                    log(f"Notified macOS for new human-review ticket(s): {ids}{suffix}")
 
         if args.json:
             print(json.dumps(snapshot, indent=2))
