@@ -242,6 +242,66 @@ def record_stage(
     }
 
 
+UI_SOURCE_SUFFIXES = (".tsx", ".jsx", ".css", ".scss", ".html")
+UI_MEDIA_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".webm", ".mp4", ".mov")
+
+
+def _is_ui_source_file(relpath: str) -> bool:
+    p = relpath.lower()
+    name = os.path.basename(p)
+    if any(part in f"/{p}" for part in ("/__tests__/", "/tests/", "/mocks/", "/generated/", "/gen/")):
+        return False
+    if any(marker in name for marker in (".test.", ".spec.", ".stories.")):
+        return False
+    return name.endswith(UI_SOURCE_SUFFIXES)
+
+
+def _collect_browser_media_paths(entry: dict[str, Any] | None) -> list[str]:
+    if not isinstance(entry, dict):
+        return []
+    details = entry.get("details") or {}
+    candidates: list[str] = []
+    for key in ("screenshot", "video"):
+        val = details.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+    for key in ("screenshots", "videos", "media", "captures"):
+        vals = details.get(key)
+        if isinstance(vals, list):
+            candidates.extend(str(v).strip() for v in vals if isinstance(v, str) and v.strip())
+    checks = details.get("checks")
+    if isinstance(checks, list):
+        for chk in checks:
+            if not isinstance(chk, dict):
+                continue
+            for key in ("screenshot", "video"):
+                val = chk.get(key)
+                if isinstance(val, str) and val.strip():
+                    candidates.append(val.strip())
+    found: list[str] = []
+    for raw in dict.fromkeys(candidates):
+        p = Path(raw).expanduser()
+        if p.suffix.lower() in UI_MEDIA_SUFFIXES and p.is_file() and p.stat().st_size > 0:
+            found.append(str(p))
+    return found
+
+
+def check_ui_media_evidence(
+    repo: Path,
+    state: dict[str, Any],
+    current_fingerprint: str,
+) -> tuple[str, list[str], list[str]]:
+    """Deterministically verify screenshot/video evidence exists when UI files changed."""
+    ui_files = [f for f in git_changed_files(repo) if _is_ui_source_file(f)]
+    if not ui_files:
+        return "SKIP", [], []
+    browser_status, browser_entry = evaluate_stage(state, "browser", current_fingerprint)
+    if browser_status != "PASS":
+        return "FAIL", ui_files, []
+    media = _collect_browser_media_paths(browser_entry)
+    return ("PASS", ui_files, media) if media else ("FAIL", ui_files, [])
+
+
 def evaluate_stage(state: dict[str, Any], stage: str, current_fingerprint: str) -> tuple[str, dict[str, Any] | None]:
     entry = (state.get("stages") or {}).get(stage)
     if not isinstance(entry, dict):

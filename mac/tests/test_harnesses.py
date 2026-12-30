@@ -344,6 +344,35 @@ class OneTrickHarnessTests(unittest.TestCase):
             finally:
                 hc.STATE_ROOT = orig_state_root
 
+    def test_check_ui_media_evidence_requires_capture_for_ui_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "ui"
+            init_git_repo(repo, branch="feat/ot-206-tabs")
+            state: dict = {"stages": {}}
+            fp = hc.git_tree_fingerprint(repo)
+
+            # No UI files changed -> SKIP
+            with patch.object(hc, "git_changed_files", return_value=["README.md", "app/routes/home.test.tsx"]):
+                status, ui_files, media = hc.check_ui_media_evidence(repo, state, fp)
+            self.assertEqual((status, ui_files, media), ("SKIP", [], []))
+
+            # UI file changed, no screenshot/video recorded -> FAIL
+            hc.record_stage(state, "browser", True, fp, {"checks": [{"route": "/"}]})
+            with patch.object(hc, "git_changed_files", return_value=["app/routes/loadout.tsx"]):
+                status, ui_files, media = hc.check_ui_media_evidence(repo, state, fp)
+            self.assertEqual(status, "FAIL")
+            self.assertEqual(ui_files, ["app/routes/loadout.tsx"])
+            self.assertEqual(media, [])
+
+            # UI file changed + real non-empty screenshot exists -> PASS
+            shot = Path(tmp) / "mobile.png"
+            shot.write_bytes(b"\x89PNG\r\n\x1a\n")
+            hc.record_stage(state, "browser", True, fp, {"checks": [{"route": "/", "screenshot": str(shot)}]})
+            with patch.object(hc, "git_changed_files", return_value=["app/routes/loadout.tsx"]):
+                status, ui_files, media = hc.check_ui_media_evidence(repo, state, fp)
+            self.assertEqual(status, "PASS")
+            self.assertEqual(media, [str(shot)])
+
 
 if __name__ == "__main__":
     unittest.main()

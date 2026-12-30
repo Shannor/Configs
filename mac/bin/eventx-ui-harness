@@ -293,6 +293,15 @@ def evaluate_all_gates(repo: Path, state: dict[str, Any]) -> dict[str, Any]:
             "updated_at": entry.get("updated_at") if entry else None,
             "recorded_fingerprint": entry.get("fingerprint") if entry else None,
         }
+
+    media_status, ui_files, media_files = hc.check_ui_media_evidence(repo, state, fp)
+    if media_status == "FAIL":
+        all_ok = False
+    stages["ui_media"] = {
+        "status": media_status,
+        "ui_files": ui_files,
+        "media_files": media_files,
+    }
     return {
         "passed": all_ok,
         "repo": str(repo),
