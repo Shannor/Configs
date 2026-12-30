@@ -1447,7 +1447,12 @@ def post_github_review(
     nwo = nwo_res.stdout.strip()
 
     if inline_payload:
-        event = "APPROVE" if approve else "COMMENT"
+        if approve:
+            event = "APPROVE"
+        elif review.get("recommended_verdict") == "Request changes":
+            event = "REQUEST_CHANGES"
+        else:
+            event = "COMMENT"
         payload = {
             "commit_id": head_sha,
             "body": summary_body,
