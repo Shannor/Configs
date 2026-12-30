@@ -80,6 +80,7 @@ def delete_prefix(*, prefix: str, bucket: str = DEFAULT_BUCKET) -> list[str]:
             continue
         del_res = subprocess.run(
             ["wrangler", "r2", "object", "delete", f"{bucket}/{key}", "--remote"],
+            cwd=str(Path.home()),
             capture_output=True,
             text=True,
             timeout=60,
