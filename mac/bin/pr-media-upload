@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Upload PR verification media (screenshots, videos, diagrams) to Cloudflare R2."""
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import subprocess
+import sys
+from pathlib import Path
+
+DEFAULT_BUCKET = "pr-media"
+DEFAULT_BASE_URL = "https://media.gruntt.work"
+
+CONTENT_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+    ".mmd": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+def content_type_for(path: Path) -> str:
+    return CONTENT_TYPES.get(path.suffix.lower()) or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
+def upload_file(
+    file_path: Path,
+    *,
+    prefix: str,
+    bucket: str = DEFAULT_BUCKET,
+    base_url: str = DEFAULT_BASE_URL,
+) -> dict[str, str]:
+    clean_prefix = prefix.strip("/")
+    key = f"{clean_prefix}/{file_path.name}" if clean_prefix else file_path.name
+    ctype = content_type_for(file_path)
+    cmd = [
+        "wrangler", "r2", "object", "put",
+        f"{bucket}/{key}",
+        "--file", str(file_path),
+        "--content-type", ctype,
+        "--remote",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if res.returncode != 0:
+        raise RuntimeError(f"wrangler upload failed for {file_path}: {res.stderr.strip() or res.stdout.strip()}")
+    url = f"{base_url.rstrip('/')}/{key}"
+    is_image = ctype.startswith("image/")
+    markdown = f"![{file_path.name}]({url})" if is_image else f"[{file_path.name}]({url})"
+    return {"file": str(file_path), "key": key, "content_type": ctype, "url": url, "markdown": markdown}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Upload PR screenshots/videos/diagrams to Cloudflare R2.")
+    parser.add_argument("--prefix", required=True, help="Object key prefix, e.g. OneTrickUI/167")
+    parser.add_argument("--bucket", default=DEFAULT_BUCKET)
+    parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("files", nargs="+", type=Path)
+    args = parser.parse_args(argv)
+
+    results = []
+    for f in args.files:
+        if not f.is_file():
+            print(f"ERROR: file not found: {f}", file=sys.stderr)
+            return 1
+        results.append(upload_file(f, prefix=args.prefix, bucket=args.bucket, base_url=args.base_url))
+
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        for r in results:
+            print(r["markdown"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
