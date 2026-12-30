@@ -546,8 +546,46 @@ def parse_bitbucket_workspace_repo(remote_url: str) -> tuple[str, str] | None:
     return (m[1], m[2]) if m else None
 
 
+def bitbucket_bot_auth_header(config: dict[str, Any] | None = None) -> str | None:
+    cfg = config or {}
+    token = str(cfg.get("bitbucket_bot_token") or os.environ.get("BITBUCKET_BOT_TOKEN") or "").strip()
+    if token:
+        return f"Bearer {token}"
+    email = str(cfg.get("bitbucket_bot_email") or os.environ.get("BITBUCKET_BOT_EMAIL") or "").strip()
+    api_token = str(cfg.get("bitbucket_bot_api_token") or os.environ.get("BITBUCKET_BOT_API_TOKEN") or "").strip()
+    if email and api_token:
+        return "Basic " + base64.b64encode(f"{email}:{api_token}".encode()).decode()
+    return None
+
+
+def bitbucket_api_comment(pr: PullRequest, auth: str, body: str, parent_id: str | None = None) -> bool:
+    parsed = parse_bitbucket_workspace_repo(pr.repo.remote_url)
+    if not parsed:
+        return False
+    workspace, repo_slug = parsed
+    payload: dict[str, Any] = {"content": {"raw": body}}
+    if parent_id:
+        payload["parent"] = {"id": int(parent_id) if parent_id.isdigit() else parent_id}
+    url = f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repo_slug}/pullrequests/{pr.pr_id}/comments"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": auth, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30):
+            return True
+    except urllib.error.HTTPError as exc:
+        log(f"WARN: failed posting Bitbucket bot comment on {pr.state_key}: HTTP {exc.code}")
+        return False
+    except OSError as exc:
+        log(f"WARN: failed posting Bitbucket bot comment on {pr.state_key}: {exc}")
+        return False
+
+
 def resolve_bitbucket_comment(pr: PullRequest, comment_id: str) -> bool:
-    auth = bitbucket_auth_header()
+    auth = bitbucket_bot_auth_header() or bitbucket_auth_header()
     parsed = parse_bitbucket_workspace_repo(pr.repo.remote_url)
     if not auth or not parsed:
         return False
@@ -586,6 +624,9 @@ def post_summary_comment(
     if pr.repo.platform == "github":
         res = run_cmd(["gh", "pr", "comment", pr.pr_id, "--body", body], cwd=pr.repo.path, timeout=30, extra_env=gh_env)
     else:
+        bot_auth = bitbucket_bot_auth_header()
+        if bot_auth:
+            return bitbucket_api_comment(pr, bot_auth, body)
         res = run_cmd(
             ["bb", "pullrequest", "comment", "create", "--pullrequest", pr.pr_id, "--comment", body],
             cwd=pr.repo.path,
@@ -639,6 +680,14 @@ def post_reply(
             )
             if res_r.returncode != 0:
                 log(f"WARN: failed resolving GitHub thread {thread.thread_id} on {pr.state_key}: {(res_r.stderr or res_r.stdout).strip()[:240]}")
+        return True
+
+    bot_auth = bitbucket_bot_auth_header()
+    if bot_auth:
+        if not bitbucket_api_comment(pr, bot_auth, full_body, parent_id=thread.reply_target_id):
+            return False
+        if resolve:
+            resolve_bitbucket_comment(pr, thread.thread_id)
         return True
 
     res = run_cmd(

@@ -641,6 +641,52 @@ def bitbucket_auth_header(config: dict[str, Any]) -> str | None:
     return None
 
 
+def bitbucket_bot_auth_header(config: dict[str, Any] | None = None) -> str | None:
+    """Resolve dedicated Bitbucket bot REST credentials for posting reviews/comments."""
+    cfg = config or {}
+    token = str(cfg.get("bitbucket_bot_token") or os.environ.get("BITBUCKET_BOT_TOKEN") or "").strip()
+    if token:
+        return f"Bearer {token}"
+    email = str(cfg.get("bitbucket_bot_email") or os.environ.get("BITBUCKET_BOT_EMAIL") or "").strip()
+    api_token = str(cfg.get("bitbucket_bot_api_token") or os.environ.get("BITBUCKET_BOT_API_TOKEN") or "").strip()
+    if email and api_token:
+        encoded = base64.b64encode(f"{email}:{api_token}".encode()).decode()
+        return f"Basic {encoded}"
+    return None
+
+
+def parse_bitbucket_workspace_repo(remote_url: str) -> tuple[str, str] | None:
+    remote = re.search(r"bitbucket\.org[:/]([^/]+)/([^/]+?)(?:\.git)?$", remote_url)
+    return (remote[1], remote[2]) if remote else None
+
+
+def bitbucket_api_post(
+    pr: PullRequest,
+    auth_header: str,
+    endpoint_path: str,
+    payload: dict[str, Any],
+) -> tuple[bool, str]:
+    parsed = parse_bitbucket_workspace_repo(pr.repo.remote_url)
+    if not parsed:
+        return False, f"could not parse Bitbucket workspace/repo from {pr.repo.remote_url}"
+    workspace, repo_slug = parsed
+    url = f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repo_slug}{endpoint_path}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": auth_header, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45):
+            return True, ""
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace").strip()
+        return False, f"HTTP {exc.code}: {detail}"
+    except (urllib.error.URLError, OSError) as exc:
+        return False, str(exc)
+
+
 def fetch_bitbucket_commit_statuses(pr: PullRequest, auth_header: str) -> list[dict[str, Any]] | None:
     """Fetch paginated Bitbucket build statuses for the PR head commit."""
     remote = re.search(r"bitbucket\.org[:/]([^/]+)/([^/]+?)(?:\.git)?$", pr.repo.remote_url)
@@ -1520,9 +1566,11 @@ def post_bitbucket_review(
     *,
     handoff_note: str | None = None,
     approve: bool = False,
+    config: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
     posted_inline = 0
     fallback_notes: list[str] = []
+    bot_auth = bitbucket_bot_auth_header(config)
 
     for c in review.get("inline_comments") or []:
         path = c["path"]
@@ -1532,6 +1580,21 @@ def post_bitbucket_review(
         valid_lines = hunks.get(path, {}).get(side, set())
         if valid_lines and line not in valid_lines:
             fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
+            continue
+
+        if bot_auth:
+            inline_key = "from" if side == "LEFT" else "to"
+            ok, err = bitbucket_api_post(
+                pr,
+                bot_auth,
+                f"/pullrequests/{pr.pr_id}/comments",
+                {"content": {"raw": body}, "inline": {"path": path, inline_key: line}},
+            )
+            if ok:
+                posted_inline += 1
+            else:
+                log(f"WARN: Bitbucket bot inline comment failed on {path}:{line}: {err}")
+                fallback_notes.append(f"- **[{c['severity']}]** `{path}:{line}` — {c['body'].strip()}")
             continue
 
         line_flag = "--from" if side == "LEFT" else "--to"
@@ -1564,6 +1627,24 @@ def post_bitbucket_review(
     summary_body = format_summary_body(
         review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer, handoff_note=handoff_note
     )
+    if bot_auth:
+        ok, err = bitbucket_api_post(
+            pr,
+            bot_auth,
+            f"/pullrequests/{pr.pr_id}/comments",
+            {"content": {"raw": summary_body}},
+        )
+        if not ok:
+            raise RuntimeError(f"Bitbucket bot summary comment failed: {err}")
+        if approve:
+            app_ok, app_err = bitbucket_api_post(pr, bot_auth, f"/pullrequests/{pr.pr_id}/approve", {})
+            if not app_ok:
+                if "author" in app_err.lower() or "self" in app_err.lower() or "own pull request" in app_err.lower():
+                    log(f"WARN: Bitbucket rejected self-approval on {pr.state_key}; review comments were posted")
+                else:
+                    raise RuntimeError(f"Bitbucket bot approve failed: {app_err}")
+        return posted_inline, len(fallback_notes)
+
     sum_res = run_cmd(
         [
             "bb",
@@ -1628,7 +1709,25 @@ def post_github_approval(pr: PullRequest, body: str, gh_env: dict[str, str] | No
         raise RuntimeError(f"gh pr review comment failed: {comment.stderr.strip()}")
 
 
-def post_bitbucket_approval(pr: PullRequest, body: str) -> None:
+def post_bitbucket_approval(pr: PullRequest, body: str, config: dict[str, Any] | None = None) -> None:
+    bot_auth = bitbucket_bot_auth_header(config)
+    if bot_auth:
+        ok, err = bitbucket_api_post(
+            pr,
+            bot_auth,
+            f"/pullrequests/{pr.pr_id}/comments",
+            {"content": {"raw": body}},
+        )
+        if not ok:
+            raise RuntimeError(f"Bitbucket bot approval comment failed: {err}")
+        app_ok, app_err = bitbucket_api_post(pr, bot_auth, f"/pullrequests/{pr.pr_id}/approve", {})
+        if app_ok:
+            return
+        if "author" in app_err.lower() or "self" in app_err.lower() or "own pull request" in app_err.lower():
+            log(f"WARN: Bitbucket rejected self-approval on {pr.state_key}; Approved / LGTM comment was posted")
+            return
+        raise RuntimeError(f"Bitbucket bot approve failed: {app_err}")
+
     comment = run_cmd(
         [
             "bb",
@@ -1656,11 +1755,16 @@ def post_bitbucket_approval(pr: PullRequest, body: str) -> None:
     raise RuntimeError(f"bb pullrequest approve failed: {approve.stderr.strip()}")
 
 
-def post_clean_approval(pr: PullRequest, body: str, gh_env: dict[str, str] | None = None) -> None:
+def post_clean_approval(
+    pr: PullRequest,
+    body: str,
+    gh_env: dict[str, str] | None = None,
+    config: dict[str, Any] | None = None,
+) -> None:
     if pr.repo.platform == "github":
         post_github_approval(pr, body, gh_env=gh_env)
     else:
-        post_bitbucket_approval(pr, body)
+        post_bitbucket_approval(pr, body, config=config)
 
 
 VERDICT_RANK = {"Approve": 0, "Approve with comments": 1, "Comment only": 2, "Request changes": 3}
@@ -1893,7 +1997,10 @@ def review_single_pr(
         save_state(state)
         if should_approve and not has_inline_comments:
             post_clean_approval(
-                pr, format_approval_body(review.get("overview") or "", focus, effective_reviewer), gh_env=gh_env
+                pr,
+                format_approval_body(review.get("overview") or "", focus, effective_reviewer),
+                gh_env=gh_env,
+                config=config,
             )
             entry.update(status="reviewed", inline_count=0, folded_count=0)
             save_state(state)
@@ -1914,6 +2021,8 @@ def review_single_pr(
             )
         else:
             bb_kwargs: dict[str, Any] = {}
+            if bitbucket_bot_auth_header(config):
+                bb_kwargs["config"] = config
             if handoff_note is not None:
                 bb_kwargs["handoff_note"] = handoff_note
             if should_approve:

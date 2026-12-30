@@ -50,6 +50,7 @@ class AutoReviewTests(unittest.TestCase):
         self.enterContext(patch.object(auto_review, "fetch_linked_ticket_context", return_value="Ticket context"))
         self.run_agy_review = auto_review.run_agy_review
         self.post_github_review = auto_review.post_github_review
+        self.post_bitbucket_review = auto_review.post_bitbucket_review
         self.model = self.enterContext(patch.object(auto_review, "run_agy_review", return_value=CLEAN_REVIEW))
         self.codex = self.enterContext(patch.object(auto_review, "run_codex_review", return_value=CLEAN_REVIEW))
         self.github = self.enterContext(patch.object(auto_review, "post_github_review", return_value=(0, 0)))
@@ -246,6 +247,64 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(self.run_review(targeted=True), 0)
         self.assertEqual(self.model.call_count, 2)
         self.github.assert_called_once()
+
+    def test_bitbucket_bot_auth_header_and_rest_posting(self) -> None:
+        self.assertIsNone(auto_review.bitbucket_bot_auth_header({}))
+        self.assertEqual(
+            auto_review.bitbucket_bot_auth_header({"bitbucket_bot_token": "tok123"}),
+            "Bearer tok123",
+        )
+        basic = auto_review.bitbucket_bot_auth_header({
+            "bitbucket_bot_email": "bot@example.com",
+            "bitbucket_bot_api_token": "secret",
+        })
+        self.assertTrue(basic and basic.startswith("Basic "))
+
+        pr = auto_review.PullRequest(
+            repo=auto_review.RepoInfo("backend", self.pr.repo.path, "bitbucket", "git@bitbucket.org:team/backend.git"),
+            pr_id="99",
+            title="Test PR",
+            body="",
+            author="dev",
+            author_login="dev",
+            source_branch="feat",
+            dest_branch="master",
+            head_sha="abc123",
+            is_draft=False,
+            updated_at="",
+            url="",
+        )
+        review = {
+            "overview": "Looks good overall.",
+            "recommended_verdict": "Approve with comments",
+            "inline_comments": [{"path": "a.go", "line": 10, "side": "RIGHT", "severity": "Suggestion", "body": "Rename var."}],
+        }
+        calls: list[tuple[str, str, dict]] = []
+
+        def fake_post(_pr, auth, path, payload):
+            calls.append((auth, path, payload))
+            return True, ""
+
+        with (
+            patch.object(auto_review, "bitbucket_api_post", side_effect=fake_post),
+            patch.object(auto_review, "run_cmd") as run_mock,
+        ):
+            posted, folded = self.post_bitbucket_review(
+                pr,
+                review,
+                {},
+                "Correctness and safety",
+                "ensemble",
+                config={"bitbucket_bot_token": "bot-tok"},
+            )
+
+        self.assertEqual((posted, folded), (1, 0))
+        run_mock.assert_not_called()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], "Bearer bot-tok")
+        self.assertEqual(calls[0][1], "/pullrequests/99/comments")
+        self.assertEqual(calls[0][2]["inline"], {"path": "a.go", "to": 10})
+        self.assertEqual(calls[1][1], "/pullrequests/99/comments")
 
     def test_legacy_reviewed_pr_continues_at_next_pass_on_bitbucket(self) -> None:
         self.pr = dataclasses.replace(self.pr, repo=dataclasses.replace(self.pr.repo, platform="bitbucket"))
