@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Read-only EventX (Jira EX-*) bug research & triage loop."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+CONFIG_FILE = Path.home() / ".config" / "eventx-bug-triage" / "config.json"
+STATE_DIR = Path.home() / ".local" / "state" / "eventx-bug-triage"
+STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = STATE_DIR / "run.lock"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "project": "EX",
+    "jira_bin": "/opt/homebrew/bin/jira",
+    "statuses": ["To Do", "Backlog"],
+    "backend_dir": str(Path.home() / "Documents" / "projects" / "backend"),
+    "webapp_dir": str(Path.home() / "Documents" / "projects" / "webapp"),
+    "codex_model": "gpt-6.2-sol",
+    "timeout_seconds": 300,
+    "max_per_run": 1,
+    "labels": {
+        "agent_ready": "agent-ready",
+        "needs_human_review": "needs-human-review",
+        "needs_more_detail": "needs-more-detail",
+    },
+}
+
+RESULT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "decision",
+        "business_implication",
+        "complexity",
+        "repo",
+        "root_cause",
+        "proposed_fix",
+        "target_files",
+        "verification",
+        "risks",
+        "reason",
+    ],
+    "properties": {
+        "decision": {"type": "string", "enum": ["agent_ready", "needs_human_review", "needs_more_detail"]},
+        "business_implication": {"type": "boolean"},
+        "complexity": {"type": "string", "enum": ["small", "medium", "large"]},
+        "repo": {"type": "string", "enum": ["backend", "webapp", "both", "unknown"]},
+        "root_cause": {"type": "string"},
+        "proposed_fix": {"type": "string"},
+        "target_files": {"type": "array", "items": {"type": "string"}},
+        "verification": {"type": "string"},
+        "risks": {"type": "array", "items": {"type": "string"}},
+        "reason": {"type": "string"},
+    },
+}
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def load_config() -> dict[str, Any]:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_FILE.is_file():
+        user = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        for k, v in user.items():
+            if k == "labels" and isinstance(v, dict):
+                cfg["labels"].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def load_state() -> dict[str, Any]:
+    if STATE_FILE.is_file():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("triaged", {})
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"triaged": {}}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def run_cmd(args: list[str], cwd: Path | None = None, timeout: int = 60, stdin_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{env.get('PATH', '')}"
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        input=stdin_text,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL if stdin_text is None else None,
+        env=env,
+    )
+
+
+def fetch_candidate_bugs(config: dict[str, Any], limit: int = 25) -> list[dict[str, Any]]:
+    jira_bin = config["jira_bin"]
+    project = config["project"]
+    triage_labels = set(config["labels"].values())
+    results: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for status in config["statuses"]:
+        res = run_cmd([
+            jira_bin, "issue", "list",
+            "-p", project,
+            "-t", "Bug",
+            "-s", status,
+            "--plain",
+            "--no-headers",
+            "--columns", "KEY,SUMMARY,LABELS",
+            "--paginate", str(limit),
+        ])
+        if res.returncode != 0:
+            log(f"WARN: jira issue list failed for status '{status}': {res.stderr.strip()}")
+            continue
+        for line in res.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            key = parts[0].strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            summary = parts[1].strip()
+            raw_labels = parts[2].strip() if len(parts) >= 3 else ""
+            labels = {lbl.strip() for lbl in raw_labels.split(",") if lbl.strip()}
+            if labels & triage_labels:
+                continue
+            results.append({"key": key, "summary": summary, "labels": sorted(labels), "status": status})
+    return results
+
+
+def fetch_issue_detail(config: dict[str, Any], key: str) -> str:
+    res = run_cmd([config["jira_bin"], "issue", "view", key, "--plain"])
+    if res.returncode != 0:
+        raise RuntimeError(f"jira issue view {key} failed: {res.stderr.strip() or res.stdout.strip()}")
+    return res.stdout
+
+
+def enforce_decision_guardrails(result: dict[str, Any]) -> dict[str, Any]:
+    out = dict(result)
+    if out.get("decision") == "agent_ready":
+        if out.get("business_implication"):
+            out["decision"] = "needs_human_review"
+            out["reason"] = f"Guardrail override (business implication): {out.get('reason', '')}".strip()
+        elif out.get("complexity") == "large":
+            out["decision"] = "needs_human_review"
+            out["reason"] = f"Guardrail override (large complexity): {out.get('reason', '')}".strip()
+        elif not out.get("target_files"):
+            out["decision"] = "needs_more_detail"
+            out["reason"] = f"Guardrail override (no target files identified): {out.get('reason', '')}".strip()
+    return out
+
+
+def format_jira_comment(result: dict[str, Any]) -> str:
+    decision = result["decision"]
+    label_map = {
+        "agent_ready": "Agent Ready (small, isolated, no business implication)",
+        "needs_human_review": "Needs Human Review",
+        "needs_more_detail": "Needs More Detail",
+    }
+    lines = [
+        f"Automated bug research ({label_map.get(decision, decision)}):",
+        "",
+        f"- Repo: {result.get('repo', 'unknown')}",
+        f"- Complexity: {result.get('complexity', 'unknown')}",
+        f"- Business implication: {'Yes' if result.get('business_implication') else 'No'}",
+        f"- Reason: {result.get('reason', '')}",
+        "",
+        f"Root cause: {result.get('root_cause', '')}",
+        f"Proposed fix: {result.get('proposed_fix', '')}",
+    ]
+    targets = result.get("target_files") or []
+    if targets:
+        lines.append("Target files:")
+        lines.extend(f"- {t}" for t in targets)
+    if result.get("verification"):
+        lines.extend(["", f"Verification: {result['verification']}"])
+    risks = result.get("risks") or []
+    if risks:
+        lines.extend(["", "Risks / notes:"])
+        lines.extend(f"- {r}" for r in risks)
+    return "\n".join(lines)
+
+
+def build_research_prompt(issue_key: str, issue_text: str, config: dict[str, Any]) -> str:
+    return (
+        f"You are performing a READ-ONLY bug research and triage pass for EventX Jira ticket {issue_key}.\n"
+        f"Backend repo: {config['backend_dir']}\n"
+        f"Webapp repo: {config['webapp_dir']}\n\n"
+        "Inspect the relevant source files in read-only mode to determine:\n"
+        "1. Root cause and exact target files.\n"
+        "2. Whether the fix is small, isolated, and safe for an automated coding agent to ship in <=3 review rotations.\n"
+        "3. Whether there is ANY business implication (billing/credits, auth/permissions, data loss/schema migration, "
+        "external vendor contract, product choice, or ambiguous expected behavior).\n"
+        "4. Proposed minimal fix and concrete verification command.\n\n"
+        "Classification rules:\n"
+        "- `agent_ready`: clear root cause, small/medium isolated fix, NO business implication, clear verification.\n"
+        "- `needs_human_review`: business/product/billing/auth/migration implication, large change, or unclear trade-off.\n"
+        "- `needs_more_detail`: missing repro steps, logs, or cannot locate cause.\n\n"
+        "Return ONLY JSON matching the requested schema.\n\n"
+        "## Jira Ticket\n\n"
+        f"{issue_text[:12000]}"
+    )
+
+
+def run_research(config: dict[str, Any], issue_key: str, issue_text: str) -> dict[str, Any]:
+    backend_dir = Path(config["backend_dir"]).expanduser()
+    cwd = backend_dir if backend_dir.is_dir() else Path.cwd()
+    prompt = build_research_prompt(issue_key, issue_text, config)
+    with tempfile.TemporaryDirectory() as tmp:
+        schema_path = Path(tmp) / "schema.json"
+        out_path = Path(tmp) / "result.json"
+        schema_path.write_text(json.dumps(RESULT_SCHEMA), encoding="utf-8")
+        cmd = [
+            "codex", "exec",
+            "--sandbox", "read-only",
+            "--ephemeral",
+            "-m", str(config.get("codex_model") or "gpt-6.2-sol"),
+            "--output-schema", str(schema_path),
+            "-o", str(out_path),
+            prompt,
+        ]
+        res = run_cmd(cmd, cwd=cwd, timeout=int(config.get("timeout_seconds") or 300))
+        if res.returncode != 0:
+            raise RuntimeError(f"codex research exited {res.returncode}: {(res.stderr or res.stdout)[-400:]}")
+        raw = out_path.read_text(encoding="utf-8") if out_path.is_file() else res.stdout
+        return enforce_decision_guardrails(json.loads(raw))
+
+
+def apply_to_jira(config: dict[str, Any], key: str, result: dict[str, Any]) -> None:
+    jira_bin = config["jira_bin"]
+    label = config["labels"][result["decision"]]
+    comment = format_jira_comment(result)
+    c_res = run_cmd([jira_bin, "issue", "comment", "add", key, "-b", comment, "--no-input"])
+    if c_res.returncode != 0:
+        raise RuntimeError(f"jira comment failed for {key}: {c_res.stderr.strip() or c_res.stdout.strip()}")
+    l_res = run_cmd([jira_bin, "issue", "edit", key, "-l", label, "--no-input"])
+    if l_res.returncode != 0:
+        raise RuntimeError(f"jira label failed for {key}: {l_res.stderr.strip() or l_res.stdout.strip()}")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Read-only EventX (Jira EX-*) bug research & triage loop.")
+    parser.add_argument("--ticket", help="Research a specific EX-* ticket.")
+    parser.add_argument("--limit", type=int, help="Max tickets to process in this run.")
+    parser.add_argument("--apply", action="store_true", help="Write comment & label back to Jira (default is dry-run).")
+    parser.add_argument("--force", action="store_true", help="Re-triage even if already recorded in state.json.")
+    parser.add_argument("--json", action="store_true", help="Output JSON report.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    config = load_config()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    limit = int(args.limit if args.limit is not None else config.get("max_per_run", 1))
+
+    lock_fp = LOCK_FILE.open("w", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not args.json:
+                log("Another eventx-bug-triage run is already in progress; skipping.")
+            return 0
+
+        state = load_state()
+        if args.ticket:
+            candidates = [{"key": args.ticket.upper(), "summary": "", "labels": [], "status": ""}]
+        else:
+            candidates = fetch_candidate_bugs(config)
+            if not args.force:
+                candidates = [c for c in candidates if c["key"] not in state["triaged"]]
+
+        selected = candidates[:max(limit, 0)]
+        reports: list[dict[str, Any]] = []
+        for item in selected:
+            key = item["key"]
+            if not args.json:
+                log(f"Researching {key} ({'apply' if args.apply else 'dry-run'})...")
+            detail = fetch_issue_detail(config, key)
+            result = run_research(config, key, detail)
+            if args.apply:
+                apply_to_jira(config, key, result)
+                state["triaged"][key] = {
+                    "decision": result["decision"],
+                    "triaged_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                    "reason": result.get("reason", ""),
+                }
+                save_state(state)
+            reports.append({"key": key, "applied": args.apply, **result})
+            if not args.json:
+                log(
+                    f"  {key} -> {result['decision']} "
+                    f"(repo={result['repo']}, complexity={result['complexity']}, "
+                    f"business_implication={result['business_implication']}): {result['reason']}"
+                )
+
+        if args.json:
+            print(json.dumps({"count": len(reports), "reports": reports}, indent=2))
+        elif not reports:
+            log("No untriaged EventX bugs found.")
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fp.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
