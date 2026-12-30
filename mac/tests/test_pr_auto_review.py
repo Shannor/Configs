@@ -298,6 +298,45 @@ class AutoReviewTests(unittest.TestCase):
         with patch.object(auto_review.urllib.request, "urlopen", side_effect=make_opener(p_ok, [{"status": "success"}])):
             self.assertEqual(auto_review.check_circleci_ci(pr, cfg), (True, "ci-passed"))
 
+    def test_fetch_circleci_failure_details_returns_failed_jobs_and_urls(self) -> None:
+        pr = auto_review.PullRequest(
+            repo=auto_review.RepoInfo("backend", self.pr.repo.path, "bitbucket", "git@bitbucket.org:yeroinc/backend.git"),
+            pr_id="591",
+            title="Test",
+            body="",
+            author="dev",
+            author_login="dev",
+            source_branch="EX-672",
+            dest_branch="master",
+            head_sha="f235962097",
+            is_draft=False,
+            updated_at="",
+            url="",
+        )
+        cfg = {**self.config, "circleci_token": "cc-tok"}
+
+        def fake_get(url: str, _token: str) -> dict:
+            if "/pipeline?" in url:
+                return {"items": [{"id": "pid-9", "number": 2250, "vcs": {"revision": "f235962097abc"}}]}
+            if url.endswith("/workflow"):
+                return {"items": [{"id": "wf-1", "name": "build-and-test", "status": "failed"}]}
+            if url.endswith("/job"):
+                return {
+                    "items": [
+                        {"name": "build", "status": "success", "job_number": 100},
+                        {"name": "test", "status": "failed", "job_number": 101},
+                    ]
+                }
+            return {}
+
+        with patch.object(auto_review, "_circleci_get", side_effect=fake_get):
+            failures = auto_review.fetch_circleci_failure_details(pr, cfg)
+
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["name"], "test")
+        self.assertEqual(failures[0]["status"], "failed")
+        self.assertIn("/workflows/wf-1/jobs/101", failures[0]["web_url"])
+
     def test_check_bitbucket_ci_waits_when_ci_config_exists_and_no_statuses_yet(self) -> None:
         ci_file = self.pr.repo.path / ".circleci" / "config.yml"
         ci_file.parent.mkdir(parents=True, exist_ok=True)

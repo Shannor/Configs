@@ -793,6 +793,75 @@ def check_bitbucket_pipelines(pr: PullRequest) -> tuple[bool, str] | None:
     return True, "ci-passed"
 
 
+CIRCLECI_FAIL_STATUSES = {"failed", "failing", "error", "unauthorized", "canceled"}
+
+
+def _circleci_get(url: str, token: str) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"Circle-Token": token})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8") or "{}")
+        return data if isinstance(data, dict) else {}
+
+
+def fetch_circleci_failure_details(pr: PullRequest, config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return failed CircleCI jobs (workflow, job name, status, web_url) for a Bitbucket PR head SHA."""
+    token = resolve_secret_value(config.get("circleci_token") or os.environ.get("CIRCLECI_TOKEN") or "")
+    parsed = parse_bitbucket_workspace_repo(pr.repo.remote_url)
+    if not token or not parsed or not pr.head_sha:
+        return []
+    workspace, repo_slug = parsed
+    branch_q = f"?branch={urllib.parse.quote(pr.source_branch, safe='')}" if pr.source_branch else ""
+    try:
+        page = _circleci_get(f"https://circleci.com/api/v2/project/bitbucket/{workspace}/{repo_slug}/pipeline{branch_q}", token)
+    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        return []
+    matching = [
+        p for p in (page.get("items") or [])
+        if isinstance(p, dict) and _sha_matches(str((p.get("vcs") or {}).get("revision") or ""), pr.head_sha)
+    ]
+    if not matching:
+        return []
+    pid = str(matching[0].get("id") or "").strip()
+    if not pid:
+        return []
+    try:
+        wf_page = _circleci_get(f"https://circleci.com/api/v2/pipeline/{pid}/workflow", token)
+    except (urllib.error.URLError, json.JSONDecodeError, OSError):
+        return []
+
+    failures: list[dict[str, Any]] = []
+    for wf in (wf_page.get("items") or []):
+        if not isinstance(wf, dict):
+            continue
+        wf_status = str(wf.get("status") or "").lower()
+        if wf_status not in CIRCLECI_FAIL_STATUSES:
+            continue
+        wf_id = str(wf.get("id") or "").strip()
+        wf_name = str(wf.get("name") or "workflow")
+        if not wf_id:
+            continue
+        try:
+            job_page = _circleci_get(f"https://circleci.com/api/v2/workflow/{wf_id}/job", token)
+        except (urllib.error.URLError, json.JSONDecodeError, OSError):
+            failures.append({"workflow": wf_name, "name": wf_name, "status": wf_status, "job_number": None, "web_url": ""})
+            continue
+        for job in (job_page.get("items") or []):
+            if not isinstance(job, dict):
+                continue
+            j_status = str(job.get("status") or "").lower()
+            if j_status in CIRCLECI_FAIL_STATUSES:
+                j_num = job.get("job_number")
+                web_url = f"https://app.circleci.com/pipelines/bitbucket/{workspace}/{repo_slug}/{matching[0].get('number')}/workflows/{wf_id}/jobs/{j_num}" if j_num else ""
+                failures.append({
+                    "workflow": wf_name,
+                    "name": str(job.get("name") or "job"),
+                    "status": j_status,
+                    "job_number": j_num,
+                    "web_url": web_url,
+                })
+    return failures
+
+
 def check_circleci_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, str] | None:
     """Verify Bitbucket PR CI directly via CircleCI v2 API pipelines & workflows."""
     token = resolve_secret_value(config.get("circleci_token") or os.environ.get("CIRCLECI_TOKEN") or "")
@@ -842,7 +911,11 @@ def check_circleci_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, st
     if not workflows:
         return False, "ci-pending"
     statuses = {str(w.get("status") or "").lower() for w in workflows}
-    if statuses & {"failed", "failing", "error", "unauthorized", "canceled"}:
+    if statuses & CIRCLECI_FAIL_STATUSES:
+        failed_jobs = fetch_circleci_failure_details(pr, config)
+        if failed_jobs:
+            summary = ", ".join(f"{j['name']} ({j['status']})" for j in failed_jobs[:5])
+            log(f"CircleCI failed on {pr.state_key}: {summary}")
         return False, "ci-failed"
     if statuses & {"running", "on_hold", "not_run", "queued"}:
         return False, "ci-pending"
@@ -2418,7 +2491,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--dry-run", action="store_true", help="List PRs that would be reviewed without running a model.")
     parser.add_argument("--list", action="store_true", help="Show the next review focus or skip reason for every open PR.")
-    parser.add_argument("--json", action="store_true", help="Output --list results as JSON.")
+    parser.add_argument("--ci-failures", action="store_true", help="Show failed CircleCI jobs/URLs for one PR (requires --repo and --pr).")
+    parser.add_argument("--json", action="store_true", help="Output --list or --ci-failures results as JSON.")
     parser.add_argument("--seed", action="store_true", help="Mark all currently-open PRs as seen without reviewing.")
     parser.add_argument("--repo", help="Target repository directory name (requires --pr).")
     parser.add_argument("--pr", help="Target PR ID/number for the next available pass (requires --repo).")
@@ -2427,8 +2501,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--compare-output", type=Path, help="Compare both reviewers without posting and save a JSON report.")
     parser.add_argument("--head", help="Expected full PR head SHA for a comparison.")
     args = parser.parse_args()
-    if (args.reviewer or args.compare_output) and not (args.repo and args.pr):
-        parser.error("--reviewer and comparisons require both --repo and --pr.")
+    if (args.reviewer or args.compare_output or args.ci_failures) and not (args.repo and args.pr):
+        parser.error("--reviewer, --ci-failures, and comparisons require both --repo and --pr.")
     if args.compare_output and (args.dry_run or args.list or args.seed or args.reviewer):
         parser.error("--compare-output runs both reviewers and cannot be combined with other modes.")
     if args.head and not args.compare_output:
@@ -2511,10 +2585,41 @@ def main() -> int:
         except Exception as exc:
             log(f"ERROR comparing {candidates[0].state_key}: {exc}")
             return 1
-    if args.json and not args.list:
-        parser.error("--json requires --list.")
-    if args.list:
+    if args.ci_failures:
         global _LOG_TO_STDERR
+        _LOG_TO_STDERR = args.json
+        candidates: list[PullRequest] = []
+        for repo in project_repos(config):
+            if repo.name != args.repo:
+                continue
+            candidates.extend(p for p in list_open_prs(repo) if p.pr_id == args.pr)
+        if len(candidates) != 1:
+            log(f"ERROR: expected one open PR #{args.pr} in {args.repo}, found {len(candidates)}.")
+            return 1
+        pr = candidates[0]
+        if pr.repo.platform == "bitbucket":
+            failures = fetch_circleci_failure_details(pr, config)
+        else:
+            res = run_cmd(["gh", "pr", "checks", pr.pr_id, "--json", "name,state,link"], cwd=pr.repo.path, timeout=30)
+            checks = json.loads(res.stdout) if res.returncode == 0 and res.stdout.strip().startswith("[") else []
+            failures = [
+                {"workflow": "github", "name": c.get("name"), "status": str(c.get("state") or "").lower(), "job_number": None, "web_url": c.get("link") or ""}
+                for c in checks
+                if str(c.get("state") or "").upper() in {"FAILURE", "ERROR", "CANCELLED"}
+            ]
+        if args.json:
+            print(json.dumps({"pr": pr.state_key, "head_sha": pr.head_sha, "failures": failures}, indent=2))
+        elif not failures:
+            print(f"No failed CI jobs found for {pr.state_key} ({pr.head_sha[:10]}).")
+        else:
+            print(f"Failed CI jobs for {pr.state_key} ({pr.head_sha[:10]}):")
+            for j in failures:
+                url_part = f"  {j['web_url']}" if j.get("web_url") else ""
+                print(f"  - [{j['status']}] {j['workflow']} / {j['name']}{url_part}")
+        return 0
+    if args.json and not args.list:
+        parser.error("--json requires --list or --ci-failures.")
+    if args.list:
         _LOG_TO_STDERR = args.json
         return cmd_list(config, load_state(), as_json=args.json)
     if args.dry_run:
