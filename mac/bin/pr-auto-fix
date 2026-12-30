@@ -546,13 +546,42 @@ def parse_bitbucket_workspace_repo(remote_url: str) -> tuple[str, str] | None:
     return (m[1], m[2]) if m else None
 
 
+_OP_SECRET_CACHE: dict[str, str] = {}
+
+
+def resolve_secret_value(raw: str) -> str:
+    val = str(raw or "").strip()
+    if not val.startswith("op://"):
+        return val
+    if val in _OP_SECRET_CACHE:
+        return _OP_SECRET_CACHE[val]
+    try:
+        res = subprocess.run(["op", "read", val], capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"WARN: failed reading 1Password reference {val}: {exc}")
+        return ""
+    if res.returncode != 0:
+        log(f"WARN: op read failed for {val}: {res.stderr.strip()}")
+        return ""
+    resolved = res.stdout.strip()
+    _OP_SECRET_CACHE[val] = resolved
+    return resolved
+
+
 def bitbucket_bot_auth_header(config: dict[str, Any] | None = None) -> str | None:
     cfg = config or {}
-    token = str(cfg.get("bitbucket_bot_token") or os.environ.get("BITBUCKET_BOT_TOKEN") or "").strip()
+    if not cfg and USER_CONFIG_FILE.is_file():
+        try:
+            cfg = json.loads(USER_CONFIG_FILE.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            cfg = {}
+    token = resolve_secret_value(cfg.get("bitbucket_bot_token") or os.environ.get("BITBUCKET_BOT_TOKEN") or "")
     if token:
         return f"Bearer {token}"
-    email = str(cfg.get("bitbucket_bot_email") or os.environ.get("BITBUCKET_BOT_EMAIL") or "").strip()
-    api_token = str(cfg.get("bitbucket_bot_api_token") or os.environ.get("BITBUCKET_BOT_API_TOKEN") or "").strip()
+    email = resolve_secret_value(cfg.get("bitbucket_bot_email") or os.environ.get("BITBUCKET_BOT_EMAIL") or "")
+    api_token = resolve_secret_value(
+        cfg.get("bitbucket_bot_api_token") or os.environ.get("BITBUCKET_BOT_API_TOKEN") or ""
+    )
     if email and api_token:
         return "Basic " + base64.b64encode(f"{email}:{api_token}".encode()).decode()
     return None
