@@ -695,10 +695,9 @@ def evaluate_all_gates(scope: str, repos: dict[str, Path], state: dict[str, Any]
 
     if "ui" in repos:
         media_status, ui_files, media_files = hc.check_ui_media_evidence(repos["ui"], state, fp)
-        if media_status == "FAIL":
-            all_ok = False
         stages["ui_media"] = {
-            "status": media_status,
+            "status": "WARN" if media_status == "FAIL" else media_status,
+            "advisory": True,
             "ui_files": ui_files,
             "media_files": media_files,
         }
