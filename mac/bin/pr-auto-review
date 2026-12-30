@@ -1176,6 +1176,7 @@ def build_review_prompt(
    - `~/.agents/skills/react-typescript-review/SKILL.md` when `.ts`/`.tsx` files changed
 4. Spend most of the review on this pass's focus. On every pass scan the changed entry points and risky paths for clear blockers, including regressions, authorization failures, data loss, and broken contracts. Only raise out-of-focus findings when they are blocking.
 5. Check the linked and in-play tickets before flagging missing logic or partial wiring. For work assigned to another ticket, verify that this PR leaves a safe intermediate state and compatible contracts.
+   - If the diff includes visible frontend changes (`.tsx`, `.jsx`, `.css`, `.scss`, `.html`) and neither the PR description nor existing comments attach screenshot(s)/image(s) or a short video recording, note it as a non-blocking `Suggestion` in the overview (avoiding duplicate asks across passes).
 6. Verify open blocking findings against this head and mention any that persist in the overview. Avoid duplicate inline comments. Use the full PR diff only as needed to validate new comment anchors (`RIGHT` = exact 1-indexed line on `HEAD`, `LEFT` = deleted line on `{base_sha}`).
 7. Classify findings into 3 tiers:
    - `Blocking`: concrete bugs, regressions, security/authorization issues, data loss, or broken contracts. Only `Blocking` findings (or {SUGGESTION_BLOCK_THRESHOLD}+ `Suggestion` findings) block approval.
