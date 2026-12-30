@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Automated pickup runner for readiness-gated YouTrack tickets (handoff:agent-ready)."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+CONFIG_FILE = Path.home() / ".config" / "factory-pickup" / "config.json"
+TRIAGE_LATEST_FILE = Path.home() / ".local" / "state" / "factory-triage" / "latest.json"
+STATE_DIR = Path.home() / ".local" / "state" / "factory-pickup"
+STATE_FILE = STATE_DIR / "state.json"
+LOCK_FILE = STATE_DIR / "run.lock"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "youtrack_bin": "/opt/homebrew/bin/youtrack",
+    "wt_bin": "/opt/homebrew/bin/wt",
+    "triage_bin": str(Path.home() / ".local" / "bin" / "factory-triage"),
+    "max_active_tickets": 2,
+    "allow_subsystems": ["Backend", "UI"],
+    "repo_map": {
+        "Backend": str(Path.home() / "Documents" / "projects" / "oneTrick"),
+        "UI": str(Path.home() / "WebStormProjects" / "oneTrickUI"),
+    },
+    "agent": "codex",
+    "codex_model": "gpt-6.2-sol",
+    "timeout_seconds": 1800,
+    "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
+    "bot_git_name": "1-trick-ticket-bot[bot]",
+    "bot_git_email": "6127270+1-trick-ticket-bot[bot]@users.noreply.github.com",
+}
+
+PRIORITY_ORDER = {
+    "show-stopper": 0,
+    "critical": 1,
+    "major": 2,
+    "normal": 3,
+    "minor": 4,
+}
+
+RESULT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["status", "pr_url", "branch", "summary"],
+    "properties": {
+        "status": {"type": "string", "enum": ["opened_pr", "needs_human", "failed"]},
+        "pr_url": {"type": "string"},
+        "branch": {"type": "string"},
+        "summary": {"type": "string"},
+    },
+}
+
+
+def log(msg: str) -> None:
+    ts = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def load_config() -> dict[str, Any]:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_FILE.is_file():
+        user = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        for k, v in user.items():
+            if k == "repo_map" and isinstance(v, dict):
+                cfg["repo_map"].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def load_state() -> dict[str, Any]:
+    if STATE_FILE.is_file():
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                data.setdefault("attempts", {})
+                return data
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {"attempts": {}}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
+
+
+def load_triage_snapshot() -> dict[str, Any]:
+    if not TRIAGE_LATEST_FILE.is_file():
+        return {}
+    try:
+        data = json.loads(TRIAGE_LATEST_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def run_cmd(
+    args: list[str],
+    cwd: Path | None = None,
+    timeout: int = 60,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = os.environ.copy()
+    merged_env["PATH"] = f"/opt/homebrew/bin:/usr/local/bin:{Path.home() / '.local/bin'}:{merged_env.get('PATH', '')}"
+    if env:
+        merged_env.update(env)
+    return subprocess.run(
+        args,
+        cwd=str(cwd) if cwd else None,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
+        env=merged_env,
+    )
+
+
+def notify_macos(title: str, message: str) -> None:
+    esc_title = title.replace("\\", "\\\\").replace('"', '\\"')
+    esc_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+    try:
+        subprocess.run(
+            ["/usr/bin/osascript", "-e", f'display notification "{esc_msg}" with title "{esc_title}"'],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def ticket_sort_key(row: dict[str, Any]) -> tuple[int, int, str]:
+    prio = str(row.get("priority") or "").strip().casefold()
+    prio_rank = PRIORITY_ORDER.get(prio, 3)
+    tid = str(row.get("id") or "")
+    m = re.search(r"(\d+)$", tid)
+    num = int(m.group(1)) if m else 999999
+    return (prio_rank, num, tid)
+
+
+def slugify_branch(ticket_id: str, summary: str) -> str:
+    prefix = "feat"
+    lower_sum = summary.strip().lower()
+    for candidate in ("fix", "refactor", "chore", "docs", "test"):
+        if lower_sum.startswith(f"{candidate}(") or lower_sum.startswith(f"{candidate}:"):
+            prefix = candidate
+            break
+    stripped = re.sub(r"^[a-z]+(?:\([^)]*\))?:\s*", "", lower_sum)
+    slug = re.sub(r"[^a-z0-9]+", "-", stripped).strip("-")[:36].strip("-")
+    if not slug:
+        slug = "work"
+    return f"{prefix}/{ticket_id.lower()}-{slug}"
+
+
+def select_candidate(
+    snapshot: dict[str, Any],
+    state: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    explicit_ticket: str | None = None,
+    force: bool = False,
+) -> tuple[dict[str, Any] | None, str]:
+    ready_rows = [r for r in (snapshot.get("ready") or []) if isinstance(r, dict) and r.get("id")]
+    active_count = len(snapshot.get("active") or [])
+    max_active = int(config.get("max_active_tickets") or 2)
+    allowed_subsystems = set(config.get("allow_subsystems") or ["Backend", "UI"])
+    attempts = state.get("attempts") or {}
+
+    if explicit_ticket:
+        for row in ready_rows:
+            if str(row["id"]).upper() == explicit_ticket.upper():
+                readiness = row.get("readiness") or {}
+                tags = set(row.get("tags") or [])
+                if not force and ((readiness and not readiness.get("ready", False)) or "needs-more-detail" in tags):
+                    return None, f"{row['id']} failed readiness gate (tagged needs-more-detail); pass --force to override"
+                if not force and row["id"] in attempts:
+                    return None, f"{row['id']} already attempted ({attempts[row['id']].get('status')}); pass --force to retry"
+                return row, "selected explicit ticket"
+        return None, f"{explicit_ticket} is not in factory-triage ready list (must pass 3-rotation readiness gate)"
+
+    if active_count >= max_active:
+        return None, f"at max active tickets ({active_count}/{max_active})"
+
+    candidates: list[dict[str, Any]] = []
+    for row in ready_rows:
+        tid = str(row["id"])
+        tags = set(row.get("tags") or [])
+        subsystem = str(row.get("subsystem") or "")
+        readiness = row.get("readiness") or {}
+        if readiness and not readiness.get("ready", False):
+            continue
+        if "needs-more-detail" in tags or "handoff:human-review" in tags or "handoff:qa" in tags or "handoff:blocked" in tags:
+            continue
+        if subsystem not in allowed_subsystems:
+            continue
+        if not force and tid in attempts:
+            continue
+        candidates.append(row)
+
+    if not candidates:
+        return None, "no eligible readiness-gated tickets in Ready"
+
+    candidates.sort(key=ticket_sort_key)
+    return candidates[0], f"selected top candidate from {len(candidates)} eligible"
+
+
+def resolve_repo_path(row: dict[str, Any], config: dict[str, Any]) -> Path | None:
+    subsystem = str(row.get("subsystem") or "")
+    raw = (config.get("repo_map") or {}).get(subsystem)
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.is_dir() else None
+
+
+def build_agent_prompt(row: dict[str, Any], branch: str, repo_path: Path, config: dict[str, Any]) -> str:
+    tid = row["id"]
+    url = row.get("url") or f"https://gruntt.youtrack.cloud/issue/{tid}"
+    subsystem = row.get("subsystem") or ""
+    bot_name = config["bot_git_name"]
+    bot_email = config["bot_git_email"]
+    ssh_cmd = f"ssh -o IdentityAgent=none -i {config['ssh_identity_file']} -o IdentitiesOnly=yes"
+    return (
+        f"Implement YouTrack ticket {tid} ({url}) end-to-end in this isolated worktree.\n"
+        f"- Repo: {repo_path} (Subsystem: {subsystem})\n"
+        f"- Branch: {branch}\n"
+        f"- Summary: {row.get('summary')}\n\n"
+        "Instructions:\n"
+        f"1. Read full ticket details via `/opt/homebrew/bin/youtrack issue view {tid} --comments 10`.\n"
+        "2. Stay strictly within the ticket scope and follow repository AGENTS.md conventions.\n"
+        "3. Run the relevant deterministic checks (`onetrick-harness check` or repo tests/typecheck/vet) "
+        "and capture verification evidence (screenshots/video for UI changes; runtime output/diagram for backend changes).\n"
+        f"4. Commit changes as `{bot_name} <{bot_email}>` with `-c commit.gpgsign=false`.\n"
+        f"5. Push with `GIT_SSH_COMMAND=\"{ssh_cmd}\" git push -u origin {branch}`.\n"
+        "6. Open a PR targeting `main` as `1-trick-ticket-bot[bot]` referencing ONLY this ticket ID "
+        f"(`Closes [{tid}]({url})`). Do NOT mention parent, sibling, or follow-up OT-* IDs.\n"
+        "7. If blocked by missing requirements, credentials, or unexpected ambiguity, do NOT force a PR — "
+        "return status `needs_human` with a concise explanation in `summary`.\n"
+        "8. Return ONLY JSON matching the requested schema."
+    )
+
+
+def create_worktree(repo_path: Path, branch: str, config: dict[str, Any]) -> Path:
+    wt_bin = config["wt_bin"]
+    res = run_cmd([wt_bin, "switch", "--create", branch, "--base=^"], cwd=repo_path, timeout=60)
+    if res.returncode != 0:
+        raise RuntimeError(f"wt switch failed: {res.stderr.strip() or res.stdout.strip()}")
+    sanitized = branch.replace("/", "-")
+    candidate = repo_path.parent / f"{repo_path.name}.{sanitized}"
+    if candidate.is_dir():
+        return candidate
+    # Fallback: query git worktree list for the branch path.
+    wt_list = run_cmd(["git", "worktree", "list", "--porcelain"], cwd=repo_path, timeout=30)
+    current_wt: Path | None = None
+    for line in wt_list.stdout.splitlines():
+        if line.startswith("worktree "):
+            current_wt = Path(line.split(" ", 1)[1].strip())
+        elif line == f"branch refs/heads/{branch}" and current_wt is not None:
+            return current_wt
+    raise RuntimeError(f"Could not locate created worktree for branch {branch}")
+
+
+def run_agent(config: dict[str, Any], wt_path: Path, prompt: str) -> dict[str, Any]:
+    agent = str(config.get("agent") or "codex")
+    timeout = int(config.get("timeout_seconds") or 1800)
+    with tempfile.TemporaryDirectory() as tmp:
+        schema_path = Path(tmp) / "schema.json"
+        out_path = Path(tmp) / "result.json"
+        schema_path.write_text(json.dumps(RESULT_SCHEMA), encoding="utf-8")
+        if agent == "codex":
+            cmd = [
+                "codex", "exec",
+                "-m", str(config.get("codex_model") or "gpt-6.2-sol"),
+                "--approve-for-me",
+                "--output-schema", str(schema_path),
+                "-o", str(out_path),
+                prompt,
+            ]
+        else:
+            cmd = ["agy", "--print", prompt]
+        res = run_cmd(cmd, cwd=wt_path, timeout=timeout)
+        if res.returncode != 0:
+            raise RuntimeError(f"agent exited {res.returncode}: {(res.stderr or res.stdout)[-500:]}")
+        raw = out_path.read_text(encoding="utf-8") if out_path.is_file() else res.stdout
+        return json.loads(raw)
+
+
+def set_ticket_stage(config: dict[str, Any], ticket_id: str, stage: str) -> None:
+    run_cmd([config["youtrack_bin"], "issue", "field", "set", ticket_id, "Stage", "--value", stage, "--quiet"])
+
+
+def add_ticket_tag(config: dict[str, Any], ticket_id: str, tag: str) -> None:
+    run_cmd([config["youtrack_bin"], "issue", "tag", "add", ticket_id, tag, "--quiet"])
+
+
+def add_ticket_comment(config: dict[str, Any], ticket_id: str, text: str) -> None:
+    subprocess.run(
+        [config["youtrack_bin"], "issue", "comment", "create", ticket_id, "--text-file", "-", "--quiet"],
+        input=text,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Auto-pickup runner for readiness-gated YouTrack tickets.")
+    parser.add_argument("--dry-run", action="store_true", help="Show the ticket that would be picked up without mutating anything.")
+    parser.add_argument("--ticket", help="Explicit ticket ID to pick up (must still pass readiness gate).")
+    parser.add_argument("--force", action="store_true", help="Retry a ticket even if already recorded in state.json.")
+    parser.add_argument("--refresh-triage", action="store_true", help="Run factory-triage --snapshot-only before selecting.")
+    parser.add_argument("--json", action="store_true", help="Print outcome as JSON.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    config = load_config()
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    lock_fp = LOCK_FILE.open("w", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if not args.json:
+                log("Another factory-pickup run is already in progress; skipping.")
+            return 0
+
+        if args.refresh_triage and Path(config["triage_bin"]).exists():
+            run_cmd([config["triage_bin"], "--snapshot-only", "--trigger", "hook"], timeout=120)
+
+        snapshot = load_triage_snapshot()
+        if not snapshot:
+            msg = f"No triage snapshot found at {TRIAGE_LATEST_FILE}; run factory-triage first."
+            if args.json:
+                print(json.dumps({"action": "skip", "reason": msg}))
+            else:
+                log(msg)
+            return 0
+
+        state = load_state()
+        row, reason = select_candidate(
+            snapshot, state, config,
+            explicit_ticket=args.ticket,
+            force=args.force,
+        )
+        if not row:
+            if args.json:
+                print(json.dumps({"action": "skip", "reason": reason}))
+            else:
+                log(f"No pickup: {reason}")
+            return 0
+
+        tid = str(row["id"])
+        repo_path = resolve_repo_path(row, config)
+        if repo_path is None:
+            msg = f"Repo path not found for {tid} (subsystem={row.get('subsystem')})"
+            if args.json:
+                print(json.dumps({"action": "skip", "ticket": tid, "reason": msg}))
+            else:
+                log(f"SKIP: {msg}")
+            return 1
+
+        branch = slugify_branch(tid, str(row.get("summary") or ""))
+        if args.dry_run:
+            payload = {
+                "action": "would_pickup",
+                "ticket": tid,
+                "summary": row.get("summary"),
+                "subsystem": row.get("subsystem"),
+                "priority": row.get("priority"),
+                "repo": str(repo_path),
+                "branch": branch,
+                "readiness": row.get("readiness"),
+                "reason": reason,
+            }
+            if args.json:
+                print(json.dumps(payload, indent=2))
+            else:
+                log(f"[dry-run] Would pick up {tid} ({row.get('subsystem')}) -> {repo_path} on branch {branch}: {row.get('summary')}")
+            return 0
+
+        log(f"Picking up {tid} ({row.get('subsystem')}) in {repo_path} on branch {branch}")
+        state["attempts"][tid] = {
+            "status": "in_progress",
+            "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "branch": branch,
+            "repo": str(repo_path),
+        }
+        save_state(state)
+        set_ticket_stage(config, tid, "In Progress")
+
+        try:
+            wt_path = create_worktree(repo_path, branch, config)
+            prompt = build_agent_prompt(row, branch, wt_path, config)
+            result = run_agent(config, wt_path, prompt)
+            status = str(result.get("status") or "failed")
+            pr_url = str(result.get("pr_url") or "")
+            summary = str(result.get("summary") or "")
+        except Exception as exc:
+            status = "failed"
+            pr_url = ""
+            summary = str(exc)
+
+        state["attempts"][tid].update({
+            "status": status,
+            "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "pr_url": pr_url,
+            "summary": summary,
+        })
+        save_state(state)
+
+        if status == "opened_pr" and pr_url:
+            set_ticket_stage(config, tid, "In Review")
+            notify_macos("Factory: PR Opened", f"{tid} — {pr_url}")
+            log(f"Completed {tid}: opened {pr_url}")
+        elif status == "needs_human":
+            add_ticket_tag(config, tid, "handoff:human-review")
+            add_ticket_comment(config, tid, f"**factory-pickup** paused and requested human review:\n\n{summary}")
+            notify_macos("Factory: Needs Human", f"{tid} — {summary[:80]}")
+            log(f"Paused {tid} for human review: {summary}")
+        else:
+            add_ticket_tag(config, tid, "handoff:blocked")
+            add_ticket_comment(config, tid, f"**factory-pickup** failed:\n\n```\n{summary[:1500]}\n```")
+            notify_macos("Factory: Pickup Failed", f"{tid} — {summary[:80]}")
+            log(f"ERROR: {tid} failed: {summary}")
+
+        if args.json:
+            print(json.dumps({"action": status, "ticket": tid, "pr_url": pr_url, "branch": branch, "summary": summary}, indent=2))
+        return 0 if status == "opened_pr" else 1
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_fp.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
