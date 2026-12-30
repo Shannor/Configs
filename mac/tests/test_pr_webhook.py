@@ -68,6 +68,35 @@ class PrWebhookTests(unittest.TestCase):
         self.assertEqual(cmd[-4:], ["--repo", "webapp", "--pr", "392"])
         self.assertTrue(cmd[0].endswith("pr-auto-fix"))
 
+    def test_dispatch_merge_events_trigger_cleanup(self) -> None:
+        gh_cmd = mod.dispatch_github_event(
+            "pull_request",
+            {
+                "action": "closed",
+                "repository": {"name": "OneTrickUI"},
+                "pull_request": {"number": 165, "merged": True, "head": {"ref": "fix/ot-206-mobile-loadout-tabs"}},
+            },
+        )
+        self.assertEqual(gh_cmd[-4:], ["--cleanup-repo", "oneTrickUI", "--cleanup-branch", "fix/ot-206-mobile-loadout-tabs"])
+        self.assertIsNone(
+            mod.dispatch_github_event(
+                "pull_request",
+                {
+                    "action": "closed",
+                    "repository": {"name": "OneTrickUI"},
+                    "pull_request": {"number": 165, "merged": False, "head": {"ref": "fix/ot-206"}},
+                },
+            )
+        )
+        bb_cmd = mod.dispatch_bitbucket_event(
+            "pullrequest:fulfilled",
+            {
+                "repository": {"name": "webapp"},
+                "pullrequest": {"id": 392, "source": {"branch": {"name": "fix/ex-640"}}},
+            },
+        )
+        self.assertEqual(bb_cmd[-4:], ["--cleanup-repo", "webapp", "--cleanup-branch", "fix/ex-640"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,6 +62,47 @@ def verify_bitbucket_signature(body: bytes, header_value: str, secret: str) -> b
     return hmac.compare_digest(expected, header_value)
 
 
+def _find_repo_path(repo_name: str) -> Path | None:
+    for root in (Path.home() / "Documents" / "projects", Path.home() / "WebStormProjects"):
+        candidate = root / repo_name
+        if candidate.is_dir() and (candidate / ".git").is_dir():
+            return candidate
+    return None
+
+
+def cleanup_merged_branch(repo_name: str, branch: str) -> None:
+    """Safely remove a clean secondary worktree and merged local branch."""
+    if not branch or branch in ("main", "master"):
+        return
+    repo = _find_repo_path(repo_name)
+    if not repo:
+        return
+    env = os.environ.copy()
+    env["PATH"] = f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    wt_out = subprocess.run(["git", "-C", str(repo), "worktree", "list", "--porcelain"], text=True, capture_output=True, env=env)
+    if wt_out.returncode == 0:
+        cur_path = ""
+        cur_branch = ""
+        main_resolved = repo.resolve()
+        for line in [*wt_out.stdout.splitlines(), ""]:
+            if not line:
+                if cur_path and cur_branch == branch:
+                    p = Path(cur_path)
+                    if p.resolve() != main_resolved and p.is_dir():
+                        dirty = subprocess.run(["git", "-C", str(p), "status", "--porcelain"], text=True, capture_output=True, env=env).stdout.strip()
+                        if not dirty:
+                            rm = subprocess.run(["git", "-C", str(repo), "worktree", "remove", str(p)], text=True, capture_output=True, env=env)
+                            if rm.returncode == 0:
+                                print(f"[pr-webhook] cleaned merged worktree {p} ({branch})", flush=True)
+                cur_path = cur_branch = ""
+            elif line.startswith("worktree "):
+                cur_path = line.split(" ", 1)[1].strip()
+            elif line.startswith("branch "):
+                cur_branch = line.split(" ", 1)[1].strip().removeprefix("refs/heads/")
+    subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, env=env)
+    subprocess.run(["git", "-C", str(repo), "fetch", "--prune", "origin"], capture_output=True, env=env)
+
+
 def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | None:
     repo = str((payload.get("repository") or {}).get("name") or "").strip()
     if repo == "OneTrick":
@@ -69,13 +110,20 @@ def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | No
     elif repo == "OneTrickUI":
         repo = "oneTrickUI"
 
-    if event == "pull_request" and payload.get("action") in ("opened", "reopened", "synchronize", "ready_for_review"):
+    if event == "pull_request":
         pr = payload.get("pull_request") or {}
-        if pr.get("draft"):
+        action = payload.get("action")
+        if action == "closed" and pr.get("merged"):
+            branch = str(((pr.get("head") or {}).get("ref")) or "").strip()
+            if repo and branch:
+                return [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch]
             return None
-        pr_id = str(pr.get("number") or "").strip()
-        if repo and pr_id:
-            return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", pr_id]
+        if action in ("opened", "reopened", "synchronize", "ready_for_review"):
+            if pr.get("draft"):
+                return None
+            pr_id = str(pr.get("number") or "").strip()
+            if repo and pr_id:
+                return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", pr_id]
 
     if event == "pull_request_review_comment" and payload.get("action") == "created":
         body = str((payload.get("comment") or {}).get("body") or "")
@@ -101,6 +149,11 @@ def dispatch_bitbucket_event(event: str, payload: dict[str, Any]) -> list[str] |
         return None
     if event in ("pullrequest:created", "pullrequest:updated"):
         return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", pr_id]
+    if event == "pullrequest:fulfilled":
+        branch = str((((payload.get("pullrequest") or {}).get("source") or {}).get("branch") or {}).get("name") or "").strip()
+        if branch:
+            return [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch]
+        return None
     if event == "pullrequest:comment_created":
         raw = str(((payload.get("comment") or {}).get("content") or {}).get("raw") or "")
         if "<!-- pr-auto-fix -->" in raw:
@@ -174,7 +227,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--cleanup-repo", help="Internal hook: repo name for post-merge cleanup.")
+    parser.add_argument("--cleanup-branch", help="Internal hook: branch name for post-merge cleanup.")
     args = parser.parse_args()
+
+    if args.cleanup_repo and args.cleanup_branch:
+        cleanup_merged_branch(args.cleanup_repo, args.cleanup_branch)
+        return 0
 
     gh_secret, bb_secret = load_secrets()
     if not (gh_secret or bb_secret):
