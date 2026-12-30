@@ -38,28 +38,34 @@ RESULT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "required": [
+        "verdict",
         "decision",
+        "risk",
         "business_implication",
         "complexity",
-        "repo",
+        "repos",
+        "ui",
         "root_cause",
         "proposed_fix",
         "target_files",
         "verification",
         "risks",
-        "reason",
+        "summary",
     ],
     "properties": {
+        "verdict": {"type": "string", "enum": ["pass", "blocked", "needs-human"]},
         "decision": {"type": "string", "enum": ["agent_ready", "needs_human_review", "needs_more_detail"]},
+        "risk": {"type": "string", "enum": ["low", "medium", "high"]},
         "business_implication": {"type": "boolean"},
-        "complexity": {"type": "string", "enum": ["small", "medium", "large"]},
-        "repo": {"type": "string", "enum": ["backend", "webapp", "both", "unknown"]},
+        "complexity": {"type": "string", "enum": ["low", "medium", "high"]},
+        "repos": {"type": "array", "items": {"type": "string", "enum": ["backend", "webapp"]}},
+        "ui": {"type": "boolean"},
         "root_cause": {"type": "string"},
         "proposed_fix": {"type": "string"},
         "target_files": {"type": "array", "items": {"type": "string"}},
         "verification": {"type": "string"},
         "risks": {"type": "array", "items": {"type": "string"}},
-        "reason": {"type": "string"},
+        "summary": {"type": "string"},
     },
 }
 
@@ -164,43 +170,43 @@ def enforce_decision_guardrails(result: dict[str, Any]) -> dict[str, Any]:
     if out.get("decision") == "agent_ready":
         if out.get("business_implication"):
             out["decision"] = "needs_human_review"
-            out["reason"] = f"Guardrail override (business implication): {out.get('reason', '')}".strip()
-        elif out.get("complexity") == "large":
+            out["verdict"] = "needs-human"
+            out["risk"] = "high"
+            out["summary"] = f"Guardrail override (business implication): {out.get('summary', '')}".strip()
+        elif out.get("risk") == "high" or out.get("complexity") == "high":
             out["decision"] = "needs_human_review"
-            out["reason"] = f"Guardrail override (large complexity): {out.get('reason', '')}".strip()
+            out["verdict"] = "needs-human"
+            out["summary"] = f"Guardrail override (high risk/complexity): {out.get('summary', '')}".strip()
         elif not out.get("target_files"):
             out["decision"] = "needs_more_detail"
-            out["reason"] = f"Guardrail override (no target files identified): {out.get('reason', '')}".strip()
+            out["verdict"] = "blocked"
+            out["summary"] = f"Guardrail override (no target files identified): {out.get('summary', '')}".strip()
     return out
 
 
 def format_jira_comment(result: dict[str, Any]) -> str:
-    decision = result["decision"]
-    label_map = {
-        "agent_ready": "Agent Ready (small, isolated, no business implication)",
-        "needs_human_review": "Needs Human Review",
-        "needs_more_detail": "Needs More Detail",
-    }
+    repos = ", ".join(result.get("repos") or []) or "unknown"
     lines = [
-        f"Automated bug research ({label_map.get(decision, decision)}):",
+        f"verdict: {result.get('verdict', 'needs-human')}",
+        f"summary: {result.get('summary', '')}",
+        f"risk: {result.get('risk', 'medium')}",
+        f"complexity: {result.get('complexity', 'medium')}",
+        f"repos: {repos}",
+        f"ui: {'true' if result.get('ui') else 'false'}",
         "",
-        f"- Repo: {result.get('repo', 'unknown')}",
-        f"- Complexity: {result.get('complexity', 'unknown')}",
-        f"- Business implication: {'Yes' if result.get('business_implication') else 'No'}",
-        f"- Reason: {result.get('reason', '')}",
-        "",
-        f"Root cause: {result.get('root_cause', '')}",
-        f"Proposed fix: {result.get('proposed_fix', '')}",
+        f"business_implication: {'yes' if result.get('business_implication') else 'no'}",
+        f"root_cause: {result.get('root_cause', '')}",
+        f"proposed_fix: {result.get('proposed_fix', '')}",
     ]
     targets = result.get("target_files") or []
     if targets:
-        lines.append("Target files:")
+        lines.append("target_files:")
         lines.extend(f"- {t}" for t in targets)
     if result.get("verification"):
-        lines.extend(["", f"Verification: {result['verification']}"])
+        lines.extend(["", f"verification: {result['verification']}"])
     risks = result.get("risks") or []
     if risks:
-        lines.extend(["", "Risks / notes:"])
+        lines.extend(["", "risks:"])
         lines.extend(f"- {r}" for r in risks)
     return "\n".join(lines)
 
@@ -208,18 +214,19 @@ def format_jira_comment(result: dict[str, Any]) -> str:
 def build_research_prompt(issue_key: str, issue_text: str, config: dict[str, Any]) -> str:
     return (
         f"You are performing a READ-ONLY bug research and triage pass for EventX Jira ticket {issue_key}.\n"
+        f"Match the EventX factory handoff format (`verdict`, `summary`, `risk`, `complexity`, `repos`, `ui`).\n"
         f"Backend repo: {config['backend_dir']}\n"
         f"Webapp repo: {config['webapp_dir']}\n\n"
         "Inspect the relevant source files in read-only mode to determine:\n"
         "1. Root cause and exact target files.\n"
-        "2. Whether the fix is small, isolated, and safe for an automated coding agent to ship in <=3 review rotations.\n"
+        "2. Whether the fix is low/medium risk and isolated enough to pass in <=3 review rotations.\n"
         "3. Whether there is ANY business implication (billing/credits, auth/permissions, data loss/schema migration, "
         "external vendor contract, product choice, or ambiguous expected behavior).\n"
         "4. Proposed minimal fix and concrete verification command.\n\n"
         "Classification rules:\n"
-        "- `agent_ready`: clear root cause, small/medium isolated fix, NO business implication, clear verification.\n"
-        "- `needs_human_review`: business/product/billing/auth/migration implication, large change, or unclear trade-off.\n"
-        "- `needs_more_detail`: missing repro steps, logs, or cannot locate cause.\n\n"
+        "- `decision: agent_ready` / `verdict: pass`: clear root cause, low or medium risk/complexity, NO business implication, clear verification.\n"
+        "- `decision: needs_human_review` / `verdict: needs-human`: business/product/billing/auth/migration implication, high risk/complexity, or unclear trade-off.\n"
+        "- `decision: needs_more_detail` / `verdict: blocked`: missing repro steps, logs, or cannot locate cause.\n\n"
         "Return ONLY JSON matching the requested schema.\n\n"
         "## Jira Ticket\n\n"
         f"{issue_text[:12000]}"
@@ -306,17 +313,20 @@ def main(argv: list[str] | None = None) -> int:
             if args.apply:
                 apply_to_jira(config, key, result)
                 state["triaged"][key] = {
+                    "verdict": result["verdict"],
                     "decision": result["decision"],
+                    "risk": result["risk"],
+                    "complexity": result["complexity"],
                     "triaged_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                    "reason": result.get("reason", ""),
+                    "summary": result.get("summary", ""),
                 }
                 save_state(state)
             reports.append({"key": key, "applied": args.apply, **result})
             if not args.json:
                 log(
-                    f"  {key} -> {result['decision']} "
-                    f"(repo={result['repo']}, complexity={result['complexity']}, "
-                    f"business_implication={result['business_implication']}): {result['reason']}"
+                    f"  {key} -> {result['verdict']} / {result['decision']} "
+                    f"(repos={result['repos']}, risk={result['risk']}, complexity={result['complexity']}, "
+                    f"ui={result['ui']}, business_implication={result['business_implication']}): {result['summary']}"
                 )
 
         if args.json:
