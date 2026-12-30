@@ -388,6 +388,12 @@ def main() -> int:
     waiting_ci = [item for item in items if item.get("skip") and str(item.get("reason") or "").startswith("ci-")]
     drafts = [item for item in items if item.get("skip") and item.get("reason") == "draft"]
     at_limit = [item for item in items if item.get("skip") and item.get("reason") == "review-limit"]
+    approved_ready = [
+        item for item in items
+        if not item.get("handed_off")
+        and item.get("reason") != "draft"
+        and str(item.get("verdict") or "") in ("Approve", "Approve with comments")
+    ]
 
     quota_notes = []
     for label, field in (("codex", "codex_quota_resume_at"), ("agy", "quota_resume_at")):
@@ -413,6 +419,8 @@ def main() -> int:
 
     factory_latest = load_factory_triage_latest()
     human_count = int(((factory_latest or {}).get("counts") or {}).get("human_review") or 0)
+    if approved_ready:
+        title = f"{title} · A:{len(approved_ready)}"
     if human_count > 0:
         title = f"{title} · H:{human_count}"
         if color is None:
@@ -478,6 +486,19 @@ def main() -> int:
             print(
                 menu_item(
                     f"{display_key(item['key'])} {clean_text(item.get('title') or '', 48)}",
+                    href=item.get("url") or None,
+                    prefix="--",
+                )
+            )
+
+    if approved_ready:
+        print("---")
+        print(menu_item(f"Approved — Ready for You ({len(approved_ready)})", color="#1E6B3A,#4ADE80"))
+        for item in approved_ready:
+            tag = str(item.get("verdict") or "Approve")
+            print(
+                menu_item(
+                    f"{display_key(item['key'])} [{tag}] {clean_text(item.get('title') or '', 42)}",
                     href=item.get("url") or None,
                     prefix="--",
                 )
