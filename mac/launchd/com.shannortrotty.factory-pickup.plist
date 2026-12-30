@@ -20,7 +20,7 @@
   </dict>
 
   <key>StartInterval</key>
-  <integer>1800</integer>
+  <integer>600</integer>
 
   <key>RunAtLoad</key>
   <false/>
