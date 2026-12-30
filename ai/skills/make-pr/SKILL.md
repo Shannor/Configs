@@ -280,6 +280,24 @@ EOF
 )"
 ```
 
+#### Merging GitHub PRs (single vs. stacked)
+
+Before running `gh pr merge --delete-branch`, check whether any open child PR targets this PR's branch:
+
+```bash
+BASE=$(gh pr view <PR> --json headRefName --jq .headRefName)
+gh pr list --state open --base "$BASE" --json number,headRefName
+```
+
+- **No open child PRs (single feature PR):** merge and delete as usual:
+  ```bash
+  gh pr merge <PR> --squash --delete-branch
+  ```
+- **Open child PR(s) exist (stacked PR):** **do not** pass `--delete-branch` (GitHub auto-closes child PRs when their base branch is deleted):
+  1. Squash-merge the bottom PR: `gh pr merge <PR> --squash`
+  2. Retarget each child PR to `main` (and rebase if squash-merging rewrote history): `gh pr edit <CHILD> --base main`
+  3. Delete the merged base branch once no open PR targets it: `git push origin --delete "$BASE"`
+
 **If `PLATFORM` is `bitbucket`** — use `bb`:
 
 The `bb` CLI (bitbucket-cli) uses **different flags** than `gh`. Key differences:
