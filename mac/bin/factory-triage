@@ -7,6 +7,7 @@ import datetime as dt
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -25,17 +26,87 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "base_url": "https://gruntt.youtrack.cloud",
     "focus_epics": ["OT-162", "OT-65"],
     "promote_to_ready": True,
+    "check_readiness": True,
     "backlog_stage": "Backlog",
     "ready_stage": "Ready",
     "active_stages": ["In Progress", "In Review"],
+    "done_stages": ["Done"],
     "tags": {
         "focus": "factory-focus",
         "agent_ready": "handoff:agent-ready",
+        "needs_detail": "needs-more-detail",
         "human_review": "handoff:human-review",
         "blocked": "handoff:blocked",
         "qa": "handoff:qa",
     },
 }
+
+_OUTCOME_HEADING_RE = re.compile(r"(?im)^##\s*(outcome|acceptance|goal|requirements|scope)\b")
+_VERIFICATION_RE = re.compile(
+    r"(?i)(^##\s*(end-to-end|verification|test)|vitest|playwright|go\s+test|pytest|unit\s+test|e2e|end-to-end|verify\s+in|harness)",
+    re.MULTILINE,
+)
+_SPECIFICITY_RE = re.compile(
+    r"(`[^`]+`|/[a-zA-Z0-9_:{}.-]+|\b\w+\.(?:go|ts|tsx|py|yaml|yml)\b|^##\s*out\s+of\s+scope\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_USER_JOURNEY_RE = re.compile(r"(?im)^##\s*user\s*journey\b")
+_BULLET_RE = re.compile(r"(?m)^\s*(?:[-*]|\d+\.)\s+\S")
+
+
+def assess_readiness(issue: dict[str, Any]) -> dict[str, Any]:
+    """Check whether a ticket is detailed enough to likely pass in <= 3 review rotations without a human."""
+    desc = str(issue.get("description") or "").strip()
+    subsystem = extract_field(issue, "Subsystem")
+    missing: list[str] = []
+    checks = 0
+
+    checks += 1
+    if len(desc) < 120:
+        missing.append("description too thin (<120 chars)")
+
+    checks += 1
+    bullets = _BULLET_RE.findall(desc)
+    if not (_OUTCOME_HEADING_RE.search(desc) or len(bullets) >= 2):
+        missing.append("missing clear outcome/acceptance criteria")
+
+    checks += 1
+    if not _VERIFICATION_RE.search(desc):
+        missing.append("missing verification/test plan")
+
+    checks += 1
+    if not _SPECIFICITY_RE.search(desc):
+        missing.append("missing concrete target paths, routes, or out-of-scope boundary")
+
+    if subsystem in {"UI", "Full-Stack"}:
+        checks += 1
+        if not _USER_JOURNEY_RE.search(desc):
+            missing.append("UI ticket missing ## User journey")
+
+    checks += 1
+    outcome_match = _OUTCOME_HEADING_RE.search(desc)
+    if outcome_match:
+        rest = desc[outcome_match.end():]
+        next_heading = re.search(r"(?m)^##\s+", rest)
+        section = rest[:next_heading.start()] if next_heading else rest
+        if len(_BULLET_RE.findall(section)) > 10:
+            missing.append("too many outcome bullets (>10); likely needs splitting for <=3 rotations")
+
+    score = checks - len(missing)
+    ready = len(missing) == 0
+    if ready:
+        confidence = "high"
+    elif len(missing) == 1:
+        confidence = "medium"
+    else:
+        confidence = "low"
+    return {
+        "ready": ready,
+        "score": max(score, 0),
+        "max_score": checks,
+        "confidence": confidence,
+        "missing": missing,
+    }
 
 SUBTASK_OUTWARD_ID = "185-3s"
 DEPEND_INWARD_ID = "185-1t"
@@ -94,7 +165,7 @@ def fetch_unresolved_issues(config: dict[str, Any]) -> list[dict[str, Any]]:
         [
             "issue", "list",
             "--query", f"project: {project} #Unresolved",
-            "--fields", "idReadable,summary,tags(name),customFields(name,value(name))",
+            "--fields", "idReadable,summary,description,tags(name),customFields(name,value(name))",
             "--json",
             "--quiet",
         ],
@@ -137,15 +208,22 @@ def compute_plan(
     tags_cfg = config["tags"]
     t_focus = tags_cfg["focus"]
     t_ready = tags_cfg["agent_ready"]
+    t_needs_detail = tags_cfg["needs_detail"]
     t_human = tags_cfg["human_review"]
     t_blocked = tags_cfg["blocked"]
     t_qa = tags_cfg["qa"]
+    check_readiness = bool(config.get("check_readiness", True))
     backlog_stage = config["backlog_stage"]
     ready_stage = config["ready_stage"]
     active_stages = set(config["active_stages"])
+    blocked_stages = active_stages | {ready_stage}
     base_url = config["base_url"]
 
-    by_id = {str(i["idReadable"]): i for i in issues if i.get("idReadable")}
+    done_stages = {stage.casefold() for stage in config["done_stages"]}
+    by_id = {
+        str(issue["idReadable"]): issue for issue in issues
+        if issue.get("idReadable") and extract_field(issue, "Stage").casefold() not in done_stages
+    }
     unresolved_ids = set(by_id.keys())
 
     effective_epics: list[str] = []
@@ -164,6 +242,7 @@ def compute_plan(
 
     active: list[dict[str, Any]] = []
     ready: list[dict[str, Any]] = []
+    needs_detail: list[dict[str, Any]] = []
     blocked: list[dict[str, Any]] = []
     human_review: list[dict[str, Any]] = []
     promotions: list[dict[str, Any]] = []
@@ -197,10 +276,14 @@ def compute_plan(
         if is_human_gate:
             human_review.append(summary_row(iss))
 
+        if stage not in blocked_stages and t_blocked in tags:
+            tag_changes.append({"id": iid, "action": "remove", "tag": t_blocked})
+
         if unresolved_blockers:
-            blocked.append(summary_row(iss, {"blockers": unresolved_blockers}))
-            if t_blocked not in tags:
-                tag_changes.append({"id": iid, "action": "add", "tag": t_blocked})
+            if stage in blocked_stages:
+                blocked.append(summary_row(iss, {"blockers": unresolved_blockers}))
+                if t_blocked not in tags:
+                    tag_changes.append({"id": iid, "action": "add", "tag": t_blocked})
             if t_ready in tags:
                 tag_changes.append({"id": iid, "action": "remove", "tag": t_ready})
             continue
@@ -213,9 +296,19 @@ def compute_plan(
 
         if stage == ready_stage:
             if not is_human_gate:
-                ready.append(summary_row(iss))
-                if t_ready not in tags:
-                    tag_changes.append({"id": iid, "action": "add", "tag": t_ready})
+                readiness = assess_readiness(iss) if check_readiness else {"ready": True, "score": 0, "max_score": 0, "confidence": "high", "missing": []}
+                if readiness["ready"]:
+                    ready.append(summary_row(iss, {"readiness": readiness}))
+                    if t_ready not in tags:
+                        tag_changes.append({"id": iid, "action": "add", "tag": t_ready})
+                    if t_needs_detail in tags:
+                        tag_changes.append({"id": iid, "action": "remove", "tag": t_needs_detail})
+                else:
+                    needs_detail.append(summary_row(iss, {"readiness": readiness}))
+                    if t_needs_detail not in tags:
+                        tag_changes.append({"id": iid, "action": "add", "tag": t_needs_detail})
+                    if t_ready in tags:
+                        tag_changes.append({"id": iid, "action": "remove", "tag": t_ready})
             if t_blocked in tags:
                 tag_changes.append({"id": iid, "action": "remove", "tag": t_blocked})
             continue
@@ -226,6 +319,14 @@ def compute_plan(
             and is_focus_child
             and not is_human_gate
         ):
+            readiness = assess_readiness(iss) if check_readiness else {"ready": True, "score": 0, "max_score": 0, "confidence": "high", "missing": []}
+            if not readiness["ready"]:
+                needs_detail.append(summary_row(iss, {"readiness": readiness}))
+                if t_needs_detail not in tags:
+                    tag_changes.append({"id": iid, "action": "add", "tag": t_needs_detail})
+                if t_ready in tags:
+                    tag_changes.append({"id": iid, "action": "remove", "tag": t_ready})
+                continue
             promotions.append({
                 "id": iid,
                 "epic": focus_children[iid],
@@ -235,11 +336,11 @@ def compute_plan(
                 "to_stage": ready_stage,
                 "url": issue_url(base_url, iid),
             })
-            if t_blocked in tags:
-                tag_changes.append({"id": iid, "action": "remove", "tag": t_blocked})
             if t_ready not in tags:
                 tag_changes.append({"id": iid, "action": "add", "tag": t_ready})
-            ready.append(summary_row(iss, {"stage": ready_stage, "promoted": True}))
+            if t_needs_detail in tags:
+                tag_changes.append({"id": iid, "action": "remove", "tag": t_needs_detail})
+            ready.append(summary_row(iss, {"stage": ready_stage, "promoted": True, "readiness": readiness}))
 
     return {
         "focus_epics": [
@@ -257,6 +358,7 @@ def compute_plan(
             "unresolved": len(by_id),
             "active": len(active),
             "ready": len(ready),
+            "needs_detail": len(needs_detail),
             "blocked": len(blocked),
             "human_review": len(human_review),
             "promoted": len(promotions),
@@ -264,7 +366,9 @@ def compute_plan(
         },
         "active": active,
         "ready": ready,
+        "needs_detail": needs_detail,
         "blocked": blocked,
+        "blocked_stages": sorted(blocked_stages),
         "human_review": human_review,
         "promotions": promotions,
         "tag_changes": tag_changes,
@@ -339,7 +443,9 @@ def write_latest(snapshot: dict[str, Any]) -> None:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="YouTrack-only factory ticket organizer (hook-ready).")
-    parser.add_argument("--dry-run", action="store_true", help="Preview Stage/tag updates without mutating YouTrack.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Preview Stage/tag updates without mutating YouTrack.")
+    mode.add_argument("--snapshot-only", action="store_true", help="Refresh local status without changing YouTrack.")
     parser.add_argument("--json", action="store_true", help="Print result snapshot as JSON.")
     parser.add_argument(
         "--trigger",
@@ -403,9 +509,10 @@ def main(argv: list[str] | None = None) -> int:
             links = fetch_links(config, iid)
             blockers_by_issue[iid] = linked_ids_by_link_id(links, DEPEND_INWARD_ID)
 
-        plan = compute_plan(issues, effective_epics, subtasks_by_epic, blockers_by_issue, config)
+        plan_config = dict(config, promote_to_ready=False) if args.snapshot_only else config
+        plan = compute_plan(issues, effective_epics, subtasks_by_epic, blockers_by_issue, plan_config)
         errors: list[str] = []
-        if not args.dry_run:
+        if not (args.dry_run or args.snapshot_only):
             errors = apply_plan(plan, config)
 
         elapsed = round(time.monotonic() - started, 2)
@@ -414,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             "trigger": args.trigger,
             "ticket": args.ticket,
             "dry_run": args.dry_run,
+            "snapshot_only": args.snapshot_only,
             "project": config["project"],
             "elapsed_seconds": elapsed,
             **plan,
@@ -423,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
             previous = load_previous_latest()
             newly_flagged = find_new_human_reviews(previous, plan["human_review"])
             write_latest(snapshot)
-            if newly_flagged:
+            if newly_flagged and not args.snapshot_only:
                 ids = ", ".join(row["id"] for row in newly_flagged[:4])
                 suffix = f" (+{len(newly_flagged) - 4} more)" if len(newly_flagged) > 4 else ""
                 notify_macos("Factory: Needs Review", f"{ids}{suffix}")
@@ -436,7 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             c = plan["counts"]
             log(
                 f"Done in {elapsed}s: active={c['active']} ready={c['ready']} "
-                f"blocked={c['blocked']} human={c['human_review']} "
+                f"needs_detail={c['needs_detail']} blocked={c['blocked']} human={c['human_review']} "
                 f"promoted={c['promoted']} tag_changes={c['tag_changes']} errors={len(errors)}"
             )
             if args.dry_run:
