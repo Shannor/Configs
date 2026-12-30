@@ -373,6 +373,31 @@ class OneTrickHarnessTests(unittest.TestCase):
             self.assertEqual(status, "PASS")
             self.assertEqual(media, [str(shot)])
 
+    def test_check_backend_artifact_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "backend"
+            init_git_repo(repo, branch="feat/ot-210-make-primary")
+            state: dict = {"stages": {}}
+            fp = hc.git_tree_fingerprint(repo)
+
+            with patch.object(hc, "git_changed_files", return_value=["README.md", "core/snapshot/service_test.go"]):
+                status, files, artifacts = hc.check_backend_artifact_evidence(repo, state, fp)
+            self.assertEqual((status, files, artifacts), ("SKIP", [], []))
+
+            with patch.object(hc, "git_changed_files", return_value=["adapters/driving/http/snapshot.go"]):
+                status, files, artifacts = hc.check_backend_artifact_evidence(repo, state, fp)
+            self.assertEqual(status, "FAIL")
+            self.assertEqual(files, ["adapters/driving/http/snapshot.go"])
+            self.assertEqual(artifacts, [])
+
+            diagram = Path(tmp) / "flow.mmd"
+            diagram.write_text("sequenceDiagram\n  A->>B: POST make-primary\n", encoding="utf-8")
+            hc.record_stage(state, "backend_artifacts", True, fp, {"artifacts": [str(diagram)]})
+            with patch.object(hc, "git_changed_files", return_value=["adapters/driving/http/snapshot.go"]):
+                status, files, artifacts = hc.check_backend_artifact_evidence(repo, state, fp)
+            self.assertEqual(status, "PASS")
+            self.assertEqual(artifacts, [str(diagram)])
+
 
 if __name__ == "__main__":
     unittest.main()

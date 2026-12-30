@@ -702,6 +702,15 @@ def evaluate_all_gates(scope: str, repos: dict[str, Path], state: dict[str, Any]
             "media_files": media_files,
         }
 
+    if "backend" in repos:
+        art_status, backend_files, artifact_files = hc.check_backend_artifact_evidence(repos["backend"], state, fp)
+        stages["backend_artifacts"] = {
+            "status": "WARN" if art_status == "FAIL" else art_status,
+            "advisory": True,
+            "backend_files": backend_files,
+            "artifact_files": artifact_files,
+        }
+
     return {
         "passed": all_ok,
         "scope": scope,

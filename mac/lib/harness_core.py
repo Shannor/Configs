@@ -302,6 +302,52 @@ def check_ui_media_evidence(
     return ("PASS", ui_files, media) if media else ("FAIL", ui_files, [])
 
 
+BACKEND_ARTIFACT_SUFFIXES = set(UI_MEDIA_SUFFIXES) | {".md", ".txt", ".json", ".svg", ".mmd"}
+
+
+def _is_backend_source_file(path: str) -> bool:
+    p = path.replace("\\", "/").lower()
+    if p.endswith("_test.go"):
+        return False
+    return p.endswith(".go") or p.startswith("openapi/") or p in {"openapi.yaml", "openapi.yml"}
+
+
+def _collect_backend_artifact_paths(state: dict[str, Any], current_fingerprint: str) -> list[str]:
+    found: list[str] = []
+    for stage_name in ("backend_artifacts", "artifacts", "browser", "backend"):
+        status, entry = evaluate_stage(state, stage_name, current_fingerprint)
+        if status != "PASS" or not isinstance(entry, dict):
+            continue
+        details = entry.get("details") or {}
+        candidates: list[str] = []
+        for key in ("artifact", "diagram", "transcript", "screenshot", "video"):
+            val = details.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val.strip())
+        for key in ("artifacts", "diagrams", "transcripts", "screenshots", "videos", "media"):
+            vals = details.get(key)
+            if isinstance(vals, list):
+                candidates.extend(str(v).strip() for v in vals if isinstance(v, str) and v.strip())
+        for raw in dict.fromkeys(candidates):
+            p = Path(raw).expanduser()
+            if p.suffix.lower() in BACKEND_ARTIFACT_SUFFIXES and p.is_file() and p.stat().st_size > 0:
+                found.append(str(p))
+    return list(dict.fromkeys(found))
+
+
+def check_backend_artifact_evidence(
+    repo: Path,
+    state: dict[str, Any],
+    current_fingerprint: str,
+) -> tuple[str, list[str], list[str]]:
+    """Advisories when backend source/API files change without diagram, transcript, or media artifacts."""
+    backend_files = [f for f in git_changed_files(repo) if _is_backend_source_file(f)]
+    if not backend_files:
+        return "SKIP", [], []
+    artifacts = _collect_backend_artifact_paths(state, current_fingerprint)
+    return ("PASS", backend_files, artifacts) if artifacts else ("FAIL", backend_files, [])
+
+
 def evaluate_stage(state: dict[str, Any], stage: str, current_fingerprint: str) -> tuple[str, dict[str, Any] | None]:
     entry = (state.get("stages") or {}).get(stage)
     if not isinstance(entry, dict):
