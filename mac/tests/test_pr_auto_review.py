@@ -248,6 +248,56 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(self.model.call_count, 2)
         self.github.assert_called_once()
 
+    def test_check_circleci_ci_tracks_pipeline_and_workflow_statuses(self) -> None:
+        pr = auto_review.PullRequest(
+            repo=auto_review.RepoInfo("backend", self.pr.repo.path, "bitbucket", "git@bitbucket.org:yeroinc/backend.git"),
+            pr_id="596",
+            title="Test",
+            body="",
+            author="dev",
+            author_login="dev",
+            source_branch="EX-690-admin",
+            dest_branch="master",
+            head_sha="abc123def",
+            is_draft=False,
+            updated_at="",
+            url="",
+        )
+        cfg = {**self.config, "circleci_token": "cc-tok"}
+
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(self._payload).encode("utf-8")
+
+        def make_opener(pipelines: list[dict], workflows: list[dict]):
+            def fake_open(req, timeout=0):
+                if "/workflow" in req.full_url:
+                    return FakeResp({"items": workflows})
+                return FakeResp({"items": pipelines})
+            return fake_open
+
+        with patch.object(auto_review.urllib.request, "urlopen", side_effect=make_opener([], [])):
+            self.assertEqual(auto_review.check_circleci_ci(pr, cfg), (False, "ci-pending"))
+
+        p_ok = [{"id": "pid-1", "state": "created", "vcs": {"revision": "abc123def456"}}]
+        with patch.object(auto_review.urllib.request, "urlopen", side_effect=make_opener(p_ok, [{"status": "running"}])):
+            self.assertEqual(auto_review.check_circleci_ci(pr, cfg), (False, "ci-pending"))
+
+        with patch.object(auto_review.urllib.request, "urlopen", side_effect=make_opener(p_ok, [{"status": "success"}, {"status": "failed"}])):
+            self.assertEqual(auto_review.check_circleci_ci(pr, cfg), (False, "ci-failed"))
+
+        with patch.object(auto_review.urllib.request, "urlopen", side_effect=make_opener(p_ok, [{"status": "success"}])):
+            self.assertEqual(auto_review.check_circleci_ci(pr, cfg), (True, "ci-passed"))
+
     def test_check_bitbucket_ci_waits_when_ci_config_exists_and_no_statuses_yet(self) -> None:
         ci_file = self.pr.repo.path / ".circleci" / "config.yml"
         ci_file.parent.mkdir(parents=True, exist_ok=True)

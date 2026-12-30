@@ -20,6 +20,7 @@ import tempfile
 import time
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -792,8 +793,71 @@ def check_bitbucket_pipelines(pr: PullRequest) -> tuple[bool, str] | None:
     return True, "ci-passed"
 
 
+def check_circleci_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, str] | None:
+    """Verify Bitbucket PR CI directly via CircleCI v2 API pipelines & workflows."""
+    token = resolve_secret_value(config.get("circleci_token") or os.environ.get("CIRCLECI_TOKEN") or "")
+    if not token:
+        return None
+    parsed = parse_bitbucket_workspace_repo(pr.repo.remote_url)
+    if not parsed or not pr.head_sha:
+        return None
+    workspace, repo_slug = parsed
+    branch_q = f"?branch={urllib.parse.quote(pr.source_branch, safe='')}" if pr.source_branch else ""
+    url = f"https://circleci.com/api/v2/project/bitbucket/{workspace}/{repo_slug}/pipeline{branch_q}"
+    req = urllib.request.Request(url, headers={"Circle-Token": token})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            page = json.loads(resp.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        log(f"WARN: CircleCI pipeline lookup failed for {pr.state_key}: {exc}")
+        return False, "ci-error"
+
+    items = page.get("items") if isinstance(page, dict) else None
+    matching = [
+        p for p in (items or [])
+        if isinstance(p, dict) and _sha_matches(str((p.get("vcs") or {}).get("revision") or ""), pr.head_sha)
+    ]
+    if not matching:
+        return False, "ci-pending"
+
+    pipeline = matching[0]
+    if str(pipeline.get("state") or "").lower() in {"errored"}:
+        return False, "ci-failed"
+    pid = str(pipeline.get("id") or "").strip()
+    if not pid:
+        return False, "ci-pending"
+
+    wf_req = urllib.request.Request(
+        f"https://circleci.com/api/v2/pipeline/{pid}/workflow",
+        headers={"Circle-Token": token},
+    )
+    try:
+        with urllib.request.urlopen(wf_req, timeout=20) as resp:
+            wf_page = json.loads(resp.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        log(f"WARN: CircleCI workflow lookup failed for {pr.state_key}: {exc}")
+        return False, "ci-error"
+
+    workflows = [w for w in (wf_page.get("items") or []) if isinstance(w, dict)]
+    if not workflows:
+        return False, "ci-pending"
+    statuses = {str(w.get("status") or "").lower() for w in workflows}
+    if statuses & {"failed", "failing", "error", "unauthorized", "canceled"}:
+        return False, "ci-failed"
+    if statuses & {"running", "on_hold", "not_run", "queued"}:
+        return False, "ci-pending"
+    if statuses == {"success"}:
+        return True, "ci-passed"
+    return False, "ci-pending"
+
+
 def check_bitbucket_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, str]:
-    """Verify Bitbucket CI via commit statuses (CircleCI/external) or Bitbucket Pipelines."""
+    """Verify Bitbucket CI via CircleCI v2 API, commit statuses, or Bitbucket Pipelines."""
+    if (pr.repo.path / ".circleci" / "config.yml").is_file():
+        circleci_result = check_circleci_ci(pr, config)
+        if circleci_result is not None:
+            return circleci_result
+
     auth_header = bitbucket_auth_header(config)
     if auth_header:
         statuses = fetch_bitbucket_commit_statuses(pr, auth_header)
