@@ -517,7 +517,7 @@ def run_repo_checks(wt_path: Path, repo_name: str = "") -> tuple[bool, str]:
                 checks.append(["npm", "test"])
 
     for cmd in checks:
-        res = run_cmd(cmd, cwd=wt_path, timeout=300)
+        res = run_cmd(cmd, cwd=wt_path, timeout=300, extra_env={"TZ": "UTC"})
         if res.returncode != 0:
             tail = (res.stderr or res.stdout).strip()[-400:]
             return False, f"`{' '.join(cmd)}` failed: {tail}"
@@ -784,6 +784,7 @@ def handle_pr(
         results_by_id = {str(r.get("thread_id")): r for r in agent_out.get("results") or [] if isinstance(r, dict)}
         dirty = bool(run_cmd(["git", "-C", str(wt_path), "status", "--porcelain"], timeout=15).stdout.strip())
         pushed_sha = ""
+        block_reason = ""
 
         if dirty:
             ok, detail = run_repo_checks(wt_path, pr.repo.name) if config.get("run_checks", True) else (True, "checks skipped")
@@ -804,8 +805,13 @@ def handle_pr(
                         pushed_sha = run_cmd(["git", "-C", str(wt_path), "rev-parse", "--short", "HEAD"], timeout=15).stdout.strip()
                         log(f"Pushed auto-fix commit {pushed_sha} to {pr.state_key} ({pr.source_branch})")
                     else:
+                        block_reason = f"push failed: {p_res.stderr.strip()[:240]}"
                         log(f"WARN: push failed for {pr.state_key}: {p_res.stderr.strip()}")
+                else:
+                    block_reason = f"commit failed: {(c_res.stderr or c_res.stdout).strip()[:240]}"
+                    log(f"WARN: commit failed for {pr.state_key}: {block_reason}")
             else:
+                block_reason = f"checks failed: {detail[:240]}"
                 log(f"Checks failed on {pr.state_key}; leaving for human review: {detail}")
 
         entry = state.setdefault("prs", {}).setdefault(pr.state_key, {"handled_threads": [], "fix_rounds": 0})
@@ -817,19 +823,25 @@ def handle_pr(
             decision = str(r.get("decision") or "human_review")
             summary = str(r.get("summary") or "").strip()
             loc = f"`{t.path}:{t.line}`" if t.line else f"`{t.path}`"
+            posted = False
             if decision == "fixed" and pushed_sha:
                 reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
                 posted = post_reply(pr, t, reply, resolve=True, gh_env=gh_env)
                 if posted:
                     fixed_items.append(f"{loc} — {summary}")
+                    handled_ids.add(t.thread_id)
+            elif decision == "fixed" and block_reason:
+                reply = f"Auto-fix prepared a change but could not push ({block_reason}). Proposed fix: {summary}"
+                posted = post_reply(pr, t, reply, resolve=False, gh_env=gh_env)
+                if posted:
+                    human_items.append(f"{loc} — blocked ({block_reason})")
             else:
                 reason = summary or "Requires manual review or verification."
                 reply = f"Leaving for human judgment: {reason}"
                 posted = post_reply(pr, t, reply, resolve=False, gh_env=gh_env)
                 if posted:
                     human_items.append(f"{loc} — {reason}")
-            if posted:
-                handled_ids.add(t.thread_id)
+                    handled_ids.add(t.thread_id)
 
         if fixed_items or human_items:
             post_summary_comment(pr, pushed_sha, fixed_items, human_items, gh_env=gh_env)

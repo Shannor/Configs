@@ -85,6 +85,24 @@ class PrAutoFixTests(unittest.TestCase):
         self.assertIn("Fixed & resolved (1)", body)
         self.assertIn("Left for human judgment (1)", body)
 
+    def test_run_repo_checks_sets_tz_utc(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            (wt / "go.mod").write_text("module example.com/test\n", encoding="utf-8")
+            with (
+                patch.object(mod, "harness_check_cmd", return_value=None),
+                patch.object(mod, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")) as mock_cmd,
+            ):
+                ok, detail = mod.run_repo_checks(wt, "backend")
+        self.assertTrue(ok)
+        self.assertEqual(detail, "checks passed")
+        self.assertEqual(mock_cmd.call_args_list[0].kwargs.get("extra_env"), {"TZ": "UTC"})
+        self.assertEqual(mock_cmd.call_args_list[1].kwargs.get("extra_env"), {"TZ": "UTC"})
+
     def test_bot_commit_identity_args_uses_bot_per_platform(self) -> None:
         gh_args = mod.bot_commit_identity_args("github")
         self.assertIn("user.name=1-trick-ticket-bot[bot]", gh_args)
