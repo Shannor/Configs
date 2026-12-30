@@ -212,14 +212,71 @@ def parse_github_owner_repo(remote_url: str) -> tuple[str, str] | None:
     return (m[1], m[2]) if m else None
 
 
-def list_open_prs(repo: RepoInfo) -> list[PullRequest]:
+def _github_app_env(repo: RepoInfo) -> dict[str, str] | None:
+    if repo.platform != "github" or not CREDENTIALS_FILE.is_file():
+        return None
+    try:
+        creds = tomllib.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    gh = creds.get("github") if isinstance(creds, dict) else None
+    if not isinstance(gh, dict):
+        return None
+    token = str(gh.get("token") or "").strip()
+    if token:
+        return {"GH_TOKEN": token}
+    app_id = str(gh.get("app_id") or "").strip()
+    key_file = str(gh.get("private_key_file") or "").strip()
+    if not (app_id and key_file and Path(key_file).expanduser().is_file()):
+        return None
+    parsed = parse_github_owner_repo(repo.remote_url)
+    if not parsed:
+        return None
+    try:
+        import time
+        now = int(time.time())
+        header = base64.urlsafe_b64encode(json.dumps({"alg": "RS256", "typ": "JWT"}).encode()).rstrip(b"=").decode()
+        payload = base64.urlsafe_b64encode(json.dumps({"iat": now - 60, "exp": now + 540, "iss": app_id}).encode()).rstrip(b"=").decode()
+        signing_input = f"{header}.{payload}".encode()
+        sig_proc = subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(Path(key_file).expanduser())],
+            input=signing_input,
+            capture_output=True,
+            check=True,
+        )
+        sig = base64.urlsafe_b64encode(sig_proc.stdout).rstrip(b"=").decode()
+        jwt_tok = f"{header}.{payload}.{sig}"
+        owner, repo_name = parsed
+        inst_req = urllib.request.Request(
+            f"https://api.github.com/repos/{owner}/{repo_name}/installation",
+            headers={"Authorization": f"Bearer {jwt_tok}", "Accept": "application/vnd.github+json"},
+        )
+        inst_id = json.loads(urllib.request.urlopen(inst_req, timeout=20).read())["id"]
+        tok_req = urllib.request.Request(
+            f"https://api.github.com/app/installations/{inst_id}/access_tokens",
+            data=b"{}",
+            headers={"Authorization": f"Bearer {jwt_tok}", "Accept": "application/vnd.github+json"},
+            method="POST",
+        )
+        inst_tok = json.loads(urllib.request.urlopen(tok_req, timeout=20).read())["token"]
+        return {"GH_TOKEN": inst_tok}
+    except Exception as exc:
+        log(f"WARN: failed minting GitHub App token for {repo.name}: {exc}")
+        return None
+
+
+def list_open_prs(repo: RepoInfo, gh_env: dict[str, str] | None = None) -> list[PullRequest]:
     if repo.platform == "github":
         res = run_cmd(
             ["gh", "pr", "list", "--state", "open", "--json", "number,title,author,headRefName,baseRefName,headRefOid,isDraft,url"],
             cwd=repo.path,
             timeout=30,
+            extra_env=gh_env,
         )
-        if res.returncode != 0 or not res.stdout.strip():
+        if res.returncode != 0:
+            log(f"WARN: gh pr list failed for {repo.name}: {(res.stderr or res.stdout).strip()[:240]}")
+            return []
+        if not res.stdout.strip():
             return []
         items = json.loads(res.stdout)
         return [
@@ -239,7 +296,10 @@ def list_open_prs(repo: RepoInfo) -> list[PullRequest]:
         ]
 
     res = run_cmd(["bb", "pr", "list", "-o", "json"], cwd=repo.path, timeout=30)
-    if res.returncode != 0 or not res.stdout.strip():
+    if res.returncode != 0:
+        log(f"WARN: bb pr list failed for {repo.name}: {(res.stderr or res.stdout).strip()[:240]}")
+        return []
+    if not res.stdout.strip():
         return []
     payload = json.loads(res.stdout)
     values = payload.get("values", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
@@ -270,7 +330,7 @@ def list_open_prs(repo: RepoInfo) -> list[PullRequest]:
     return prs
 
 
-def fetch_github_threads(pr: PullRequest) -> list[ReviewThread]:
+def fetch_github_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) -> list[ReviewThread]:
     parsed = parse_github_owner_repo(pr.repo.remote_url)
     if not parsed:
         return []
@@ -298,6 +358,7 @@ def fetch_github_threads(pr: PullRequest) -> list[ReviewThread]:
         ["gh", "api", "graphql", "-f", f"query={query}", "-f", f"owner={owner}", "-f", f"repo={name}", "-F", f"pr={int(pr.pr_id)}"],
         cwd=pr.repo.path,
         timeout=30,
+        extra_env=gh_env,
     )
     if res.returncode != 0 or not res.stdout.strip():
         return []
@@ -365,9 +426,9 @@ def fetch_bitbucket_threads(pr: PullRequest) -> list[ReviewThread]:
     return threads
 
 
-def fetch_unresolved_threads(pr: PullRequest) -> list[ReviewThread]:
+def fetch_unresolved_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) -> list[ReviewThread]:
     if pr.repo.platform == "github":
-        return fetch_github_threads(pr)
+        return fetch_github_threads(pr, gh_env=gh_env)
     return fetch_bitbucket_threads(pr)
 
 
@@ -509,6 +570,7 @@ def post_summary_comment(
     pushed_sha: str,
     fixed_items: list[str],
     human_items: list[str],
+    gh_env: dict[str, str] | None = None,
 ) -> bool:
     lines = ["**`pr-auto-fix` summary**"]
     if pushed_sha:
@@ -522,7 +584,7 @@ def post_summary_comment(
     body = "\n".join(lines) + f"\n\n{MARKER}"
 
     if pr.repo.platform == "github":
-        res = run_cmd(["gh", "pr", "comment", pr.pr_id, "--body", body], cwd=pr.repo.path, timeout=30)
+        res = run_cmd(["gh", "pr", "comment", pr.pr_id, "--body", body], cwd=pr.repo.path, timeout=30, extra_env=gh_env)
     else:
         res = run_cmd(
             ["bb", "pullrequest", "comment", "create", "--pullrequest", pr.pr_id, "--comment", body],
@@ -535,7 +597,13 @@ def post_summary_comment(
     return True
 
 
-def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) -> bool:
+def post_reply(
+    pr: PullRequest,
+    thread: ReviewThread,
+    body: str,
+    resolve: bool,
+    gh_env: dict[str, str] | None = None,
+) -> bool:
     full_body = f"{body.strip()}\n\n{MARKER}"
     if pr.repo.platform == "github":
         parsed = parse_github_owner_repo(pr.repo.remote_url)
@@ -550,6 +618,7 @@ def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) 
             ],
             cwd=pr.repo.path,
             timeout=30,
+            extra_env=gh_env,
         )
         if res.returncode != 0:
             log(f"WARN: failed posting GitHub reply on {pr.state_key} thread {thread.thread_id}: {(res.stderr or res.stdout).strip()[:240]}")
@@ -562,7 +631,12 @@ def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) 
               }
             }
             """
-            res_r = run_cmd(["gh", "api", "graphql", "-f", f"query={mutation}", "-f", f"id={thread.thread_id}"], cwd=pr.repo.path, timeout=30)
+            res_r = run_cmd(
+                ["gh", "api", "graphql", "-f", f"query={mutation}", "-f", f"id={thread.thread_id}"],
+                cwd=pr.repo.path,
+                timeout=30,
+                extra_env=gh_env,
+            )
             if res_r.returncode != 0:
                 log(f"WARN: failed resolving GitHub thread {thread.thread_id} on {pr.state_key}: {(res_r.stderr or res_r.stdout).strip()[:240]}")
         return True
@@ -585,7 +659,13 @@ def post_reply(pr: PullRequest, thread: ReviewThread, body: str, resolve: bool) 
     return True
 
 
-def handle_pr(pr: PullRequest, threads: list[ReviewThread], config: dict[str, Any], state: dict[str, Any]) -> None:
+def handle_pr(
+    pr: PullRequest,
+    threads: list[ReviewThread],
+    config: dict[str, Any],
+    state: dict[str, Any],
+    gh_env: dict[str, str] | None = None,
+) -> None:
     ssh_env = build_git_ssh_env(config)
     wt_path = WORKTREE_ROOT / f"{pr.repo.name}-{pr.pr_id}"
     WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
@@ -640,20 +720,20 @@ def handle_pr(pr: PullRequest, threads: list[ReviewThread], config: dict[str, An
             loc = f"`{t.path}:{t.line}`" if t.line else f"`{t.path}`"
             if decision == "fixed" and pushed_sha:
                 reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
-                posted = post_reply(pr, t, reply, resolve=True)
+                posted = post_reply(pr, t, reply, resolve=True, gh_env=gh_env)
                 if posted:
                     fixed_items.append(f"{loc} — {summary}")
             else:
                 reason = summary or "Requires manual review or verification."
                 reply = f"Leaving for human judgment: {reason}"
-                posted = post_reply(pr, t, reply, resolve=False)
+                posted = post_reply(pr, t, reply, resolve=False, gh_env=gh_env)
                 if posted:
                     human_items.append(f"{loc} — {reason}")
             if posted:
                 handled_ids.add(t.thread_id)
 
         if fixed_items or human_items:
-            post_summary_comment(pr, pushed_sha, fixed_items, human_items)
+            post_summary_comment(pr, pushed_sha, fixed_items, human_items, gh_env=gh_env)
 
         entry["handled_threads"] = sorted(handled_ids)
         entry["fix_rounds"] = int(entry.get("fix_rounds") or 0) + 1
@@ -696,10 +776,11 @@ def main() -> int:
 
         max_rounds = int(config.get("max_fix_rounds_per_pr") or 2)
         allowed = list(config.get("allowed_authors") or [])
-        eligible: list[tuple[PullRequest, list[ReviewThread]]] = []
+        eligible: list[tuple[PullRequest, list[ReviewThread], dict[str, str] | None]] = []
 
         for repo in repos:
-            for pr in list_open_prs(repo):
+            gh_env = _github_app_env(repo) if repo.platform == "github" else None
+            for pr in list_open_prs(repo, gh_env=gh_env):
                 if args.pr and pr.pr_id != str(args.pr):
                     continue
                 if not args.allow_any_author and not is_allowed_author(pr.author, allowed):
@@ -710,23 +791,23 @@ def main() -> int:
                 if int(entry.get("fix_rounds") or 0) >= max_rounds and not args.pr:
                     continue
                 seen = set(entry.get("handled_threads") or [])
-                threads = [t for t in fetch_unresolved_threads(pr) if not t.already_handled and t.thread_id not in seen]
+                threads = [t for t in fetch_unresolved_threads(pr, gh_env=gh_env) if not t.already_handled and t.thread_id not in seen]
                 if threads:
-                    eligible.append((pr, threads))
+                    eligible.append((pr, threads, gh_env))
 
         if args.seed:
-            for pr, threads in eligible:
+            for pr, threads, _ in eligible:
                 entry = state.setdefault("prs", {}).setdefault(pr.state_key, {"handled_threads": [], "fix_rounds": 0})
                 entry["handled_threads"] = sorted(set(entry.get("handled_threads") or []) | {t.thread_id for t in threads})
             save_state(state)
-            log(f"Seeded {sum(len(t) for _, t in eligible)} thread(s) across {len(eligible)} PR(s).")
+            log(f"Seeded {sum(len(t) for _, t, _ in eligible)} thread(s) across {len(eligible)} PR(s).")
             return 0
 
         if args.list or args.dry_run:
             if not eligible:
                 log("No eligible self-authored PRs with unhandled review threads.")
                 return 0
-            for pr, threads in eligible:
+            for pr, threads, _ in eligible:
                 log(f"{pr.state_key} ({pr.author}): {len(threads)} thread(s) — {pr.title}")
                 if args.dry_run:
                     for t in threads:
@@ -734,10 +815,10 @@ def main() -> int:
                         log(f"  - [{t.thread_id}] {loc} by {t.author}")
             return 0
 
-        for pr, threads in eligible:
+        for pr, threads, gh_env in eligible:
             log(f"Auto-fixing {len(threads)} thread(s) on {pr.state_key} ({pr.title})...")
             try:
-                handle_pr(pr, threads, config, state)
+                handle_pr(pr, threads, config, state, gh_env=gh_env)
             except Exception as exc:
                 log(f"ERROR handling {pr.state_key}: {exc}")
         return 0
