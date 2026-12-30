@@ -20,10 +20,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import pr_handoffs
+
 USER_CONFIG_FILE = Path.home() / ".config" / "pr-auto-fix" / "config.json"
 CREDENTIALS_FILE = Path.home() / ".config" / "mmr" / "credentials.toml"
 STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-fix"
 STATE_FILE = STATE_DIR / "state.json"
+REVIEW_STATE_FILE = STATE_DIR.parent / "pr-auto-review" / "state.json"
 LOCK_FILE = STATE_DIR / "run.lock"
 WORKTREE_ROOT = Path("/tmp/pr-auto-fix-worktrees")
 MARKER = "<!-- pr-auto-fix -->"
@@ -63,7 +67,7 @@ RESULT_SCHEMA = {
                 "required": ["thread_id", "decision", "summary", "files_changed"],
                 "properties": {
                     "thread_id": {"type": "string"},
-                    "decision": {"type": "string", "enum": ["fixed", "human_review"]},
+                    "decision": {"type": "string", "enum": ["fixed", "declined", "human_review"]},
                     "summary": {"type": "string"},
                     "files_changed": {"type": "array", "items": {"type": "string"}},
                 },
@@ -119,6 +123,7 @@ def run_cmd(
     cwd: Path | None = None,
     timeout: int = 60,
     extra_env: dict[str, str] | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
@@ -130,7 +135,8 @@ def run_cmd(
         text=True,
         capture_output=True,
         timeout=timeout,
-        stdin=subprocess.DEVNULL,
+        input=input_text,
+        stdin=subprocess.DEVNULL if input_text is None else None,
         env=env,
     )
 
@@ -432,12 +438,22 @@ def fetch_unresolved_threads(pr: PullRequest, gh_env: dict[str, str] | None = No
     return fetch_bitbucket_threads(pr)
 
 
-def build_agent_prompt(pr: PullRequest, threads: list[ReviewThread]) -> str:
+def build_agent_prompt(pr: PullRequest, threads: list[ReviewThread], deferred_topics: list[str] | None = None) -> str:
     thread_lines = []
     for t in threads:
         loc = f"{t.path}:{t.line}" if t.line else t.path
         thread_lines.append(
             f"### Thread `{t.thread_id}` ({loc}) by `{t.author}`\n{t.body.strip()}\n"
+        )
+    deferred_section = ""
+    if deferred_topics:
+        items = "\n".join(f"- {topic}" for topic in deferred_topics[-12:])
+        deferred_section = (
+            "\n## Previously Deferred Architectural Topics in This Repo\n"
+            "If a review thread simply repeats one of these already-deferred trade-offs "
+            "(with no new regression or bug in this PR), mark it `decision: \"declined\"` "
+            "referencing the prior deferral instead of escalating again.\n"
+            f"{items}\n"
         )
     return (
         f"You are fixing review comments on PR #{pr.pr_id} ({pr.title}) in `{pr.repo.name}`.\n\n"
@@ -445,10 +461,16 @@ def build_agent_prompt(pr: PullRequest, threads: list[ReviewThread]) -> str:
         "and `react-typescript-review` (for `.ts`/`.tsx`).\n\n"
         "Rules:\n"
         "- Only fix comments that are clear, well-scoped, and safe to change without product or architectural judgment.\n"
+        "- Mark `decision: \"declined\"` (do NOT edit code for it) when a comment is a speculative micro-optimization "
+        "(e.g., reordering work before validation that wastes calls on early returns), an out-of-scope nice-to-have, "
+        "or a repeat of a previously deferred architectural topic listed below.\n"
         "- If a comment is complex, ambiguous, high-risk (auth, schema migration, concurrency, cross-service contract), "
-        "or requires a human design decision, DO NOT edit code for it — mark `decision: \"human_review\"` with a concise reason.\n"
+        "or requires a NEW human design decision, DO NOT edit code for it — mark `decision: \"human_review\"` with a concise reason.\n"
+        "- Classify all threads before editing. If any needs a human decision, leave the entire worktree unedited and state the question.\n"
+        "- Work only in this checkout. The runner handles commits, pushes, comments, and review state.\n"
         "- Keep edits minimal and strictly scoped to the feedback.\n"
-        "- Return ONLY JSON matching the requested schema.\n\n"
+        "- Return ONLY JSON matching the requested schema.\n"
+        f"{deferred_section}\n"
         "## Unresolved Review Threads\n\n"
         + "\n".join(thread_lines)
     )
@@ -587,15 +609,12 @@ def bitbucket_bot_auth_header(config: dict[str, Any] | None = None) -> str | Non
     return None
 
 
-def bitbucket_api_comment(pr: PullRequest, auth: str, body: str, parent_id: str | None = None) -> bool:
+def bitbucket_pr_post(pr: PullRequest, auth: str, endpoint: str, payload: dict[str, Any]) -> bool:
     parsed = parse_bitbucket_workspace_repo(pr.repo.remote_url)
     if not parsed:
         return False
     workspace, repo_slug = parsed
-    payload: dict[str, Any] = {"content": {"raw": body}}
-    if parent_id:
-        payload["parent"] = {"id": int(parent_id) if parent_id.isdigit() else parent_id}
-    url = f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repo_slug}/pullrequests/{pr.pr_id}/comments"
+    url = f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repo_slug}/pullrequests/{pr.pr_id}/{endpoint}"
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -606,11 +625,18 @@ def bitbucket_api_comment(pr: PullRequest, auth: str, body: str, parent_id: str 
         with urllib.request.urlopen(req, timeout=30):
             return True
     except urllib.error.HTTPError as exc:
-        log(f"WARN: failed posting Bitbucket bot comment on {pr.state_key}: HTTP {exc.code}")
+        log(f"WARN: Bitbucket {endpoint} failed on {pr.state_key}: HTTP {exc.code}")
         return False
     except OSError as exc:
-        log(f"WARN: failed posting Bitbucket bot comment on {pr.state_key}: {exc}")
+        log(f"WARN: Bitbucket {endpoint} failed on {pr.state_key}: {exc}")
         return False
+
+
+def bitbucket_api_comment(pr: PullRequest, auth: str, body: str, parent_id: str | None = None) -> bool:
+    payload: dict[str, Any] = {"content": {"raw": body}}
+    if parent_id:
+        payload["parent"] = {"id": int(parent_id) if parent_id.isdigit() else parent_id}
+    return bitbucket_pr_post(pr, auth, "comments", payload)
 
 
 def resolve_bitbucket_comment(pr: PullRequest, comment_id: str) -> bool:
@@ -755,6 +781,45 @@ def bot_commit_identity_args(platform: str) -> list[str]:
     return ["-c", "user.name=Shannor Agent", "-c", f"user.email={email}"]
 
 
+def pause_for_human(pr: PullRequest, reason: str, gh_env: dict[str, str] | None) -> None:
+    if not pr_handoffs.hold(pr.state_key, source="auto-fix", reason=reason, title=pr.title, url=pr.url):
+        return
+    log(f"Paused automated review and fixes on {pr.state_key}: needs human review.")
+    try:
+        notice = run_cmd(pr_handoffs.notify_command(pr.state_key), timeout=10)
+        if notice.returncode:
+            log(f"WARN: macOS notification failed for {pr.state_key}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"WARN: macOS notification failed for {pr.state_key}: {exc}")
+    body = (
+        "### Human decision needed\n\n" + reason
+        + "\n\nAutomated review and fixes are paused until a human records the answer.\n\n" + MARKER
+    )
+    if pr.repo.platform == "github":
+        result = run_cmd(
+            ["gh", "pr", "review", pr.pr_id, "--request-changes", "--body-file", "-"],
+            cwd=pr.repo.path, timeout=30, extra_env=gh_env, input_text=body,
+        )
+        if result.returncode == 0:
+            return
+        log(f"WARN: could not post a change request for {pr.state_key}: {result.stderr.strip()[:200]}")
+        result = run_cmd(["gh", "pr", "comment", pr.pr_id, "--body", body],
+                         cwd=pr.repo.path, timeout=30, extra_env=gh_env)
+    else:
+        bot_auth = bitbucket_bot_auth_header()
+        if bot_auth:
+            bitbucket_pr_post(pr, bot_auth, "request-changes", {})
+            bitbucket_api_comment(pr, bot_auth, body)
+            return
+        result = run_cmd(["bb", "pullrequest", "request-changes", pr.pr_id], cwd=pr.repo.path, timeout=30)
+        if result.returncode:
+            log(f"WARN: could not post a change request for {pr.state_key}: {result.stderr.strip()[:200]}")
+        result = run_cmd(["bb", "pullrequest", "comment", "create", "--pullrequest", pr.pr_id, "--comment", body],
+                         cwd=pr.repo.path, timeout=30)
+    if result.returncode:
+        log(f"WARN: could not post the human handoff for {pr.state_key}: {result.stderr.strip()[:200]}")
+
+
 def handle_pr(
     pr: PullRequest,
     threads: list[ReviewThread],
@@ -779,14 +844,43 @@ def handle_pr(
         return
 
     try:
-        prompt = build_agent_prompt(pr, threads)
+        decision = pr_handoffs.released_decision(pr.state_key)
+        deferred_map = state.setdefault("deferred_topics", {})
+        repo_deferred = [str(x) for x in (deferred_map.get(pr.repo.name) or []) if x]
+        prompt = build_agent_prompt(pr, threads, deferred_topics=repo_deferred)
+        if decision:
+            prompt += f"\n## Human answer authorizing resumed automation\n{decision}\n"
         agent_out = run_agent(config, wt_path, prompt)
         results_by_id = {str(r.get("thread_id")): r for r in agent_out.get("results") or [] if isinstance(r, dict)}
+        human_items = []
+        declined_threads: list[ReviewThread] = []
+        fixed_threads: list[ReviewThread] = []
+        for thread in threads:
+            result = results_by_id.get(thread.thread_id, {})
+            verdict = result.get("decision")
+            if verdict == "fixed":
+                fixed_threads.append(thread)
+            elif verdict == "declined":
+                declined_threads.append(thread)
+            else:
+                location = f"{thread.path}:{thread.line}" if thread.line else thread.path
+                reason = str(result.get("summary") or "No safe automated fix was identified.").strip()
+                human_items.append(f"- `{location}` — {reason}")
+        if human_items:
+            updated_deferred = list(repo_deferred)
+            for item in human_items:
+                tag = f"PR #{pr.pr_id}: {item[2:] if item.startswith('- ') else item}"
+                if tag not in updated_deferred:
+                    updated_deferred.append(tag)
+            deferred_map[pr.repo.name] = updated_deferred[-12:]
+            save_state(state)
+            pause_for_human(pr, "\n".join(human_items), gh_env)
+            return
         dirty = bool(run_cmd(["git", "-C", str(wt_path), "status", "--porcelain"], timeout=15).stdout.strip())
         pushed_sha = ""
         block_reason = ""
 
-        if dirty:
+        if dirty and fixed_threads:
             ok, detail = run_repo_checks(wt_path, pr.repo.name) if config.get("run_checks", True) else (True, "checks skipped")
             if ok:
                 msg = str(agent_out.get("commit_message") or f"Address review feedback on PR #{pr.pr_id}").strip()
@@ -814,37 +908,32 @@ def handle_pr(
                 block_reason = f"checks failed: {detail[:240]}"
                 log(f"Checks failed on {pr.state_key}; leaving for human review: {detail}")
 
+        if fixed_threads and not pushed_sha:
+            pause_for_human(pr, block_reason or "Auto-fix did not produce a verified commit to push.", gh_env)
+            return
+
         entry = state.setdefault("prs", {}).setdefault(pr.state_key, {"handled_threads": [], "fix_rounds": 0})
         handled_ids = set(entry.get("handled_threads") or [])
         fixed_items: list[str] = []
-        human_items: list[str] = []
-        for t in threads:
-            r = results_by_id.get(t.thread_id) or {"decision": "human_review", "summary": "No clear automated fix produced."}
-            decision = str(r.get("decision") or "human_review")
-            summary = str(r.get("summary") or "").strip()
+        declined_items: list[str] = []
+        for t in fixed_threads:
+            summary = str(results_by_id[t.thread_id].get("summary") or "").strip()
             loc = f"`{t.path}:{t.line}`" if t.line else f"`{t.path}`"
-            posted = False
-            if decision == "fixed" and pushed_sha:
-                reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
-                posted = post_reply(pr, t, reply, resolve=True, gh_env=gh_env)
-                if posted:
-                    fixed_items.append(f"{loc} — {summary}")
-                    handled_ids.add(t.thread_id)
-            elif decision == "fixed" and block_reason:
-                reply = f"Auto-fix prepared a change but could not push ({block_reason}). Proposed fix: {summary}"
-                posted = post_reply(pr, t, reply, resolve=False, gh_env=gh_env)
-                if posted:
-                    human_items.append(f"{loc} — blocked ({block_reason})")
-            else:
-                reason = summary or "Requires manual review or verification."
-                reply = f"Leaving for human judgment: {reason}"
-                posted = post_reply(pr, t, reply, resolve=False, gh_env=gh_env)
-                if posted:
-                    human_items.append(f"{loc} — {reason}")
-                    handled_ids.add(t.thread_id)
+            reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
+            if post_reply(pr, t, reply, resolve=True, gh_env=gh_env):
+                fixed_items.append(f"{loc} — {summary}")
+                handled_ids.add(t.thread_id)
+        for t in declined_threads:
+            summary = str(results_by_id[t.thread_id].get("summary") or "").strip()
+            loc = f"`{t.path}:{t.line}`" if t.line else f"`{t.path}`"
+            reply = f"Declined (leaving as-is): {summary}"
+            if post_reply(pr, t, reply, resolve=True, gh_env=gh_env):
+                declined_items.append(f"{loc} — {summary}")
+                handled_ids.add(t.thread_id)
 
-        if fixed_items or human_items:
-            post_summary_comment(pr, pushed_sha, fixed_items, human_items, gh_env=gh_env)
+        if fixed_items or declined_items:
+            summary_declined = [f"Declined: {d}" for d in declined_items]
+            post_summary_comment(pr, pushed_sha or pr.head_sha[:7], fixed_items, summary_declined, gh_env=gh_env)
 
         entry["handled_threads"] = sorted(handled_ids)
         entry["fix_rounds"] = int(entry.get("fix_rounds") or 0) + 1
@@ -881,6 +970,13 @@ def main() -> int:
             return 0
 
         state = load_state()
+        try:
+            review_entries = json.loads(REVIEW_STATE_FILE.read_text(encoding="utf-8")).get("prs") or {}
+        except FileNotFoundError:
+            review_entries = {}
+        except (OSError, ValueError, AttributeError) as exc:
+            log(f"ERROR: Cannot check PR human-review handoffs: {exc}")
+            return 1
         repos = discover_repos(config)
         if args.repo:
             repos = [r for r in repos if r.name == args.repo]
@@ -893,6 +989,8 @@ def main() -> int:
             gh_env = _github_app_env(repo) if repo.platform == "github" else None
             for pr in list_open_prs(repo, gh_env=gh_env):
                 if args.pr and pr.pr_id != str(args.pr):
+                    continue
+                if pr_handoffs.is_held(pr.state_key, review_entries.get(pr.state_key)):
                     continue
                 if not args.allow_any_author and not is_allowed_author(pr.author, allowed):
                     continue
@@ -929,7 +1027,11 @@ def main() -> int:
         for pr, threads, gh_env in eligible:
             log(f"Auto-fixing {len(threads)} thread(s) on {pr.state_key} ({pr.title})...")
             try:
-                handle_pr(pr, threads, config, state, gh_env=gh_env)
+                with pr_handoffs.claim(pr.state_key) as claimed:
+                    if not claimed or pr_handoffs.is_held(pr.state_key, review_entries.get(pr.state_key)):
+                        log(f"Skipping {pr.state_key}: human handoff or another bot is active.")
+                        continue
+                    handle_pr(pr, threads, config, state, gh_env=gh_env)
             except Exception as exc:
                 log(f"ERROR handling {pr.state_key}: {exc}")
         return 0
