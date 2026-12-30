@@ -81,6 +81,14 @@ class PrAutoFixTests(unittest.TestCase):
         self.assertIn("Fixed & resolved (1)", body)
         self.assertIn("Left for human judgment (1)", body)
 
+    def test_bot_commit_identity_args_uses_bot_per_platform(self) -> None:
+        gh_args = mod.bot_commit_identity_args("github")
+        self.assertIn("user.name=1-trick-ticket-bot[bot]", gh_args)
+        self.assertIn("user.email=6127270+1-trick-ticket-bot[bot]@users.noreply.github.com", gh_args)
+        bb_args = mod.bot_commit_identity_args("bitbucket")
+        self.assertIn("user.name=Shannor Agent", bb_args)
+        self.assertTrue(any(a.startswith("user.email=") for a in bb_args))
+
 
 if __name__ == "__main__":
     unittest.main()

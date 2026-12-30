@@ -659,6 +659,24 @@ def post_reply(
     return True
 
 
+def bot_commit_identity_args(platform: str) -> list[str]:
+    if platform == "github":
+        return [
+            "-c", "user.name=1-trick-ticket-bot[bot]",
+            "-c", "user.email=6127270+1-trick-ticket-bot[bot]@users.noreply.github.com",
+        ]
+    email = "shannor@event-x.app"
+    if CREDENTIALS_FILE.is_file():
+        try:
+            creds = tomllib.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+            bb_email = str(((creds.get("bitbucket") or {}).get("email")) or "").strip()
+            if bb_email:
+                email = bb_email
+        except (OSError, tomllib.TOMLDecodeError):
+            pass
+    return ["-c", "user.name=Shannor Agent", "-c", f"user.email={email}"]
+
+
 def handle_pr(
     pr: PullRequest,
     threads: list[ReviewThread],
@@ -694,7 +712,10 @@ def handle_pr(
             if ok:
                 msg = str(agent_out.get("commit_message") or f"Address review feedback on PR #{pr.pr_id}").strip()
                 run_cmd(["git", "-C", str(wt_path), "add", "-A"], timeout=30)
-                c_res = run_cmd(["git", "-C", str(wt_path), "-c", "commit.gpgsign=false", "commit", "-m", msg], timeout=30)
+                c_res = run_cmd(
+                    ["git", "-C", str(wt_path), *bot_commit_identity_args(pr.repo.platform), "-c", "commit.gpgsign=false", "commit", "-m", msg],
+                    timeout=30,
+                )
                 if c_res.returncode == 0:
                     p_res = run_cmd(
                         ["git", "-C", str(wt_path), "push", "origin", f"HEAD:refs/heads/{pr.source_branch}"],
