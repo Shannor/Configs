@@ -248,6 +248,45 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(self.model.call_count, 2)
         self.github.assert_called_once()
 
+    def test_check_bitbucket_ci_waits_when_ci_config_exists_and_no_statuses_yet(self) -> None:
+        ci_file = self.pr.repo.path / ".circleci" / "config.yml"
+        ci_file.parent.mkdir(parents=True, exist_ok=True)
+        ci_file.write_text("version: 2.1\n", encoding="utf-8")
+        pr = auto_review.PullRequest(
+            repo=auto_review.RepoInfo("backend", self.pr.repo.path, "bitbucket", "git@bitbucket.org:yeroinc/backend.git"),
+            pr_id="596",
+            title="Test",
+            body="",
+            author="dev",
+            author_login="dev",
+            source_branch="feat",
+            dest_branch="master",
+            head_sha="abc123",
+            is_draft=False,
+            updated_at="",
+            url="",
+        )
+        with (
+            patch.object(auto_review, "bitbucket_auth_header", return_value="Basic abc"),
+            patch.object(auto_review, "fetch_bitbucket_commit_statuses", return_value=[]),
+            patch.object(auto_review, "check_bitbucket_pipelines", return_value=None),
+        ):
+            self.assertEqual(auto_review.check_bitbucket_ci(pr, self.config), (False, "ci-pending"))
+
+        with (
+            patch.object(auto_review, "bitbucket_auth_header", return_value=None),
+            patch.object(auto_review, "check_bitbucket_pipelines", return_value=None),
+        ):
+            self.assertEqual(auto_review.check_bitbucket_ci(pr, self.config), (False, "ci-pending"))
+
+        ci_file.unlink()
+        with (
+            patch.object(auto_review, "bitbucket_auth_header", return_value="Basic abc"),
+            patch.object(auto_review, "fetch_bitbucket_commit_statuses", return_value=[]),
+            patch.object(auto_review, "check_bitbucket_pipelines", return_value=None),
+        ):
+            self.assertEqual(auto_review.check_bitbucket_ci(pr, self.config), (True, "ci-none"))
+
     def test_bitbucket_bot_auth_header_and_rest_posting(self) -> None:
         self.assertIsNone(auto_review.bitbucket_bot_auth_header({}))
         self.assertEqual(

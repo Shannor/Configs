@@ -748,9 +748,13 @@ def _sha_matches(a: str, b: str) -> bool:
     return bool(a and b) and (a.startswith(b) or b.startswith(a))
 
 
+def repo_has_ci_config(repo_path: Path) -> bool:
+    return (repo_path / ".circleci" / "config.yml").is_file() or (repo_path / "bitbucket-pipelines.yml").is_file()
+
+
 def check_bitbucket_pipelines(pr: PullRequest) -> tuple[bool, str] | None:
     """Inspect Bitbucket Pipelines for the PR head commit when Pipelines are configured."""
-    res = run_cmd(["bb", "-o", "json", "pipeline", "list", "--limit", "10"], cwd=pr.repo.path, timeout=30)
+    res = run_cmd(["bb", "-o", "json", "pipeline", "list", "--limit", "50"], cwd=pr.repo.path, timeout=30)
     if res.returncode != 0:
         log(f"WARN: bb pipeline list failed for {pr.state_key}: {res.stderr.strip()}")
         return None
@@ -808,6 +812,12 @@ def check_bitbucket_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, s
     pipeline_result = check_bitbucket_pipelines(pr)
     if pipeline_result is not None:
         return pipeline_result
+
+    if repo_has_ci_config(pr.repo.path):
+        if auth_header:
+            return False, "ci-pending"
+        log(f"WARN: Bitbucket commit status auth not configured; waiting for CI on {pr.state_key}")
+        return False, "ci-unconfigured" if config.get("require_bitbucket_ci_auth", False) else "ci-pending"
 
     if auth_header:
         return True, "ci-none"
