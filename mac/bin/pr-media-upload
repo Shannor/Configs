@@ -59,14 +59,58 @@ def upload_file(
     return {"file": str(file_path), "key": key, "content_type": ctype, "url": url, "markdown": markdown}
 
 
+def delete_prefix(*, prefix: str, bucket: str = DEFAULT_BUCKET) -> list[str]:
+    clean_prefix = prefix.strip("/") + "/"
+    list_res = subprocess.run(
+        ["cf", "r2", "objects", "list", "--bucket-name", bucket, "--prefix", clean_prefix, "-q"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if list_res.returncode != 0:
+        raise RuntimeError(f"cf r2 objects list failed for {clean_prefix}: {list_res.stderr.strip() or list_res.stdout.strip()}")
+    try:
+        items = json.loads(list_res.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON from cf r2 objects list: {exc}") from exc
+    deleted: list[str] = []
+    for item in items if isinstance(items, list) else []:
+        key = str(item.get("key") or "").strip()
+        if not key:
+            continue
+        del_res = subprocess.run(
+            ["wrangler", "r2", "object", "delete", f"{bucket}/{key}", "--remote"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if del_res.returncode != 0:
+            raise RuntimeError(f"wrangler delete failed for {key}: {del_res.stderr.strip() or del_res.stdout.strip()}")
+        deleted.append(key)
+    return deleted
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Upload PR screenshots/videos/diagrams to Cloudflare R2.")
-    parser.add_argument("--prefix", required=True, help="Object key prefix, e.g. OneTrickUI/167")
+    parser = argparse.ArgumentParser(description="Upload or delete PR screenshots/videos/diagrams in Cloudflare R2.")
+    parser.add_argument("--prefix", help="Object key prefix, e.g. OneTrickUI/167")
+    parser.add_argument("--delete-prefix", help="Delete all objects under this R2 prefix (e.g. on PR merge).")
     parser.add_argument("--bucket", default=DEFAULT_BUCKET)
     parser.add_argument("--base-url", default=DEFAULT_BASE_URL)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("files", nargs="+", type=Path)
+    parser.add_argument("files", nargs="*", type=Path)
     args = parser.parse_args(argv)
+
+    if args.delete_prefix:
+        deleted = delete_prefix(prefix=args.delete_prefix, bucket=args.bucket)
+        if args.json:
+            print(json.dumps({"deleted": deleted}, indent=2))
+        else:
+            for key in deleted:
+                print(f"deleted: {key}")
+        return 0
+
+    if not args.prefix or not args.files:
+        parser.error("--prefix and at least one file are required when not using --delete-prefix")
 
     results = []
     for f in args.files:

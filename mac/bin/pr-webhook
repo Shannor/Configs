@@ -70,8 +70,39 @@ def _find_repo_path(repo_name: str) -> Path | None:
     return None
 
 
-def cleanup_merged_branch(repo_name: str, branch: str) -> None:
-    """Safely remove a clean secondary worktree and merged local branch."""
+PR_MEDIA_UPLOAD_BIN = Path.home() / ".local" / "bin" / "pr-media-upload"
+
+
+def cleanup_pr_media(repo_names: list[str], pr_id: str) -> None:
+    """Remove uploaded Cloudflare R2 verification media for a merged PR."""
+    if not pr_id or not PR_MEDIA_UPLOAD_BIN.is_file():
+        return
+    env = os.environ.copy()
+    env["PATH"] = f"{Path.home() / '.local/bin'}:{Path.home() / '.asdf/shims'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
+    seen: set[str] = set()
+    for name in repo_names:
+        clean = name.strip()
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        prefix = f"{clean}/{pr_id}"
+        res = subprocess.run(
+            [str(PR_MEDIA_UPLOAD_BIN), "--delete-prefix", prefix],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            print(f"[pr-webhook] R2 cleanup ({prefix}): {res.stdout.strip()}", flush=True)
+        elif res.returncode != 0:
+            print(f"[pr-webhook] R2 cleanup failed ({prefix}): {res.stderr.strip() or res.stdout.strip()}", flush=True)
+
+
+def cleanup_merged_branch(repo_name: str, branch: str, pr_id: str = "", media_repo: str = "") -> None:
+    """Safely remove a clean secondary worktree, merged local branch, and R2 PR media."""
+    if pr_id:
+        cleanup_pr_media([media_repo, repo_name], pr_id)
     if not branch or branch in ("main", "master"):
         return
     repo = _find_repo_path(repo_name)
@@ -105,6 +136,7 @@ def cleanup_merged_branch(repo_name: str, branch: str) -> None:
 
 def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | None:
     repo = str((payload.get("repository") or {}).get("name") or "").strip()
+    raw_repo = repo
     if repo == "OneTrick":
         repo = "oneTrick"
     elif repo == "OneTrickUI":
@@ -115,8 +147,12 @@ def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | No
         action = payload.get("action")
         if action == "closed" and pr.get("merged"):
             branch = str(((pr.get("head") or {}).get("ref")) or "").strip()
+            pr_id = str(pr.get("number") or "").strip()
             if repo and branch:
-                return [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch]
+                cmd = [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch]
+                if pr_id:
+                    cmd.extend(["--cleanup-pr", pr_id, "--cleanup-media-repo", raw_repo])
+                return cmd
             return None
         if action in ("opened", "reopened", "synchronize", "ready_for_review"):
             if pr.get("draft"):
@@ -152,7 +188,7 @@ def dispatch_bitbucket_event(event: str, payload: dict[str, Any]) -> list[str] |
     if event == "pullrequest:fulfilled":
         branch = str((((payload.get("pullrequest") or {}).get("source") or {}).get("branch") or {}).get("name") or "").strip()
         if branch:
-            return [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch]
+            return [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch, "--cleanup-pr", pr_id]
         return None
     if event == "pullrequest:comment_created":
         raw = str(((payload.get("comment") or {}).get("content") or {}).get("raw") or "")
@@ -229,10 +265,12 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--cleanup-repo", help="Internal hook: repo name for post-merge cleanup.")
     parser.add_argument("--cleanup-branch", help="Internal hook: branch name for post-merge cleanup.")
+    parser.add_argument("--cleanup-pr", default="", help="Internal hook: PR number for R2 media cleanup.")
+    parser.add_argument("--cleanup-media-repo", default="", help="Internal hook: original remote repo name for R2 media cleanup.")
     args = parser.parse_args()
 
     if args.cleanup_repo and args.cleanup_branch:
-        cleanup_merged_branch(args.cleanup_repo, args.cleanup_branch)
+        cleanup_merged_branch(args.cleanup_repo, args.cleanup_branch, pr_id=args.cleanup_pr, media_repo=args.cleanup_media_repo)
         return 0
 
     gh_secret, bb_secret = load_secrets()

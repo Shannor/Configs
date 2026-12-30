@@ -77,7 +77,15 @@ class PrWebhookTests(unittest.TestCase):
                 "pull_request": {"number": 165, "merged": True, "head": {"ref": "fix/ot-206-mobile-loadout-tabs"}},
             },
         )
-        self.assertEqual(gh_cmd[-4:], ["--cleanup-repo", "oneTrickUI", "--cleanup-branch", "fix/ot-206-mobile-loadout-tabs"])
+        self.assertEqual(
+            gh_cmd[-8:],
+            [
+                "--cleanup-repo", "oneTrickUI",
+                "--cleanup-branch", "fix/ot-206-mobile-loadout-tabs",
+                "--cleanup-pr", "165",
+                "--cleanup-media-repo", "OneTrickUI",
+            ],
+        )
         self.assertIsNone(
             mod.dispatch_github_event(
                 "pull_request",
@@ -95,7 +103,7 @@ class PrWebhookTests(unittest.TestCase):
                 "pullrequest": {"id": 392, "source": {"branch": {"name": "fix/ex-640"}}},
             },
         )
-        self.assertEqual(bb_cmd[-4:], ["--cleanup-repo", "webapp", "--cleanup-branch", "fix/ex-640"])
+        self.assertEqual(bb_cmd[-6:], ["--cleanup-repo", "webapp", "--cleanup-branch", "fix/ex-640", "--cleanup-pr", "392"])
 
 
 if __name__ == "__main__":
