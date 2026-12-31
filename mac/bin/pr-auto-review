@@ -26,6 +26,9 @@ from pathlib import Path
 from typing import Any
 
 CONFIGS_REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(CONFIGS_REPO / "mac" / "lib"))
+import pr_handoffs
+
 DEFAULT_SETTINGS_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-settings.json"
 DEFAULT_SCHEMA_FILE = CONFIGS_REPO / "ai" / "pr-auto-review-schema.json"
 CODEX_REVIEW_MODEL = "gpt-6.2-sol"
@@ -141,6 +144,8 @@ class PullRequest:
     updated_at: str
     url: str
     merge_sha: str = ""
+    changes_requested: bool = False
+    last_change_request_at: str = ""
 
     @property
     def state_key(self) -> str:
@@ -458,7 +463,7 @@ def list_github_prs(
     repo: RepoInfo, pr_id: str | None = None, gh_env: dict[str, str] | None = None
 ) -> list[PullRequest]:
     selection = ["view", pr_id] if pr_id else ["list", "--state", "open"]
-    fields = "number,title,body,author,headRefName,headRefOid,baseRefName,isDraft,updatedAt,url"
+    fields = "number,title,body,author,headRefName,headRefOid,baseRefName,isDraft,updatedAt,url,reviewDecision,reviews"
     if pr_id:
         fields += ",mergeCommit"
     res = run_cmd(
@@ -474,6 +479,7 @@ def list_github_prs(
     prs: list[PullRequest] = []
     for item in [raw] if pr_id else raw:
         author_obj = item.get("author") or {}
+        changes_requested, last_change_request_at = github_change_requests(item)
         prs.append(
             PullRequest(
                 repo=repo,
@@ -489,9 +495,27 @@ def list_github_prs(
                 updated_at=item.get("updatedAt") or "",
                 url=item.get("url") or "",
                 merge_sha=(item.get("mergeCommit") or {}).get("oid") or "",
+                changes_requested=changes_requested,
+                last_change_request_at=last_change_request_at,
             )
         )
     return prs
+
+
+def github_change_requests(pr: dict[str, Any]) -> tuple[bool, str]:
+    """Read decisive review states per reviewer when GitHub has no aggregate decision."""
+    current: dict[str, str] = {}
+    last_requested_at = ""
+    reviews = sorted(pr.get("reviews") or [], key=lambda review: review.get("submittedAt") or "")
+    for review in reviews:
+        state = review.get("state")
+        if state == "CHANGES_REQUESTED":
+            last_requested_at = review.get("submittedAt") or last_requested_at
+        login = (review.get("author") or {}).get("login")
+        if login and state in ("CHANGES_REQUESTED", "APPROVED", "DISMISSED"):
+            current[login.casefold()] = state
+    outstanding = pr.get("reviewDecision") == "CHANGES_REQUESTED" or "CHANGES_REQUESTED" in current.values()
+    return outstanding, last_requested_at
 
 
 def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
@@ -525,6 +549,11 @@ def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
                 is_draft=bool(item.get("draft")),
                 updated_at=item.get("updated_on") or "",
                 url=(links.get("html") or {}).get("href") or "",
+                changes_requested=any(
+                    participant.get("state") == "changes_requested"
+                    for participant in (item.get("participants") or [])
+                    if isinstance(participant, dict)
+                ),
             )
         )
     return prs
@@ -980,20 +1009,30 @@ def should_skip_pr(
     gh_env: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
     entry = state["prs"].get(pr.state_key) or {}
+    if pr_handoffs.is_held(pr.state_key, entry):
+        return True, "human-review"
+    resumed = pr_handoffs.released_decision(pr.state_key, entry.get("reviewed_at") or "")
     review_count = get_review_count(entry)
     pending = pending_ensemble_reviewers(entry)
-    if not pending and review_count >= review_limit(config):
+    head_changed = bool(entry.get("head_sha") and entry.get("head_sha") != pr.head_sha)
+    blocked_verdict = str(entry.get("verdict") or "").strip().casefold() == "request changes"
+    unblock_cap = review_limit(config) + 3
+    allow_unblock_rereview = blocked_verdict and head_changed and review_count < unblock_cap
+    if not resumed and not pending and review_count >= review_limit(config) and not allow_unblock_rereview:
         return True, "review-limit"
     pass_idx = next_review_pass_index(entry)
     focus = REVIEW_PASSES[pass_idx][0]
-    label = f"retry:{'+'.join(pending)} · {focus}" if pending else focus
+    if allow_unblock_rereview and review_count >= review_limit(config):
+        label = f"unblock-rereview · {focus}"
+    else:
+        label = f"retry:{'+'.join(pending)} · {focus}" if pending else focus
     if targeted:
         return False, label
     if config.get("skip_drafts") and pr.is_draft:
         return True, "draft"
     if config.get("skip_self") and gh_user and pr.author_login == gh_user:
         return True, "self-authored"
-    if entry and not pending:
+    if entry and not pending and not resumed:
         if not config.get("rereview_on_new_commit", True):
             return True, "already-reviewed"
         if entry.get("head_sha") == pr.head_sha:
@@ -1353,7 +1392,7 @@ def build_review_prompt(
         "Review the full PR diff through this pass's focus."
     )
     final_pass_note = (
-        f"\n9. **Final automated review pass ({pass_number} of {max_reviews}):** "
+        f"\n10. **Final automated review pass ({pass_number} of {max_reviews}):** "
         "No further automated review will run after this pass. If everything is ready, return `Approve` with an empty "
         "`inline_comments` array to sign off. If actionable issues remain, include as much concrete detail as needed "
         "(exact file/line locations, root cause, recommended fix, and what a human reviewer should verify) so the PR "
@@ -1405,7 +1444,8 @@ def build_review_prompt(
    - `Suggestion`: recommended improvements, maintainability, or non-blocking edge cases/performance ideas.
    - `Nit`: minor style, naming, or wording preferences. Do NOT report `Nit` items unless requested.
    Scope the overview to this pass. Use `Request changes` only for a concrete `Blocking` issue (describe it in the overview if there is no suitable new inline anchor) or when there are {SUGGESTION_BLOCK_THRESHOLD}+ `Suggestion` findings. Use `Approve with comments` when posting fewer than {SUGGESTION_BLOCK_THRESHOLD} `Suggestion` findings and no `Blocking` issues. Use `Approve` with an empty `inline_comments` array when there is no actionable feedback.
-8. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.{final_pass_note}
+8. Set `human_review_required` to true and return `Request changes` whenever you explicitly need a human answer, decision, or verification before either bot should continue, regardless of the finding's severity. State the exact question in the overview. Leave this false for optional suggestions or fixes automation can safely handle. A human answer supplied in this prompt authorizes continuing within that answer.
+9. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.{final_pass_note}
 """
 
 
@@ -1571,9 +1611,17 @@ def format_human_handoff_note(pass_number: int, max_reviews: int) -> str:
     return (
         "### Handing Off to Human Reviewer\n\n"
         f"This was automated review pass {pass_number} of {max_reviews}. "
-        "No further automated reviews will run on this PR. Please have a human reviewer "
-        "review the remaining feedback above and make the final merge decision."
+        "Automated review and fixes are paused. Please review the remaining feedback and record your decision."
     )
+
+
+def notify_human_review(pr: PullRequest) -> None:
+    try:
+        result = run_cmd(pr_handoffs.notify_command(pr.state_key), timeout=10)
+        if result.returncode:
+            log(f"WARN: macOS notification failed for {pr.state_key}")
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"WARN: macOS notification failed for {pr.state_key}: {exc}")
 
 
 def format_summary_body(
@@ -1603,6 +1651,33 @@ def format_inline_body(comment: dict[str, Any]) -> str:
     return f"**[{comment['severity']}]** {comment['body'].strip()}"
 
 
+HUMAN_REVIEW_RE = re.compile(
+    r"\b(?:human (?:review|judgment|verification|decision|sign[- ]off)|manual (?:review|verification|sign[- ]off))\b",
+    re.IGNORECASE,
+)
+EXPLICIT_HUMAN_GATE_RE = re.compile(
+    r"(?<!not )\b(?:requires?|needs?|awaits?|waiting for) (?:a )?(?:human (?:answer|review|judgment|decision|verification|sign[- ]off)|manual (?:verification|sign[- ]off))\b",
+    re.IGNORECASE,
+)
+
+
+def requires_human_review(review: dict[str, Any]) -> bool:
+    if review.get("human_review_required") is True:
+        return True
+    overview = str(review.get("overview") or "")
+    if any(EXPLICIT_HUMAN_GATE_RE.search(text) for text in (
+        overview, *(str(comment.get("body") or "") for comment in review.get("inline_comments") or [])
+    )):
+        return True
+    return any(
+        comment.get("severity") == "Blocking" and HUMAN_REVIEW_RE.search(str(comment.get("body") or ""))
+        for comment in review.get("inline_comments") or []
+    ) or any(
+        "[blocking]" in line.casefold() and HUMAN_REVIEW_RE.search(line)
+        for line in overview.splitlines()
+    )
+
+
 def apply_approval_policy(review: dict[str, Any], *, include_nits: bool = False) -> tuple[dict[str, Any], bool]:
     """Filter nits and enforce the 3-tier approval policy. Returns (updated_review, should_approve)."""
     raw_comments = list(review.get("inline_comments") or [])
@@ -1610,8 +1685,9 @@ def apply_approval_policy(review: dict[str, Any], *, include_nits: bool = False)
     raw_verdict = str(review.get("recommended_verdict") or "")
     blocking_count = sum(1 for c in comments if c.get("severity") == "Blocking")
     suggestion_count = sum(1 for c in comments if c.get("severity") == "Suggestion")
+    human_required = requires_human_review(review)
 
-    if blocking_count > 0 or suggestion_count >= SUGGESTION_BLOCK_THRESHOLD:
+    if human_required or blocking_count > 0 or suggestion_count >= SUGGESTION_BLOCK_THRESHOLD:
         verdict = "Request changes"
         should_approve = False
     elif raw_verdict == "Request changes" and not comments:
@@ -1628,6 +1704,8 @@ def apply_approval_policy(review: dict[str, Any], *, include_nits: bool = False)
     updated = dict(review)
     updated["inline_comments"] = comments
     updated["recommended_verdict"] = verdict
+    if human_required:
+        updated["human_review_required"] = True
     return updated, should_approve
 
 
@@ -1711,7 +1789,9 @@ def post_github_review(
             review["overview"], review["recommended_verdict"], fallback_notes, focus, reviewer, handoff_note=handoff_note
         )
 
-    flag = "--approve" if approve else "--comment"
+    flag = "--approve" if approve else (
+        "--request-changes" if review.get("recommended_verdict") == "Request changes" else "--comment"
+    )
     rev_res = run_cmd(
         ["gh", "pr", "review", pr.pr_id, flag, "--body-file", "-"],
         cwd=pr.repo.path,
@@ -1727,6 +1807,12 @@ def post_github_review(
             input_text=summary_body,
             timeout=60,
             extra_env=gh_env,
+        )
+    if rev_res.returncode != 0 and handoff_note and flag == "--request-changes":
+        log(f"WARN: GitHub could not record a change request for {pr.state_key}; posting the human hold as a comment")
+        rev_res = run_cmd(
+            ["gh", "pr", "review", pr.pr_id, "--comment", "--body-file", "-"],
+            cwd=pr.repo.path, input_text=summary_body, timeout=60, extra_env=gh_env,
         )
     if rev_res.returncode != 0:
         raise RuntimeError(f"gh pr review failed: {rev_res.stderr.strip()}")
@@ -1747,6 +1833,16 @@ def post_bitbucket_review(
     posted_inline = 0
     fallback_notes: list[str] = []
     bot_auth = bitbucket_bot_auth_header(config)
+    if review.get("recommended_verdict") == "Request changes":
+        if bot_auth:
+            ok, err = bitbucket_api_post(pr, bot_auth, f"/pullrequests/{pr.pr_id}/request-changes", {})
+        else:
+            result = run_cmd(["bb", "pullrequest", "request-changes", pr.pr_id], cwd=pr.repo.path, timeout=45)
+            ok, err = result.returncode == 0, result.stderr.strip()
+        if not ok:
+            if not handoff_note:
+                raise RuntimeError(f"Bitbucket request changes failed: {err}")
+            log(f"WARN: Bitbucket could not record a change request for {pr.state_key}; posting the human hold as a comment")
 
     for c in review.get("inline_comments") or []:
         path = c["path"]
@@ -2032,11 +2128,14 @@ def synthesize_reviews(results: list[tuple[str, dict[str, Any]]]) -> tuple[str, 
     inline_comments = _deduplicate_inline_comments(results)
     if inline_comments and verdict == "Approve":
         verdict = "Approve with comments"
-    return "ensemble", {
+    merged = {
         "overview": _merge_overviews(results),
         "recommended_verdict": verdict,
         "inline_comments": inline_comments,
     }
+    if any(requires_human_review(review) for _, review in results):
+        merged["human_review_required"] = True
+    return "ensemble", merged
 
 
 def _run_model_for_reviewer(
@@ -2111,6 +2210,9 @@ def review_single_pr(
             gh_env=gh_env,
             max_reviews=max_reviews,
         )
+        decision = pr_handoffs.released_decision(pr.state_key)
+        if decision:
+            prompt += f"\n## Human answer authorizing resumed automation\n{decision}\n"
         succeeded, errors, run_metrics = _run_reviewers(
             runners, prompt, wt_path, str(config.get("print_timeout", "25m"))
         )
@@ -2148,11 +2250,17 @@ def review_single_pr(
         has_inline_comments = bool(review["inline_comments"])
         completed_pass_count = get_review_count(previous) if is_retry else review_count + 1
         is_final_pass = completed_pass_count >= max_reviews
+        human_required = review.get("human_review_required") is True
         handoff_note = (
             format_human_handoff_note(completed_pass_count, max_reviews)
             if is_final_pass and not should_approve
             else None
         )
+        if human_required:
+            handoff_note = (
+                "### Handing Off to Human Reviewer\n\n"
+                "A human answer is required before automation can continue. Automated review and auto-fix are paused."
+            )
         entry: dict[str, Any] = {
             "head_sha": head_sha,
             "reviewed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -2163,11 +2271,19 @@ def review_single_pr(
             "reviewers": [name for name, _ in succeeded],
             "verdict": verdict,
             "title": pr.title,
+            "url": pr.url,
         }
-        if remaining_pending:
+        if remaining_pending and not handoff_note:
             entry["pending_reviewers"] = remaining_pending
         if handoff_note:
             entry["handed_off"] = True
+        if human_required:
+            entry["human_review_required"] = True
+        if handoff_note and pr_handoffs.hold(
+            pr.state_key, source="review", reason=str(review.get("overview") or ""),
+            title=pr.title, url=pr.url,
+        ):
+            notify_human_review(pr)
         # Record the completed model run before publishing, which can fail partway.
         state["prs"][pr.state_key] = entry
         save_state(state)
@@ -2179,6 +2295,7 @@ def review_single_pr(
                 config=config,
             )
             entry.update(status="reviewed", inline_count=0, folded_count=0)
+            state["prs"][pr.state_key] = entry
             save_state(state)
             log(f"Approved review {completed_pass_count} on {pr.state_key} ({focus}): posted Approved / LGTM.")
             return "approved"
@@ -2207,18 +2324,12 @@ def review_single_pr(
                 pr, review, hunks, focus, effective_reviewer, **bb_kwargs
             )
         entry.update(status="reviewed", inline_count=posted_inline, folded_count=folded)
+        state["prs"][pr.state_key] = entry
         save_state(state)
         suffix = ", handed off to human" if handoff_note else ""
         log(
             f"Posted review {completed_pass_count} on {pr.state_key} ({focus}, {effective_reviewer}): "
             f"verdict={verdict}, inline={posted_inline}, folded={folded}{suffix}"
-        )
-        run_post_review_hooks(
-            pr,
-            config,
-            verdict=verdict,
-            inline_count=posted_inline,
-            handed_off=bool(handoff_note),
         )
         return "approved" if should_approve else "posted"
     finally:
@@ -2333,6 +2444,11 @@ def cmd_list(config: dict[str, Any], state: dict[str, Any], *, as_json: bool = F
                 "title": pr.title,
                 "url": pr.url,
                 "head_sha": pr.head_sha,
+                "source_branch": pr.source_branch,
+                "is_draft": pr.is_draft,
+                "reviewed_head_sha": entry.get("head_sha"),
+                "changes_requested": pr.changes_requested,
+                "last_change_request_at": pr.last_change_request_at,
                 "skip": skip,
                 "reason": reason,
                 "review_count": get_review_count(entry),
@@ -2358,6 +2474,8 @@ def cmd_seed(config: dict[str, Any], state: dict[str, Any]) -> int:
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     for pr in prs:
         prev_entry = state["prs"].get(pr.state_key) or {}
+        if pr_handoffs.is_held(pr.state_key, prev_entry):
+            continue
         state["prs"][pr.state_key] = {
             "head_sha": pr.head_sha,
             "reviewed_at": now,
@@ -2414,7 +2532,7 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
         skip, reason = should_skip_pr(pr, state, config, gh_user, targeted=targeted, gh_env=gh_env)
         if skip:
             if targeted:
-                log(f"Skipping {pr.state_key}: automated review limit reached.")
+                log(f"Skipping {pr.state_key}: {reason}.")
             elif reason.startswith("ci-"):
                 log(f"Skipping {pr.state_key} ({pr.head_sha[:10]}): {reason}")
             continue
@@ -2440,16 +2558,23 @@ def cmd_run(args: argparse.Namespace, config: dict[str, Any], state: dict[str, A
         started = time.monotonic()
         outcome = "failed"
         try:
-            outcome = review_single_pr(
-                pr,
-                config,
-                state,
-                reviewer=args.reviewer,
-                active_reviewers=active_reviewers,
-                target_reviewers=target_reviewers,
-                metrics_by_reviewer=metrics_by_reviewer,
-            )
-            if set(active_reviewers) - set((state["prs"].get(pr.state_key) or {}).get("reviewers") or []):
+            with pr_handoffs.claim(pr.state_key) as claimed:
+                if not claimed or pr_handoffs.is_held(pr.state_key, entry):
+                    outcome = "skipped"
+                    log(f"Skipping {pr.state_key}: human handoff or another bot is active.")
+                    continue
+                outcome = review_single_pr(
+                    pr, config, state, reviewer=args.reviewer,
+                    active_reviewers=active_reviewers, target_reviewers=target_reviewers,
+                    metrics_by_reviewer=metrics_by_reviewer,
+                )
+            completed = state["prs"].get(pr.state_key) or {}
+            if completed.get("verdict") != "Approve":
+                run_post_review_hooks(
+                    pr, config, verdict=completed["verdict"], inline_count=completed["inline_count"],
+                    handed_off=bool(completed.get("handed_off")),
+                )
+            if set(active_reviewers) - set(completed.get("reviewers") or []):
                 failures += 1
         except ReviewQuotaExhausted as exc:
             outcome = "quota-exhausted"
@@ -2500,7 +2625,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--include-nits", action="store_true", help="Post Nit-severity comments (omitted by default).")
     parser.add_argument("--compare-output", type=Path, help="Compare both reviewers without posting and save a JSON report.")
     parser.add_argument("--head", help="Expected full PR head SHA for a comparison.")
+    parser.add_argument("--resume-human-review", metavar="PR_KEY", help="Release a human hold, e.g. github:oneTrickUI#169.")
+    parser.add_argument("--decision", help="Human answer authorizing the bots to resume.")
     args = parser.parse_args()
+    if args.resume_human_review:
+        if not pr_handoffs.KEY.fullmatch(args.resume_human_review) or not (args.decision or "").strip():
+            parser.error("--resume-human-review requires a platform:repo#number key and a nonempty --decision.")
+        if args.repo or args.pr or args.compare_output or args.dry_run or args.list or args.seed or args.ci_failures or args.reviewer:
+            parser.error("--resume-human-review is a separate operation.")
+    elif args.decision is not None:
+        parser.error("--decision requires --resume-human-review.")
     if (args.reviewer or args.compare_output or args.ci_failures) and not (args.repo and args.pr):
         parser.error("--reviewer, --ci-failures, and comparisons require both --repo and --pr.")
     if args.compare_output and (args.dry_run or args.list or args.seed or args.reviewer):
@@ -2560,6 +2694,18 @@ def run_post_review_hooks(
 
 def main() -> int:
     args = parse_args()
+    if args.resume_human_review:
+        key = args.resume_human_review
+        with pr_handoffs.claim(key) as claimed:
+            if not claimed:
+                log(f"Cannot resume {key} while a bot is active.")
+                return 1
+            legacy = next((entry for name, entry in load_state()["prs"].items() if name.casefold() == key.casefold()), {})
+            if not pr_handoffs.resume(key, args.decision.strip(), legacy):
+                log(f"No human hold found for {key}.")
+                return 1
+        log(f"Human answer recorded for {key}. Automation may resume.")
+        return 0
     config = load_config()
     if args.include_nits:
         config["include_nits"] = True
@@ -2581,7 +2727,13 @@ def main() -> int:
             log(f"ERROR: expected one PR #{args.pr} in {args.repo}, found {len(candidates)}.")
             return 1
         try:
-            return compare_reviewers(candidates[0], config, load_state(), args.compare_output, args.head)
+            pr = candidates[0]
+            with pr_handoffs.claim(pr.state_key) as claimed:
+                state = load_state()
+                if not claimed or pr_handoffs.is_held(pr.state_key, state["prs"].get(pr.state_key)):
+                    log(f"Skipping {pr.state_key}: human handoff or another bot is active.")
+                    return 1
+                return compare_reviewers(pr, config, state, args.compare_output, args.head)
         except Exception as exc:
             log(f"ERROR comparing {candidates[0].state_key}: {exc}")
             return 1

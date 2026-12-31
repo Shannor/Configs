@@ -32,6 +32,7 @@ class AutoReviewTests(unittest.TestCase):
         state_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(auto_review, "STATE_DIR", state_dir))
         self.enterContext(patch.object(auto_review, "STATE_FILE", state_dir / "state.json"))
+        self.enterContext(patch.object(auto_review.pr_handoffs, "ROOT", state_dir / "handoffs"))
         self.enterContext(patch.object(auto_review, "BITBUCKET_CREDENTIALS_FILE", state_dir / "credentials.toml"))
         self.enterContext(
             patch.dict(auto_review._GITHUB_APP_CACHE, {"installations": {}, "tokens": {}, "app_logins": {}}, clear=True)
@@ -120,6 +121,65 @@ class AutoReviewTests(unittest.TestCase):
         self.assertEqual(entry["status"], "reviewed")
         self.assertEqual(entry["verdict"], "Approve")
         self.assertNotIn("handed_off", entry)
+
+    def test_blocking_human_handoff_on_first_pass_overrides_approval(self) -> None:
+        self.model.return_value = {
+            "overview": "Which behavior should users see in this case?",
+            "recommended_verdict": "Approve with comments",
+            "human_review_required": True,
+            "inline_comments": [
+                {"path": "app.ts", "line": 1, "side": "RIGHT", "severity": "Suggestion", "body": "Ask the product owner."},
+            ],
+        }
+        with (
+            patch.object(auto_review, "notify_human_review") as notify,
+            patch.object(auto_review, "run_post_review_hooks") as hooks,
+        ):
+            self.assertEqual(self.run_review(reviewer="ensemble"), 0)
+            notify.assert_called_once_with(self.pr)
+            self.assertTrue(hooks.call_args.kwargs["handed_off"])
+            self.assertIn("Handing Off to Human Reviewer", self.github.call_args.kwargs["handoff_note"])
+            self.assertFalse(self.github.call_args.kwargs.get("approve", False))
+            entry = auto_review.load_state()["prs"][self.pr.state_key]
+            self.assertEqual(entry["verdict"], "Request changes")
+            self.assertEqual(entry["review_count"], 1)
+            self.assertTrue(entry["human_review_required"])
+
+            self.pr = dataclasses.replace(self.pr, head_sha="head-2")
+            self.assertEqual(self.run_review(reviewer="ensemble"), 0)
+            self.assertEqual(self.run_review(reviewer="ensemble", targeted=True), 0)
+            self.model.assert_called_once()
+            notify.assert_called_once()
+            self.assertTrue(auto_review.pr_handoffs.is_held(self.pr.state_key))
+
+            with auto_review.pr_handoffs.claim(self.pr.state_key) as claimed:
+                self.assertTrue(claimed)
+                self.assertTrue(auto_review.pr_handoffs.resume(self.pr.state_key, "Keep the existing behavior.", entry))
+            self.model.return_value = CLEAN_REVIEW
+            self.assertEqual(self.run_review(reviewer="ensemble", targeted=True), 0)
+            self.assertIn("Keep the existing behavior.", self.model.call_args.args[0])
+            self.assertEqual(auto_review.load_state()["prs"][self.pr.state_key]["verdict"], "Approve")
+            self.assertFalse(auto_review.pr_handoffs.is_held(self.pr.state_key))
+
+    def test_github_review_history_tracks_requests_without_an_aggregate_decision(self) -> None:
+        request = {"author": {"login": "reviewer"}, "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-30T23:12:26Z"}
+        comment = dict(request, state="COMMENTED", submittedAt="2026-12-30T23:15:00Z")
+        other_approval = dict(request, author={"login": "other"}, state="APPROVED", submittedAt="2026-12-30T23:20:00Z")
+        same_approval = dict(other_approval, author={"login": "reviewer"}, submittedAt="2026-12-30T23:25:55Z")
+        pr = {"reviewDecision": "", "reviews": [other_approval, request, comment]}
+        self.assertEqual(auto_review.github_change_requests(pr), (True, request["submittedAt"]))
+        pr["reviews"].append(same_approval)
+        self.assertEqual(auto_review.github_change_requests(pr), (False, request["submittedAt"]))
+
+    def test_native_change_request_when_review_has_no_inline_comments(self) -> None:
+        self.post_github_review(self.pr, self.pr.head_sha, BLOCKING_REVIEW, {}, "Safety", "agy")
+        self.assertIn(["gh", "pr", "review", "42", "--request-changes", "--body-file", "-"], self.command_calls())
+
+        self.command.reset_mock()
+        with patch.object(auto_review, "bitbucket_bot_auth_header", return_value=None):
+            self.post_bitbucket_review(self.pr, BLOCKING_REVIEW, {}, "Safety", "agy")
+        self.assertIn(["bb", "pullrequest", "request-changes", "42"], self.command_calls())
+        self.assertFalse(any("approve" in command for command in self.command_calls()))
 
     def test_final_pass_with_findings_hands_off_to_human(self) -> None:
         self.model.return_value = BLOCKING_REVIEW
@@ -1057,3 +1117,38 @@ class AutoReviewTests(unittest.TestCase):
             handed_off=True,
         )
         self.command.assert_not_called()
+
+    def test_blocked_pr_rereviews_on_new_commit_past_review_limit(self) -> None:
+        limit = auto_review.review_limit(self.config)
+        # Blocked PR with a new commit SHA continues reviewing to unblock it.
+        blocked_state = {
+            "prs": {
+                self.pr.state_key: {
+                    "status": "reviewed",
+                    "review_count": limit,
+                    "head_sha": "old-sha",
+                    "verdict": "Request changes",
+                }
+            }
+        }
+        skip, reason = auto_review.should_skip_pr(self.pr, blocked_state, self.config, "")
+        self.assertFalse(skip)
+        self.assertIn("unblock-rereview", reason)
+
+        # Unchanged HEAD still skips so it does not spin.
+        same_sha = {"prs": {self.pr.state_key: dict(blocked_state["prs"][self.pr.state_key], head_sha=self.pr.head_sha)}}
+        skip, reason = auto_review.should_skip_pr(self.pr, same_sha, self.config, "")
+        self.assertTrue(skip)
+        self.assertEqual(reason, "review-limit")
+
+        # Hard cap (limit + 3) prevents infinite loops.
+        capped = {"prs": {self.pr.state_key: dict(blocked_state["prs"][self.pr.state_key], review_count=limit + 3)}}
+        skip, reason = auto_review.should_skip_pr(self.pr, capped, self.config, "")
+        self.assertTrue(skip)
+        self.assertEqual(reason, "review-limit")
+
+        # Approved PRs still stop at the normal review limit.
+        approved = {"prs": {self.pr.state_key: dict(blocked_state["prs"][self.pr.state_key], verdict="Approve")}}
+        skip, reason = auto_review.should_skip_pr(self.pr, approved, self.config, "")
+        self.assertTrue(skip)
+        self.assertEqual(reason, "review-limit")
