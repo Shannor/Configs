@@ -7,6 +7,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 CONFIGS_REPO = Path(__file__).resolve().parents[2]
 loader = importlib.machinery.SourceFileLoader("pr_webhook", str(CONFIGS_REPO / "mac/bin/pr-webhook"))
@@ -104,6 +105,36 @@ class PrWebhookTests(unittest.TestCase):
             },
         )
         self.assertEqual(bb_cmd[-6:], ["--cleanup-repo", "webapp", "--cleanup-branch", "fix/ex-640", "--cleanup-pr", "392"])
+
+    def test_issue_comment_from_human_resumes_held_github_pr(self) -> None:
+        with patch.object(mod, "maybe_resume_held_github_pr", return_value=True) as resume_mock:
+            cmd = mod.dispatch_github_event(
+                "issue_comment",
+                {
+                    "action": "created",
+                    "repository": {"name": "OneTrick"},
+                    "issue": {"number": 182, "pull_request": {"url": "https://api.github.com/repos/Shannor/OneTrick/pulls/182"}},
+                    "comment": {"user": {"login": "Shannor"}, "body": "Proceed without read scope."},
+                },
+            )
+        resume_mock.assert_called_once_with("oneTrick", "182", "Shannor", "Proceed without read scope.")
+        self.assertEqual(cmd[-4:], ["--repo", "oneTrick", "--pr", "182"])
+        self.assertTrue(cmd[0].endswith("pr-auto-fix"))
+
+        # Plain GitHub issues (not PRs) are ignored.
+        with patch.object(mod, "maybe_resume_held_github_pr") as resume_mock:
+            self.assertIsNone(
+                mod.dispatch_github_event(
+                    "issue_comment",
+                    {
+                        "action": "created",
+                        "repository": {"name": "OneTrick"},
+                        "issue": {"number": 9},
+                        "comment": {"user": {"login": "Shannor"}, "body": "note"},
+                    },
+                )
+            )
+        resume_mock.assert_not_called()
 
 
 if __name__ == "__main__":

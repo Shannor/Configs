@@ -71,6 +71,36 @@ def _find_repo_path(repo_name: str) -> Path | None:
 
 
 PR_MEDIA_UPLOAD_BIN = Path.home() / ".local" / "bin" / "pr-media-upload"
+HUMAN_APPROVERS = {"shannor"}
+REVIEW_STATE_FILE = Path.home() / ".local" / "state" / "pr-auto-review" / "state.json"
+
+
+def maybe_resume_held_github_pr(repo: str, pr_id: str, author: str, body: str) -> bool:
+    """Resume a held GitHub PR when a human approver posts a top-level decision comment."""
+    if not (repo and pr_id and body.strip()):
+        return False
+    if author.strip().casefold() not in HUMAN_APPROVERS:
+        return False
+    if "<!-- pr-auto-fix -->" in body or "<!-- pr-auto-review -->" in body:
+        return False
+    lib_dir = str(Path(__file__).resolve().parents[1] / "lib")
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import pr_handoffs
+
+    key = f"github:{repo}#{pr_id}"
+    legacy: dict[str, Any] = {}
+    if REVIEW_STATE_FILE.is_file():
+        try:
+            legacy = ((json.loads(REVIEW_STATE_FILE.read_text(encoding="utf-8")).get("prs") or {}).get(key)) or {}
+        except (OSError, json.JSONDecodeError):
+            legacy = {}
+    if not pr_handoffs.is_held(key, legacy):
+        return False
+    resumed = pr_handoffs.resume(key, body.strip(), legacy)
+    if resumed:
+        print(f"[pr-webhook] resumed held PR {key} from human comment by {author}", flush=True)
+    return resumed
 
 
 def cleanup_pr_media(repo_names: list[str], pr_id: str) -> None:
@@ -168,6 +198,17 @@ def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | No
         pr_id = str((payload.get("pull_request") or {}).get("number") or "").strip()
         if repo and pr_id:
             return [str(PR_AUTO_FIX_BIN), "--repo", repo, "--pr", pr_id]
+
+    if event == "issue_comment" and payload.get("action") == "created":
+        issue = payload.get("issue") or {}
+        if issue.get("pull_request"):
+            comment = payload.get("comment") or {}
+            author = str(((comment.get("user") or {}).get("login")) or "")
+            body = str(comment.get("body") or "")
+            pr_id = str(issue.get("number") or "").strip()
+            if maybe_resume_held_github_pr(repo, pr_id, author, body):
+                return [str(PR_AUTO_FIX_BIN), "--repo", repo, "--pr", pr_id]
+        return None
 
     if event == "check_suite" and payload.get("action") == "completed":
         cs = payload.get("check_suite") or {}
