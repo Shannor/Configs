@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import errno
 import json
+import plistlib
 import re
 import subprocess
 import sys
@@ -379,6 +380,7 @@ def page(title, body, project=None, *, live=False):
         f'<a href="/{key}"' + (' aria-current="page"' if key == project else '') + f'>{name}</a>'
         for key, name in PROJECT_NAMES.items()
     )
+    jobs_current = ' aria-current="page"' if project == "jobs" else ""
     live_script = '<script src="/live.js" defer></script>' if live else ""
     graph_scripts = (
         '<script src="/vendor/cytoscape-3.35.1.min.js" defer></script>'
@@ -392,7 +394,7 @@ def page(title, body, project=None, *, live=False):
 <title>{h(title)} · Factory desk</title><link rel="stylesheet" href="/style.css">{graph_scripts}{live_script}</head>
 <body><header class="topbar"><div class="shell bar-inner">
 <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Factory desk</a>
-<nav aria-label="Projects">{project_links}<a href="/#audits">Audits</a></nav>{live_status}
+<nav aria-label="Projects">{project_links}<a href="/jobs"{jobs_current}>Jobs</a><a href="/#audits">Audits</a></nav>{live_status}
 </div></header><main class="shell">{body}</main></body></html>'''
 
 
@@ -676,6 +678,131 @@ def worktree_page(key):
     <ul class="paths">{checkout}</ul></section>''', project)
 
 
+def fmt_schedule(plist):
+    parts = []
+    interval = plist.get("StartInterval")
+    if isinstance(interval, int) and interval > 0:
+        if interval % 3600 == 0:
+            parts.append(f"Every {interval // 3600}h")
+        elif interval % 60 == 0:
+            parts.append(f"Every {interval // 60}m")
+        else:
+            parts.append(f"Every {interval}s")
+    cal = plist.get("StartCalendarInterval")
+    cal_items = cal if isinstance(cal, list) else ([cal] if isinstance(cal, dict) else [])
+    for entry in cal_items:
+        if not isinstance(entry, dict):
+            continue
+        hour = entry.get("Hour")
+        minute = entry.get("Minute", 0)
+        if isinstance(hour, int):
+            parts.append(f"Daily {hour:02d}:{int(minute):02d}")
+    if plist.get("KeepAlive"):
+        parts.append("KeepAlive")
+    if plist.get("RunAtLoad"):
+        parts.append("RunAtLoad")
+    return " · ".join(parts) or "Manual"
+
+
+def last_log_summary(path_str):
+    if not path_str:
+        return "", ""
+    path = Path(path_str)
+    if not path.is_file():
+        return "", ""
+    try:
+        updated = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.timezone.utc).astimezone().strftime("%b %d · %H:%M")
+        with path.open("rb") as fp:
+            fp.seek(0, 2)
+            size = fp.tell()
+            fp.seek(max(0, size - 4096))
+            lines = [line.strip() for line in fp.read().decode("utf-8", errors="replace").splitlines() if line.strip()]
+        return updated, short_detail(lines[-1]) if lines else ""
+    except OSError:
+        return "", ""
+
+
+def launchctl_map():
+    result = {}
+    try:
+        proc = subprocess.run(["/bin/launchctl", "list"], capture_output=True, text=True, timeout=5)
+        for line in proc.stdout.splitlines()[1:]:
+            cols = line.split("\t")
+            if len(cols) == 3:
+                pid, exit_code, label = cols
+                result[label] = (pid if pid != "-" else None, exit_code)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return result
+
+
+def jobs_page():
+    loaded = launchctl_map()
+    agents_dir = Path.home() / "Library" / "LaunchAgents"
+    plists = sorted(agents_dir.glob("com.shannortrotty.*.plist"))
+    rows = []
+    for path in plists:
+        is_symlink = path.is_symlink()
+        try:
+            data = plistlib.loads(path.read_bytes())
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            data = {}
+        label = str(data.get("Label") or path.stem)
+        short_name = label.removeprefix("com.shannortrotty.")
+        pid, exit_code = loaded.get(label, (None, None))
+        if label not in loaded:
+            status_pill = '<span class="pill">Not loaded</span>'
+        elif pid:
+            status_pill = f'<span class="pill flag-pill-on">Running · PID {h(pid)}</span>'
+        else:
+            status_pill = '<span class="pill flag-pill-off">Loaded</span>'
+        symlink_pill = '<span class="pill">Symlink (TCC risk)</span>' if is_symlink else ""
+        exit_note = f"exit {exit_code}" if exit_code not in (None, "0") else ("exit 0" if exit_code == "0" else "")
+        schedule = fmt_schedule(data)
+        prog_args = " ".join(str(a) for a in (data.get("ProgramArguments") or []))
+        log_path = str(data.get("StandardOutPath") or data.get("StandardErrorPath") or "")
+        log_updated, log_tail = last_log_summary(log_path)
+        meta = [f'<span class="ticket">{h(short_name)}</span>', status_pill]
+        if symlink_pill:
+            meta.append(symlink_pill)
+        if exit_note:
+            meta.append(f'<span class="subtle">{h(exit_note)}</span>')
+        meta.append(f'<span class="subtle">{h(schedule)}</span>')
+        detail_lines = []
+        if prog_args:
+            detail_lines.append(f'<p class="subtle path">{h(prog_args)}</p>')
+        if log_tail:
+            detail_lines.append(f'<p class="subtle">Last log ({h(log_updated)}): {h(log_tail)}</p>')
+        elif log_path:
+            detail_lines.append(f'<p class="subtle path">Log: {h(log_path)}</p>')
+        rows.append(f'''<li class="attention-row"><div><div class="issue-meta">{"".join(meta)}</div>
+            {"".join(detail_lines)}</div></li>''')
+
+    agent_html = f'<ul class="attention-list">{"".join(rows)}</ul>' if rows else '<p class="empty">No com.shannortrotty.* LaunchAgents found.</p>'
+
+    cron_lines = []
+    try:
+        proc = subprocess.run(["/usr/bin/crontab", "-l"], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0:
+            cron_lines = [line.strip() for line in proc.stdout.splitlines() if line.strip() and not line.strip().startswith("#")]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    cron_html = (
+        '<ul class="attention-list">' + "".join(f'<li class="attention-row"><p class="path">{h(line)}</p></li>' for line in cron_lines) + "</ul>"
+        if cron_lines else '<p class="empty">No crontab entries configured for this user.</p>'
+    )
+
+    return page("Jobs", f'''
+<section class="intro"><div><h1>Jobs</h1><p>Local LaunchAgents and cron schedules wired up on this Mac.</p></div>
+<a class="refresh" href="/jobs">Refresh <span aria-hidden="true">↻</span></a></section>
+<section class="panel" id="launch-agents" data-live-panel><div class="panel-head"><div><h2>LaunchAgents</h2>
+<p>~/Library/LaunchAgents/com.shannortrotty.*.plist</p></div><span class="count">{len(rows)}</span></div>
+{agent_html}</section>
+<section class="panel detail-panel" id="cron-jobs" data-live-panel><div class="panel-head"><div><h2>Cron jobs</h2>
+<p>User crontab</p></div><span class="count">{len(cron_lines)}</span></div>
+{cron_html}</section>''', "jobs", live=True)
+
+
 def audit_page(date, name="SUMMARY.md"):
     if date not in {day.isoformat() for day in report_dates()} or not REPORT_NAME.fullmatch(name):
         return None
@@ -798,6 +925,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         content_type = "text/html; charset=utf-8"
         if path == "/":
             body = overview()
+        elif path == "/jobs":
+            body = jobs_page()
         elif path[1:] in PROJECT_NAMES:
             phase = parse_qs(request.query).get("phase", [None])[0]
             body = dashboard(path[1:], phase if phase in {key for key, _, _ in PHASES} else None)
