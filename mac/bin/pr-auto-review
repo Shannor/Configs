@@ -918,37 +918,46 @@ def check_circleci_ci(pr: PullRequest, config: dict[str, Any]) -> tuple[bool, st
     if not matching:
         return False, "ci-pending"
 
-    pipeline = matching[0]
-    if str(pipeline.get("state") or "").lower() in {"errored"}:
-        return False, "ci-failed"
-    pid = str(pipeline.get("id") or "").strip()
-    if not pid:
-        return False, "ci-pending"
+    all_statuses: set[str] = set()
+    has_pending = False
+    for pipeline in matching:
+        p_state = str(pipeline.get("state") or "").lower()
+        if p_state == "errored":
+            return False, "ci-failed"
+        if p_state == "pending":
+            has_pending = True
+            continue
+        pid = str(pipeline.get("id") or "").strip()
+        if not pid:
+            has_pending = True
+            continue
 
-    wf_req = urllib.request.Request(
-        f"https://circleci.com/api/v2/pipeline/{pid}/workflow",
-        headers={"Circle-Token": token},
-    )
-    try:
-        with urllib.request.urlopen(wf_req, timeout=20) as resp:
-            wf_page = json.loads(resp.read().decode("utf-8") or "{}")
-    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
-        log(f"WARN: CircleCI workflow lookup failed for {pr.state_key}: {exc}")
-        return False, "ci-error"
+        wf_req = urllib.request.Request(
+            f"https://circleci.com/api/v2/pipeline/{pid}/workflow",
+            headers={"Circle-Token": token},
+        )
+        try:
+            with urllib.request.urlopen(wf_req, timeout=20) as resp:
+                wf_page = json.loads(resp.read().decode("utf-8") or "{}")
+        except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+            log(f"WARN: CircleCI workflow lookup failed for {pr.state_key}: {exc}")
+            return False, "ci-error"
 
-    workflows = [w for w in (wf_page.get("items") or []) if isinstance(w, dict)]
-    if not workflows:
-        return False, "ci-pending"
-    statuses = {str(w.get("status") or "").lower() for w in workflows}
-    if statuses & CIRCLECI_FAIL_STATUSES:
+        workflows = [w for w in (wf_page.get("items") or []) if isinstance(w, dict)]
+        if not workflows:
+            has_pending = True
+            continue
+        all_statuses.update(str(w.get("status") or "").lower() for w in workflows)
+
+    if all_statuses & CIRCLECI_FAIL_STATUSES:
         failed_jobs = fetch_circleci_failure_details(pr, config)
         if failed_jobs:
             summary = ", ".join(f"{j['name']} ({j['status']})" for j in failed_jobs[:5])
             log(f"CircleCI failed on {pr.state_key}: {summary}")
         return False, "ci-failed"
-    if statuses & {"running", "on_hold", "not_run", "queued"}:
+    if has_pending or (all_statuses & {"running", "on_hold", "not_run", "queued"}):
         return False, "ci-pending"
-    if statuses == {"success"}:
+    if all_statuses == {"success"}:
         return True, "ci-passed"
     return False, "ci-pending"
 

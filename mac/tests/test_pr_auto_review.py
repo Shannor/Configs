@@ -358,6 +358,19 @@ class AutoReviewTests(unittest.TestCase):
         with patch.object(auto_review.urllib.request, "urlopen", side_effect=make_opener(p_ok, [{"status": "success"}])):
             self.assertEqual(auto_review.check_circleci_ci(pr, cfg), (True, "ci-passed"))
 
+        p_multi = [
+            {"id": "pid-1", "state": "created", "vcs": {"revision": "abc123def456"}},
+            {"id": "pid-2", "state": "created", "vcs": {"revision": "abc123def456"}},
+        ]
+        def open_multi(req, timeout=20):
+            if "/pipeline/pid-1/workflow" in req.full_url:
+                return FakeResp({"items": [{"status": "success"}]})
+            if "/pipeline/pid-2/workflow" in req.full_url:
+                return FakeResp({"items": [{"status": "running"}]})
+            return FakeResp({"items": p_multi})
+        with patch.object(auto_review.urllib.request, "urlopen", side_effect=open_multi):
+            self.assertEqual(auto_review.check_circleci_ci(pr, cfg), (False, "ci-pending"))
+
     def test_fetch_circleci_failure_details_returns_failed_jobs_and_urls(self) -> None:
         pr = auto_review.PullRequest(
             repo=auto_review.RepoInfo("backend", self.pr.repo.path, "bitbucket", "git@bitbucket.org:yeroinc/backend.git"),
