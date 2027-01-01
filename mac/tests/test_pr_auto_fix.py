@@ -148,5 +148,18 @@ class PrAutoFixTests(unittest.TestCase):
         self.assertTrue(any(a.startswith("user.email=") for a in bb_args))
 
 
+    def test_filter_threads_skips_non_blocking_on_approved_pr(self) -> None:
+        suggestion = mod.ReviewThread("t1", "1", "a.ts", 10, "bot", "**[Suggestion]** minor style tweak")
+        blocking = mod.ReviewThread("t2", "2", "a.ts", 20, "bot", "**[Blocking]** real bug")
+        human = mod.ReviewThread("t3", "3", "", None, "Shannor", "Please adjust spacing", is_top_level=True)
+        threads = [suggestion, blocking, human]
+
+        approved = mod.filter_threads_for_verdict(threads, {"verdict": "Approve with comments"})
+        self.assertEqual([t.thread_id for t in approved], ["t2", "t3"])
+
+        req_changes = mod.filter_threads_for_verdict(threads, {"verdict": "Request changes"})
+        self.assertEqual([t.thread_id for t in req_changes], ["t1", "t2", "t3"])
+
+
 if __name__ == "__main__":
     unittest.main()

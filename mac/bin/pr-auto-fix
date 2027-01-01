@@ -903,6 +903,13 @@ def pause_for_human(pr: PullRequest, reason: str, gh_env: dict[str, str] | None)
         log(f"WARN: could not post the human handoff for {pr.state_key}: {result.stderr.strip()[:200]}")
 
 
+def filter_threads_for_verdict(threads: list[ReviewThread], review_entry: dict[str, Any] | None) -> list[ReviewThread]:
+    verdict = str((review_entry or {}).get("verdict") or "")
+    if verdict not in ("Approve", "Approve with comments"):
+        return threads
+    return [t for t in threads if t.is_top_level or "[blocking]" in t.body.casefold()]
+
+
 def handle_pr(
     pr: PullRequest,
     threads: list[ReviewThread],
@@ -1085,6 +1092,7 @@ def main() -> int:
                     continue
                 seen = set(entry.get("handled_threads") or [])
                 threads = [t for t in fetch_unresolved_threads(pr, gh_env=gh_env) if not t.already_handled and t.thread_id not in seen]
+                threads = filter_threads_for_verdict(threads, review_entries.get(pr.state_key))
                 if threads:
                     eligible.append((pr, threads, gh_env))
 
