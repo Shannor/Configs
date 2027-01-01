@@ -486,7 +486,7 @@ def review_priority(groups, snapshot):
                 f'<details class="more" data-disclosure="more-pr-approvals"><summary>Show {len(approvals) - 3} more approved PRs</summary>'
                 f'<ul class="attention-list">{rows(approvals[3:])}</ul></details>'
             )
-        sections.append(f'<section class="priority-group"><h3>Automated review passed</h3><ul class="attention-list">{rows(approvals[:3])}</ul>{more}</section>')
+        sections.append(f'<section class="priority-group"><h3>Ready to merge</h3><ul class="attention-list">{rows(approvals[:3])}</ul>{more}</section>')
     content = "".join(sections) or '<p class="empty">No handoffs or approved PRs in the current snapshots.</p>'
     return f'''<section class="panel priority-panel" id="your-review" data-live-panel>
         <div class="panel-head"><h2>Needs your review</h2><span class="count">{len(handoffs) + len(approvals)}</span></div>
