@@ -78,3 +78,22 @@ async function refreshPanels() {
 showStatus("Connecting", false);
 events.addEventListener("snapshots", refreshPanels);
 events.addEventListener("error", () => showStatus("Reconnecting", false));
+
+document.addEventListener("submit", (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement)) return;
+  const action = form.getAttribute("action");
+  if (action !== "/flags/toggle" && action !== "/flags/refresh") return;
+  const panel = form.closest("#feature-flags");
+  const button = form.querySelector("button[type='submit']");
+  if (button) {
+    const label = button.textContent.trim();
+    if (action === "/flags/refresh") button.textContent = "Refreshing…";
+    else if (label === "Enable") button.textContent = "Enabling…";
+    else if (label === "Disable") button.textContent = "Disabling…";
+  }
+  panel?.setAttribute("aria-busy", "true");
+  for (const btn of (panel || form).querySelectorAll("button[type='submit']")) {
+    btn.disabled = true;
+  }
+});

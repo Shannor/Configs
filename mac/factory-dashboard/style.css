@@ -98,6 +98,7 @@ h2 { font-size: 1.13rem; letter-spacing: -.025em; }
 .ide-action button { font: inherit; font-size: .78rem; color: var(--accent); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; cursor: pointer; }
 .ide-action button:hover { border-color: var(--accent); }
 .ide-action button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ide-action button:disabled { opacity: .6; cursor: progress; }
 .flag-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 0; }
 .flag-row + .flag-row { border-top: 1px solid var(--line); }
 .flag-info { min-width: 0; }
