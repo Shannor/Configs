@@ -486,7 +486,7 @@ def build_agent_prompt(pr: PullRequest, threads: list[ReviewThread], deferred_to
         )
     return (
         f"You are fixing review comments on PR #{pr.pr_id} ({pr.title}) in `{pr.repo.name}`.\n\n"
-        "Follow these skills if applicable: `pr-comments-review`, `use-modern-go` (for `.go`), "
+        "Follow these skills if applicable: `human-handoffs` (for any `human_review` reason), `pr-comments-review`, `use-modern-go` (for `.go`), "
         "and `react-typescript-review` (for `.ts`/`.tsx`).\n\n"
         "Rules:\n"
         "- Only fix comments that are clear, well-scoped, and safe to change without product or architectural judgment.\n"
@@ -494,7 +494,10 @@ def build_agent_prompt(pr: PullRequest, threads: list[ReviewThread], deferred_to
         "(e.g., reordering work before validation that wastes calls on early returns), an out-of-scope nice-to-have, "
         "or a repeat of a previously deferred architectural topic listed below.\n"
         "- If a comment is complex, ambiguous, high-risk (auth, schema migration, concurrency, cross-service contract), "
-        "or requires a NEW human design decision, DO NOT edit code for it — mark `decision: \"human_review\"` with a concise reason.\n"
+        "or requires a NEW human design decision, DO NOT edit code for it — mark `decision: \"human_review\"`.\n"
+        "- Every `human_review` reason must be in plain English (follow `human-handoffs`): start with importance "
+        "(`Blocker`, `Important`, or `Low`) + user impact, ask 1 simple question with no jargon, give 2 short numbered options "
+        "(recommended first), and put any file path/code reference at the end under `Details:`.\n"
         "- Classify all threads before editing. If any needs a human decision, leave the entire worktree unedited and state the question.\n"
         "- Work only in this checkout. The runner handles commits, pushes, comments, and review state.\n"
         "- Keep edits minimal and strictly scoped to the feedback.\n"
