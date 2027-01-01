@@ -9,6 +9,10 @@
       "type": "string",
       "enum": ["Approve", "Approve with comments", "Comment only", "Request changes"]
     },
+    "human_review_required": {
+      "type": "boolean",
+      "description": "True only when an unresolved blocking finding requires human judgment or verification before merge."
+    },
     "inline_comments": {
       "type": "array",
       "items": {
@@ -42,5 +46,5 @@
     }
   },
   "additionalProperties": false,
-  "required": ["overview", "recommended_verdict", "inline_comments"]
+  "required": ["overview", "recommended_verdict", "human_review_required", "inline_comments"]
 }

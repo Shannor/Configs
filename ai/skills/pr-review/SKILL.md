@@ -15,6 +15,18 @@ Perform a structured, high-signal code review on an existing Pull Request across
 
 When a PR has comments from `pr-auto-review`, read them as findings from individual focused passes. Verify earlier blockers against the current PR head, avoid duplicate comments, and cover all applicable review dimensions before recommending a verdict. Requested manual reviews are independent of the automated runner's three-pass limit.
 
+## Factory human-review hold
+
+- Treat an explicit request for a human answer, decision, or required verification as a handoff regardless of the finding’s severity. State the exact question and recommend **Request changes**. Optional feedback that needs no answer can still accompany approval.
+- Both Factory bots pause on a human hold, including targeted runs and runs against newer commits. During a human-directed review, inspection and drafting can help the user answer. Keep the existing review, hold, and unresolved threads in place while the question is open.
+- After the human gives an answer and explicitly asks to resume automation, record their answer with:
+
+  ```sh
+  pr-auto-review --resume-human-review 'github:REPO#NUMBER' --decision 'The human’s answer'
+  ```
+
+  Use `bitbucket:REPO#NUMBER` for Bitbucket. The command records the answer locally and releases both bots.
+
 ---
 
 ## Core Philosophy

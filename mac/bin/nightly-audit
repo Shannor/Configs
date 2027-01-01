@@ -52,6 +52,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "jobs": list(DEFAULT_JOBS),
     "digest_days": 1,
     "docs_drift_days": 14,
+    "report_retention_days": 14,
     "large_file_lines": 350,
     "open_draft_prs": False,
 }
@@ -256,12 +257,25 @@ def call_lmstudio(
     return str(message).strip(), usage
 
 
+def warning_category(message: str) -> str:
+    if "nodename nor servname provided" in message or "Temporary failure in name resolution" in message:
+        return "DNS resolution"
+    if "op read failed" in message:
+        return "1Password secret lookup"
+    if "GitHub auth failed" in message and "/installation failed (404)" in message:
+        return "GitHub App installation lookup (404)"
+    if "bb pr list failed" in message and "Token is invalid, expired, or not supported" in message:
+        return "Bitbucket token rejected"
+    return "Other warnings"
+
+
 def collect_digest_data(days: int = 1) -> dict[str, Any]:
     cutoff = dt.datetime.now() - dt.timedelta(days=days)
     cutoff_str = cutoff.strftime("%Y-%m-%d %H:%M:%S")
 
     metrics_rows: list[dict[str, Any]] = []
     warnings: list[str] = []
+    warning_groups: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
     handed_off_events: list[str] = []
 
@@ -286,7 +300,14 @@ def collect_digest_data(days: int = 1) -> dict[str, Any]:
             elif "ERROR" in msg:
                 errors.append(f"[{lm.group('ts')}] {msg[:240]}")
             elif "WARN:" in msg and "Bitbucket commit status auth not configured" not in msg:
-                warnings.append(f"[{lm.group('ts')}] {msg[:240]}")
+                timestamp = lm.group("ts")
+                warnings.append(f"[{timestamp}] {msg[:240]}")
+                group = warning_groups.setdefault(warning_category(msg), {
+                    "count": 0, "first_seen": timestamp, "last_seen": timestamp,
+                })
+                group["count"] += 1
+                group["first_seen"] = min(group["first_seen"], timestamp)
+                group["last_seen"] = max(group["last_seen"], timestamp)
             elif "handed off to human" in msg:
                 handed_off_events.append(f"[{lm.group('ts')}] {msg[:240]}")
 
@@ -302,6 +323,7 @@ def collect_digest_data(days: int = 1) -> dict[str, Any]:
     elapsed_vals = list(elapsed_by_run.values())
 
     verdicts: dict[str, int] = collections.Counter()
+    latest_pass_counts: dict[int, int] = collections.Counter()
     recent_prs: list[dict[str, Any]] = []
     if PR_REVIEW_STATE_FILE.is_file():
         state = json.loads(PR_REVIEW_STATE_FILE.read_text(encoding="utf-8"))
@@ -311,9 +333,12 @@ def collect_digest_data(days: int = 1) -> dict[str, Any]:
             if reviewed_at >= cutoff_iso:
                 verdict = str(entry.get("verdict") or entry.get("status") or "unknown")
                 verdicts[verdict] += 1
+                review_count = entry.get("review_count")
+                if isinstance(review_count, int) and review_count > 0:
+                    latest_pass_counts[review_count] += 1
                 recent_prs.append({
                     "key": key,
-                    "pass": entry.get("review_count"),
+                    "pass": review_count,
                     "verdict": verdict,
                     "handed_off": bool(entry.get("handed_off")),
                     "title": str(entry.get("title") or "")[:90],
@@ -326,6 +351,7 @@ def collect_digest_data(days: int = 1) -> dict[str, Any]:
         "median_elapsed_s": round(statistics.median(elapsed_vals), 1) if elapsed_vals else 0.0,
         "max_elapsed_s": round(max(elapsed_vals), 1) if elapsed_vals else 0.0,
         "verdicts": dict(verdicts),
+        "latest_pass_counts": dict(sorted(latest_pass_counts.items())),
         "tokens_by_reviewer": dict(tokens_by_reviewer),
         "outcomes_by_reviewer": dict(outcomes_by_reviewer),
         "handed_off_count": len(handed_off_events),
@@ -333,20 +359,24 @@ def collect_digest_data(days: int = 1) -> dict[str, Any]:
         "error_count": len(errors),
         "errors": errors[-15:],
         "warning_count": len(warnings),
+        "warning_groups": dict(sorted(warning_groups.items(), key=lambda item: (-item[1]["count"], item[0]))),
         "warnings": warnings[-15:],
         "recent_prs": recent_prs[:25],
     }
 
 
-def _call_configured_model(config: dict[str, Any], system_prompt: str, user_prompt: str) -> tuple[str, dict[str, int]]:
+def _call_configured_model(
+    config: dict[str, Any], system_prompt: str, user_prompt: str,
+) -> tuple[str, dict[str, int], dict[str, int]]:
     effort = str(config.get("reasoning_effort") or "").strip().lower() or None
     if effort == "none":
         effort = None
     enable_thinking = config.get("enable_thinking")
     if enable_thinking is not None:
         enable_thinking = bool(enable_thinking)
+    telemetry = {"prompt_chars": len(system_prompt) + len(user_prompt), "retry_count": 0}
     try:
-        return call_lmstudio(
+        body, usage = call_lmstudio(
             config["base_url"],
             config["model"],
             system_prompt,
@@ -358,19 +388,29 @@ def _call_configured_model(config: dict[str, Any], system_prompt: str, user_prom
             enable_thinking=enable_thinking,
         )
     except RuntimeError as exc:
-        if "empty content" in str(exc) and (enable_thinking or effort):
-            return call_lmstudio(
-                config["base_url"],
-                config["model"],
-                system_prompt,
-                user_prompt,
-                temperature=float(config["temperature"]),
-                max_tokens=int(config["max_tokens"]),
-                timeout_seconds=int(config["timeout_seconds"]),
-                reasoning_effort=None,
-                enable_thinking=False,
-            )
-        raise
+        if "empty content" not in str(exc) or not (enable_thinking or effort):
+            raise
+        telemetry["retry_count"] = 1
+        log(f"Retrying empty LM Studio response without thinking (prompt: {telemetry['prompt_chars']} chars).")
+        body, usage = call_lmstudio(
+            config["base_url"],
+            config["model"],
+            system_prompt,
+            user_prompt,
+            temperature=float(config["temperature"]),
+            max_tokens=int(config["max_tokens"]),
+            timeout_seconds=int(config["timeout_seconds"]),
+            reasoning_effort=None,
+            enable_thinking=False,
+        )
+    return body, usage, telemetry
+
+
+def model_run_details(usage: dict[str, int], telemetry: dict[str, int]) -> str:
+    details = f"{telemetry['prompt_chars']:,} chars"
+    if "prompt_tokens" in usage:
+        details += f", {usage['prompt_tokens']:,} prompt tokens on final attempt"
+    return f"{details}, {telemetry['retry_count']} retries"
 
 
 MODEL_TIER_INSTRUCTIONS = (
@@ -381,6 +421,8 @@ MODEL_TIER_INSTRUCTIONS = (
     "- `[Carbon/Opus]`: high complexity or high risk (architecture, auth/tenant isolation, concurrency, migrations, ambiguous multi-service changes).\n"
     "Include a short one-line justification for each tier choice."
 )
+
+MODEL_TIER_RE = re.compile(r"\[(Local LLM|Luna/Helium|Neon/Sol|Carbon/Opus)\]")
 
 
 def extract_local_llm_candidates(results: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -396,14 +438,14 @@ def extract_local_llm_candidates(results: list[dict[str, Any]]) -> list[dict[str
         last_heading = ""
         for line in text.splitlines():
             stripped = line.strip()
+            tiers = set(MODEL_TIER_RE.findall(stripped))
             if stripped.startswith("#"):
                 last_heading = stripped.lstrip("#").strip()
-                continue
-            if "[Local LLM]" not in stripped:
+            if tiers != {"Local LLM"}:
                 continue
             if stripped.startswith(("**Bottom line", "**Summary")):
                 continue
-            if not stripped.startswith(("-", "*", "|")):
+            if not stripped.startswith(("-", "*", "|", "#")):
                 continue
             cleaned = re.sub(r"^(?:[-*]\s*(?:\[[ xX]\]\s*)?)", "", stripped)
             label_only = re.sub(r"^\*{0,2}Tier:?\*{0,2}\s*`?\[Local LLM\]`?", "", cleaned, flags=re.IGNORECASE).strip(" -—:`*")
@@ -413,12 +455,14 @@ def extract_local_llm_candidates(results: list[dict[str, Any]]) -> list[dict[str
                 continue
             elif not label_only:
                 continue
+            elif stripped.startswith("#"):
+                item = last_heading
             else:
                 item = stripped
             candidates.append({
                 "repo": str(r["repo"]),
                 "job": str(r["job"]),
-                "item": item[:220],
+                "item": item,
                 "path": str(r["path"]),
             })
     return candidates
@@ -437,7 +481,14 @@ def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
         "reviewer outcomes across passes (not unique PRs); parentheticals like "
         "'(Fix verification and test coverage, ensemble)' in posted/handoff log lines are the "
         "review pass focus label, NOT the PR title (real PR titles live in state.json); "
-        "codex includes cached input in total_tokens while agy reports cache reads separately. "
+        "Use latest_pass_counts for pass distributions across PRs in state; recent_prs contains "
+        "at most 25 examples sorted by PR key. Report reviewer token totals as provider-specific "
+        "telemetry. Codex includes cached input in total_tokens while agy reports cache reads "
+        "separately. Never infer relative cost, efficiency, or routing changes from those totals "
+        "or infer equal review quality from matching outcome counts. "
+        "Use warning_groups for complete warning counts and first/last local timestamps. "
+        "The warnings list contains up to 15 recent examples. Distinguish observed repetition "
+        "from conclusions about retries or backoff. "
         "Write a practical markdown morning digest covering: "
         "(1) Health & throughput, (2) Approval vs. handoff patterns, (3) Notable errors/warnings or "
         "quota issues, and (4) 3-5 concrete next actions. Only state facts supported by the provided data.\n\n"
@@ -446,7 +497,7 @@ def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
     user_prompt = "PR auto-review telemetry JSON:\n```json\n" + json.dumps(data, indent=2) + "\n```"
 
     started = time.monotonic()
-    body, usage = _call_configured_model(config, system_prompt, user_prompt)
+    body, usage, telemetry = _call_configured_model(config, system_prompt, user_prompt)
     elapsed = time.monotonic() - started
 
     report_path = out_dir / "review-log-digest.md"
@@ -457,15 +508,27 @@ def run_digest_job(config: dict[str, Any], out_dir: Path) -> dict[str, Any]:
         f"- **PR runs:** {data['pr_runs']} (avg `{data['avg_elapsed_s']}s`, median `{data['median_elapsed_s']}s`, max `{data['max_elapsed_s']}s`)\n"
         f"- **Verdicts:** `{json.dumps(data['verdicts'])}`\n"
         f"- **Handed off:** {data['handed_off_count']} | **Errors:** {data['error_count']} | **Warnings:** {data['warning_count']}\n"
-        f"- **Generation time:** {elapsed:.1f}s\n\n---\n\n"
+        f"- **Generation time:** {elapsed:.1f}s\n"
+        f"- **Model input and retries:** {model_run_details(usage, telemetry)}\n\n---\n\n"
     )
-    report_path.write_text(header + body + "\n", encoding="utf-8")
+    warning_lines = []
+    if data["warning_groups"]:
+        warning_lines = [
+            "## Review warning counts", "",
+            "| Category | Count | First seen (local) | Last seen (local) |",
+            "| --- | ---: | --- | --- |",
+        ]
+        for category, group in data["warning_groups"].items():
+            warning_lines.append(f"| {category} | {group['count']} | {group['first_seen']} | {group['last_seen']} |")
+        warning_lines.extend(["", "---", "", ""])
+    report_path.write_text(header + "\n".join(warning_lines) + body + "\n", encoding="utf-8")
     return {
         "job": "digest",
         "repo": "all",
         "path": str(report_path),
         "elapsed_seconds": round(elapsed, 1),
         "usage": usage,
+        "model_telemetry": telemetry,
         "summary": f"{data['pr_runs']} PR runs, {data['handed_off_count']} handed off, {data['error_count']} errors",
     }
 
@@ -539,7 +602,7 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
     )
 
     started = time.monotonic()
-    body, usage = _call_configured_model(config, system_prompt, user_prompt)
+    body, usage, telemetry = _call_configured_model(config, system_prompt, user_prompt)
     elapsed = time.monotonic() - started
 
     report_path = out_dir / f"{repo.name}-docs-drift.md"
@@ -548,7 +611,8 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
         f"- **Model:** `{config['model']}`\n"
         f"- **Lookback:** last {days} days\n"
         f"- **Docs scanned:** {', '.join(f'`{p.relative_to(repo.path)}`' for p in doc_files) or 'none'}\n"
-        f"- **Generation time:** {elapsed:.1f}s\n\n---\n\n"
+        f"- **Generation time:** {elapsed:.1f}s\n"
+        f"- **Model input and retries:** {model_run_details(usage, telemetry)}\n\n---\n\n"
     )
     report_path.write_text(header + body + "\n", encoding="utf-8")
     return {
@@ -557,6 +621,7 @@ def run_docs_drift_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) ->
         "path": str(report_path),
         "elapsed_seconds": round(elapsed, 1),
         "usage": usage,
+        "model_telemetry": telemetry,
         "summary": f"{len(doc_files)} docs checked",
     }
 
@@ -633,7 +698,7 @@ def run_dead_code_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> 
     )
 
     started = time.monotonic()
-    body, usage = _call_configured_model(config, system_prompt, user_prompt)
+    body, usage, telemetry = _call_configured_model(config, system_prompt, user_prompt)
     elapsed = time.monotonic() - started
 
     report_path = out_dir / f"{repo.name}-dead-code.md"
@@ -643,7 +708,8 @@ def run_dead_code_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> 
         f"- **Source files scanned:** {signals['source_files_scanned']}\n"
         f"- **Large files:** {len(signals['large_files'])} | **Single-file symbols:** {len(signals['single_file_symbols'])} | "
         f"**TODO/FIXME:** {len(signals['todos'])} | **Debug prints:** {len(signals['debug_prints'])}\n"
-        f"- **Generation time:** {elapsed:.1f}s\n\n---\n\n"
+        f"- **Generation time:** {elapsed:.1f}s\n"
+        f"- **Model input and retries:** {model_run_details(usage, telemetry)}\n\n---\n\n"
     )
     report_path.write_text(header + body + "\n", encoding="utf-8")
     return {
@@ -652,6 +718,7 @@ def run_dead_code_job(repo: RepoInfo, config: dict[str, Any], out_dir: Path) -> 
         "path": str(report_path),
         "elapsed_seconds": round(elapsed, 1),
         "usage": usage,
+        "model_telemetry": telemetry,
         "summary": (
             f"{len(signals['single_file_symbols'])} candidate symbols, "
             f"{len(signals['large_files'])} large files, {len(signals['todos'])} TODOs"
@@ -753,12 +820,13 @@ def write_summary(
         "",
         "## Reports",
         "",
-        "| Job | Repo | Time | Summary | File |",
-        "| --- | --- | --- | --- | --- |",
+        "| Job | Repo | Time | Model input and retries | Summary | File |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     for r in results:
+        details = model_run_details(r["usage"], r["model_telemetry"])
         lines.append(
-            f"| `{r['job']}` | `{r['repo']}` | {r['elapsed_seconds']}s | {r['summary']} | [{Path(r['path']).name}]({r['path']}) |"
+            f"| `{r['job']}` | `{r['repo']}` | {r['elapsed_seconds']}s | {details} | {r['summary']} | [{Path(r['path']).name}]({r['path']}) |"
         )
     if candidates:
         lines.extend(["", "## Local LLM Automation Candidates", ""])
@@ -774,6 +842,25 @@ def write_summary(
             lines.append(f"- {err}")
     summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return summary_path
+
+
+def prune_expired_reports(today: dt.date, retention_days: int) -> None:
+    oldest_kept = today.toordinal() - retention_days + 1
+    for path in sorted(REPORTS_DIR.iterdir()):
+        if path.is_symlink() or not path.is_dir():
+            continue
+        try:
+            report_date = dt.date.fromisoformat(path.name)
+        except ValueError:
+            continue
+        if path.name != report_date.isoformat() or report_date.toordinal() >= oldest_kept:
+            continue
+        try:
+            shutil.rmtree(path)
+        except OSError as exc:
+            log(f"WARN: could not remove expired audit reports at {path}: {exc}")
+        else:
+            log(f"Removed expired audit reports at {path}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -795,6 +882,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     config = load_config()
+    retention_days = config["report_retention_days"]
+    if type(retention_days) is not int or retention_days < 1:
+        log("ERROR: report_retention_days must be a positive integer.")
+        return 2
     if args.model:
         config["model"] = args.model
     if args.reasoning_effort:
@@ -844,7 +935,8 @@ def main() -> int:
             log("Another nightly-audit run is already in progress; exiting.")
             return 0
 
-        date_str = dt.date.today().isoformat()
+        run_date = dt.date.today()
+        date_str = run_date.isoformat()
         out_dir = REPORTS_DIR / date_str
         out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -914,6 +1006,7 @@ def main() -> int:
         tmp.write_text(json.dumps(latest, indent=2) + "\n", encoding="utf-8")
         tmp.replace(LATEST_FILE)
         log(f"Summary written to {summary_path}")
+        prune_expired_reports(run_date, retention_days)
         return 1 if errors and not results else 0
 
 

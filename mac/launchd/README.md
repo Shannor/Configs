@@ -21,6 +21,16 @@ Findings use three tiers:
 
 Clean passes approve the pull request and post an `Approved. LGTM` comment. GitHub does not allow approving your own pull request, so those reviews still leave the comment. On the final automated pass (default pass 3 of 3), if blocking issues (or 10+ suggestions) remain, the reviewer leaves detailed final feedback with a `Handing Off to Human Reviewer` section and stops reviewing that PR.
 
+An explicit request for a human decision or verification triggers a shared hold, even if the finding is a suggestion. Either bot can raise the hold. The bot requests changes, sends a macOS notification, and records the handoff for SwiftBar and Factory Desk. The hold blocks scheduled and targeted runs across new commits. When auto-fix identifies a human question, it discards the attempt before pushing or resolving threads.
+
+After answering, record the decision and release the hold from your terminal:
+
+```sh
+pr-auto-review --resume-human-review 'github:oneTrickUI#169' --decision 'Keep the existing behavior for now.'
+```
+
+Use the actual PR key and your answer. The resume command records your answer locally for the next bot run. The PR's existing review and comments remain available for you to inspect or dismiss.
+
 A model quota error ends the batch for that provider. Reviews with that provider pause until the reported reset time, or for 15 minutes if the model provides no reset time.
 
 ## On-demand single-model reviews and comparisons

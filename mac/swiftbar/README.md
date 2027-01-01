@@ -2,6 +2,8 @@
 
 Hosts [`pr-auto-review.15s.py`](pr-auto-review.15s.py), which polls the local `pr-auto-review` state/logs (and latest `nightly-audit` summary) every 15 seconds and renders the queue and progress in the macOS menu bar.
 
+Use **Open Factory Desk** for blocked work, harness worktree evidence, and audit history. See the [Factory desk guide](../factory-dashboard/README.md).
+
 The background reviewer itself is managed separately by `launchd` — see [`mac/launchd/README.md`](../launchd/README.md).
 
 ## Setup (New Machine)

@@ -17,6 +17,12 @@ Systematically review, triage, address, test, push, and resolve comments on a Pu
 3. **Verify Every Step**: Run automated unit and integration tests after every change to catch regressions immediately.
 4. **Close the Loop**: When changes are committed and pushed, reply to each review thread with specific details and resolve the comment thread via the CLI.
 
+## Factory human-review hold
+
+- Check for a human handoff before acting on Factory review feedback. An explicit question that needs a human answer pauses work on the entire PR, including otherwise mechanical fixes. Surface the exact question and continue read-only triage while awaiting the answer.
+- For an auto-fix run, classify every thread before editing. If any needs a human decision, report it as `human_review` and leave commits, pushes, and thread resolution to the runner after the hold is released. If changes were staged in the isolated worktree before the question surfaced, they stay local to that attempt.
+- After the human gives an answer and explicitly asks to resume automation, use `pr-auto-review --resume-human-review 'github:REPO#NUMBER' --decision 'The human’s answer'`. Use `bitbucket:REPO#NUMBER` for Bitbucket. Record the human's answer as given.
+
 ---
 
 ## Phase 1: Identify Platform, PR & Fetch Comments

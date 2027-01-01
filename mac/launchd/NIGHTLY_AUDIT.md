@@ -12,6 +12,10 @@ Runs three latency-tolerant background jobs nightly at **2:00 AM** using your lo
 
 Every run writes a combined `SUMMARY.md` (with model-tier routing labels — `[Local LLM]`, `[Luna/Helium]`, `[Neon/Sol]`, `[Carbon/Opus]` — and a rolled-up **Local LLM Automation Candidates** list for follow-up Draft PR jobs) and updates `~/.local/state/nightly-audit/latest.json` (read by the SwiftBar menu bar widget).
 
+The digest groups review warnings across its full lookback window and shows the count and first and last local timestamps for each category. The summary and individual reports show generation time, prompt character count, and retries for each completed job. When LM Studio returns prompt token usage, the reports show the final attempt's count.
+
+After publishing the new summary, the audit removes expired daily report directories. The default retention window includes the run date and the previous 13 calendar days. Set `report_retention_days` to a positive integer to adjust it. This setting applies to daily reports only.
+
 ## Default Repos
 
 - **EventX:** `backend`, `webapp`
@@ -60,6 +64,7 @@ Because `pr-auto-review` skips draft PRs by default, automated Draft PRs opened 
   "jobs": ["digest", "docs-drift", "dead-code"],
   "digest_days": 1,
   "docs_drift_days": 14,
+  "report_retention_days": 14,
   "large_file_lines": 350,
   "open_draft_prs": false
 }

@@ -24,6 +24,7 @@ Linked into `~/.local/bin/` via `mac/install.sh`:
   - `pr-auto-review --dry-run` — show which pass would run without calling a model
   - `pr-auto-review --seed` — mark all currently-open PRs as seen without reviewing
   - `pr-auto-review --repo <name> --pr <id>` — run the next available pass on a specific PR
+  - `pr-auto-review --ci-failures --repo <name> --pr <id>` — show failed CI jobs and their URLs for the PR head. Add `--json` for structured output.
   - `pr-auto-review --include-nits` — include non-blocking nit findings (omitted by default)
 - `nightly-audit`: runs nightly at 2:00 AM via `launchd` against LM Studio (`qwen/qwen4-35b-a3b`) to produce a PR review-log digest, docs-drift audits, and dead-code triage reports under `~/.local/state/nightly-audit/reports/YYYY-MM-DD/` (with model-tier tags and optional `--open-draft-prs`). Supports `--reasoning-effort`, `--max-tokens`, `--context-length`, and `--no-thinking`. [Setup and configuration](mac/launchd/NIGHTLY_AUDIT.md)
 - `local-task-loop`: standalone checkpoint-and-reset local-model edit loop using fresh `/v1/chat/completions` sessions, exact search/replace JSON edit validation with path-escape blocking, and optional commit-on-pass.
