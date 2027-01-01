@@ -499,7 +499,7 @@ def activity_panel(project, groups, cached_at, phase, *, urls=None):
         count = sum(len(groups.get(stage, [])) for stage in stage_names if stage != "Recent change requests")
         recent = len(groups.get("Recent change requests", [])) if key == "changes" else 0
         history_label = f'<span class="pipeline-history">{recent} recent</span>' if recent else ""
-        target = f'/{project}?phase={key}#activity'
+        target = f'/{project}?phase={key}'
         current = ""
         if phase == key:
             selected_name, selected_stages = name, stage_names
@@ -509,7 +509,7 @@ def activity_panel(project, groups, cached_at, phase, *, urls=None):
             <span class="pipeline-label">{h(name)}</span>{history_label}</a></li>''')
     chart = f'''<section class="pipeline" id="pipeline" data-live-panel aria-labelledby="pipeline-heading">
         <div class="pipeline-heading"><h2 id="pipeline-heading">Factory pipeline</h2>
-        <a href="/{project}#activity">All stages</a></div>
+        <a href="/{project}">All stages</a></div>
         <div class="pipeline-map">
             <div class="pipeline-topology">
                 <div class="pipeline-canvas" data-pipeline-canvas aria-hidden="true"></div>

@@ -97,3 +97,14 @@ document.addEventListener("submit", (event) => {
     btn.disabled = true;
   }
 });
+
+document.addEventListener("click", (event) => {
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  const link = event.target instanceof Element ? event.target.closest(".pipeline-step, .pipeline-heading a") : null;
+  if (!(link instanceof HTMLAnchorElement)) return;
+  event.preventDefault();
+  history.pushState(null, "", link.href);
+  refreshPanels();
+});
+
+window.addEventListener("popstate", refreshPanels);
