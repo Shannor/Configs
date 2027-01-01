@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 CONFIGS_REPO = Path(__file__).resolve().parents[2]
 loader = importlib.machinery.SourceFileLoader("pr_auto_fix", str(CONFIGS_REPO / "mac/bin/pr-auto-fix"))
@@ -15,6 +18,39 @@ loader.exec_module(mod)
 
 
 class PrAutoFixTests(unittest.TestCase):
+    def test_human_decision_prevents_push_of_other_automated_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pr = mod.PullRequest(
+                mod.RepoInfo("oneTrickUI", root, "github", ""), "169", "Review work", "bot", "branch", "main", "head", False,
+            )
+            threads = [
+                mod.ReviewThread("a", "a", "a.ts", 1, "reviewer", "Mechanical change"),
+                mod.ReviewThread("b", "b", "b.ts", 2, "reviewer", "Product decision"),
+            ]
+            result = {"results": [
+                {"thread_id": "a", "decision": "fixed", "summary": "Mechanical fix"},
+                {"thread_id": "b", "decision": "human_review", "summary": "Which behavior should we keep?"},
+            ]}
+            with (
+                patch.object(mod.pr_handoffs, "ROOT", root / "handoffs"),
+                patch.object(mod, "WORKTREE_ROOT", root),
+                patch.object(mod, "STATE_FILE", root / "fix-state.json"),
+                patch.object(mod, "run_agent", return_value=result),
+                patch.object(mod, "run_cmd", return_value=subprocess.CompletedProcess([], 0, "", "")) as command,
+                patch.object(mod, "post_reply") as reply,
+                patch.object(mod, "run_repo_checks") as checks,
+            ):
+                with mod.pr_handoffs.claim(pr.state_key) as claimed:
+                    self.assertTrue(claimed)
+                    mod.handle_pr(pr, threads, {}, {"prs": {}})
+                self.assertTrue(mod.pr_handoffs.is_held(pr.state_key))
+                self.assertIn("Which behavior should we keep?", mod.pr_handoffs.read(pr.state_key)["reason"])
+                self.assertFalse(any("push" in call.args[0] for call in command.call_args_list))
+                self.assertTrue(any("--request-changes" in call.args[0] for call in command.call_args_list))
+                reply.assert_not_called()
+                checks.assert_not_called()
+
     def test_is_allowed_author_matches_case_insensitively(self) -> None:
         allowed = ["Shannor", "1-trick-ticket-bot[bot]", "app/1-trick-ticket-bot"]
         self.assertTrue(mod.is_allowed_author("Shannor", allowed))

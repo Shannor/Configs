@@ -14,6 +14,9 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from factory_status import active_cap_items
+
 CONFIG_FILE = Path.home() / ".config" / "factory-pickup" / "config.json"
 TRIAGE_LATEST_FILE = Path.home() / ".local" / "state" / "factory-triage" / "latest.json"
 STATE_DIR = Path.home() / ".local" / "state" / "factory-pickup"
@@ -175,7 +178,7 @@ def select_candidate(
     force: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     ready_rows = [r for r in (snapshot.get("ready") or []) if isinstance(r, dict) and r.get("id")]
-    active_count = len(snapshot.get("active") or [])
+    active_count = len(active_cap_items(snapshot))
     max_active = int(config.get("max_active_tickets") or 2)
     allowed_subsystems = set(config.get("allow_subsystems") or ["Backend", "UI"])
     attempts = state.get("attempts") or {}

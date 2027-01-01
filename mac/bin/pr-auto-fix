@@ -111,6 +111,7 @@ class ReviewThread:
     author: str
     body: str
     already_handled: bool = False
+    is_top_level: bool = False
 
 
 def log(msg: str) -> None:
@@ -356,6 +357,9 @@ def fetch_github_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) 
               }
             }
           }
+          comments(last: 20) {
+            nodes { id databaseId author { login } body }
+          }
         }
       }
     }
@@ -369,7 +373,8 @@ def fetch_github_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) 
     if res.returncode != 0 or not res.stdout.strip():
         return []
     data = json.loads(res.stdout)
-    nodes = (((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}).get("reviewThreads", {}).get("nodes") or []
+    pr_node = ((data.get("data") or {}).get("repository") or {}).get("pullRequest") or {}
+    nodes = (pr_node.get("reviewThreads") or {}).get("nodes") or []
     threads: list[ReviewThread] = []
     for node in nodes:
         if node.get("isResolved"):
@@ -388,6 +393,30 @@ def fetch_github_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) 
                 author=str((first.get("author") or {}).get("login") or ""),
                 body="\n\n".join(f"{(c.get('author') or {}).get('login', 'unknown')}: {c.get('body', '')}" for c in comments[:4]),
                 already_handled=handled,
+            )
+        )
+    conv_comments = (pr_node.get("comments") or {}).get("nodes") or []
+    last_bot_idx = -1
+    for idx, c in enumerate(conv_comments):
+        if MARKER in str(c.get("body") or ""):
+            last_bot_idx = idx
+    for c in conv_comments[last_bot_idx + 1:]:
+        body = str(c.get("body") or "").strip()
+        author = str((c.get("author") or {}).get("login") or "")
+        if not body or not author or author.endswith("[bot]") or "bot" in author.casefold():
+            continue
+        if MARKER in body or "<!-- pr-auto-review -->" in body:
+            continue
+        threads.append(
+            ReviewThread(
+                thread_id=f"issue_comment:{c['id']}",
+                reply_target_id=str(c.get("databaseId") or c.get("id") or ""),
+                path="",
+                line=None,
+                author=author,
+                body=body,
+                already_handled=False,
+                is_top_level=True,
             )
         )
     return threads
@@ -518,18 +547,53 @@ def harness_check_cmd(repo_name: str) -> list[str] | None:
     return None
 
 
-_ANSI_RE = re.compile(r"(?:\x1b\[[0-9;]*[A-Za-z]|\\\^\[\[[0-9;]*[A-Za-z])")
+_ANSI_RE = re.compile(r"(?:\x1b\[[0-9;]*[A-Za-z]|\\\^\[\[[0-9;]*[A-Za-z]|\\u001b\[[0-9;]*[A-Za-z])")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+_JSON_TAIL_NOISE_RE = re.compile(r"^(?:[\"'}\],]+|hygiene_findings:\s*\[\]|warnings:\s*\[\])$")
 
 
 def clean_check_detail(detail: str, max_chars: int = 1200) -> str:
-    """Strip ANSI escape codes and literal JSON newlines so failure comments are readable."""
+    """Strip ANSI escape codes, decode JSON escapes, and drop trailing JSON noise."""
     text = detail.replace("\\n", "\n").replace("\\t", "\t")
     text = _ANSI_RE.sub("", text)
-    lines = [line.rstrip() for line in text.splitlines() if line.strip()]
+    text = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+    text = _ANSI_RE.sub("", text)
+    lines = [
+        line.rstrip() for line in text.splitlines()
+        if line.strip() and not _JSON_TAIL_NOISE_RE.match(line.strip())
+    ]
     cleaned = "\n".join(lines).strip()
     if len(cleaned) > max_chars:
         cleaned = "...\n" + cleaned[-max_chars:]
     return cleaned
+
+
+def format_check_failure(cmd: list[str], raw_output: str, max_chars: int = 800) -> str:
+    """Format a failed check command and output without nested backticks or raw JSON."""
+    display_cmd = " ".join([Path(cmd[0]).name, *cmd[1:]])
+    summary = ""
+    stripped = raw_output.strip()
+    try:
+        data = json.loads(stripped)
+        if isinstance(data, dict):
+            failed = [
+                s for s in (data.get("steps") or [])
+                if isinstance(s, dict) and not s.get("passed", True)
+            ]
+            if failed:
+                parts = []
+                for step in failed[:3]:
+                    name = step.get("stage") or step.get("cmd") or "step"
+                    out = clean_check_detail(str(step.get("output") or step.get("stderr") or step.get("error") or ""), max_chars=400)
+                    parts.append(f"[{name}]\n{out}" if out else f"[{name}] failed")
+                summary = "\n\n".join(parts)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    if not summary:
+        summary = clean_check_detail(stripped, max_chars=max_chars)
+    return f"{display_cmd} failed:\n{summary}" if summary else f"{display_cmd} failed"
 
 
 def run_repo_checks(wt_path: Path, repo_name: str = "") -> tuple[bool, str]:
@@ -555,8 +619,8 @@ def run_repo_checks(wt_path: Path, repo_name: str = "") -> tuple[bool, str]:
     for cmd in checks:
         res = run_cmd(cmd, cwd=wt_path, timeout=300, extra_env={"TZ": "UTC"})
         if res.returncode != 0:
-            tail = (res.stderr or res.stdout).strip()[-400:]
-            return False, f"`{' '.join(cmd)}` failed: {tail}"
+            raw = (res.stdout or "").strip() if (res.stdout or "").strip().startswith("{") else (res.stderr or res.stdout).strip()
+            return False, format_check_failure(cmd, raw)
     return True, "checks passed"
 
 
@@ -721,11 +785,13 @@ def post_reply(
             log(f"WARN: could not parse GitHub owner/repo for {pr.state_key}")
             return False
         owner, name = parsed
+        if thread.is_top_level:
+            endpoint = f"repos/{owner}/{name}/issues/{pr.pr_id}/comments"
+            resolve = False
+        else:
+            endpoint = f"repos/{owner}/{name}/pulls/{pr.pr_id}/comments/{thread.reply_target_id}/replies"
         res = run_cmd(
-            [
-                "gh", "api", f"repos/{owner}/{name}/pulls/{pr.pr_id}/comments/{thread.reply_target_id}/replies",
-                "-f", f"body={full_body}",
-            ],
+            ["gh", "api", endpoint, "-f", f"body={full_body}"],
             cwd=pr.repo.path,
             timeout=30,
             extra_env=gh_env,
@@ -877,7 +943,7 @@ def handle_pr(
             elif verdict == "declined":
                 declined_threads.append(thread)
             else:
-                location = f"{thread.path}:{thread.line}" if thread.line else thread.path
+                location = (f"{thread.path}:{thread.line}" if thread.line else thread.path) if thread.path else "PR comment"
                 reason = str(result.get("summary") or "No safe automated fix was identified.").strip()
                 human_items.append(f"- `{location}` — {reason}")
         if human_items:
@@ -933,7 +999,7 @@ def handle_pr(
         declined_items: list[str] = []
         for t in fixed_threads:
             summary = str(results_by_id[t.thread_id].get("summary") or "").strip()
-            loc = f"`{t.path}:{t.line}`" if t.line else f"`{t.path}`"
+            loc = (f"`{t.path}:{t.line}`" if t.line else f"`{t.path}`") if t.path else "`PR comment`"
             reply = f"Auto-fixed in `{pushed_sha}`: {summary}"
             if post_reply(pr, t, reply, resolve=True, gh_env=gh_env):
                 fixed_items.append(f"{loc} — {summary}")

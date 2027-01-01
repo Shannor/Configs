@@ -112,11 +112,20 @@ class FactoryTriageTests(unittest.TestCase):
                 description="## Outcome\n- Update `app/routes/loadout.tsx` layout.\n## End-to-end check\nRun Vitest.",
                 subsystem="UI",
             ),
+            make_issue(
+                "OT-303",
+                "Ready",
+                summary="Full-Stack needs splitting",
+                description=WELL_SPECIFIED_UI_DESC,
+                subsystem="Full-Stack",
+            ),
         ]
         plan = ft.compute_plan(issues, [], {}, {}, self.config)
 
         self.assertEqual([r["id"] for r in plan["ready"]], ["OT-300"])
-        self.assertEqual([n["id"] for n in plan["needs_detail"]], ["OT-301", "OT-302"])
+        self.assertEqual([n["id"] for n in plan["needs_detail"]], ["OT-301", "OT-302", "OT-303"])
+        ot303 = next(n for n in plan["needs_detail"] if n["id"] == "OT-303")
+        self.assertTrue(any("Full-Stack" in m for m in ot303["readiness"]["missing"]))
 
         changes = {(c["id"], c["action"], c["tag"]) for c in plan["tag_changes"]}
         self.assertIn(("OT-300", "add", "handoff:agent-ready"), changes)

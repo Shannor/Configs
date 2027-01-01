@@ -208,6 +208,9 @@ def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | No
             pr_id = str(issue.get("number") or "").strip()
             if maybe_resume_held_github_pr(repo, pr_id, author, body):
                 return [str(PR_AUTO_FIX_BIN), "--repo", repo, "--pr", pr_id]
+            is_bot = "<!-- pr-auto-fix -->" in body or "<!-- pr-auto-review -->" in body
+            if author.strip().casefold() in HUMAN_APPROVERS and not is_bot and repo and pr_id:
+                return [str(PR_AUTO_FIX_BIN), "--repo", repo, "--pr", pr_id]
         return None
 
     if event == "check_suite" and payload.get("action") == "completed":
@@ -256,24 +259,43 @@ def make_handler(gh_secret: str, bb_secret: str) -> type[http.server.BaseHTTPReq
                 return
             self._reply(404, {"error": "not found"})
 
+        def _log_auth_failure(self, provider: str, event: str, sig: str, body: bytes, delivery: str = "") -> None:
+            reason = "missing-secret" if not (gh_secret if provider == "github" else bb_secret) else ("missing-header" if not sig else "signature-mismatch")
+            repo = ""
+            try:
+                payload = json.loads(body.decode("utf-8") or "{}")
+                repo = str(((payload.get("repository") or {}).get("full_name") or (payload.get("repository") or {}).get("name") or ""))
+            except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+                pass
+            parts = [f"provider={provider}", f"reason={reason}"]
+            if event:
+                parts.append(f"event={event}")
+            if repo:
+                parts.append(f"repo={repo}")
+            if delivery:
+                parts.append(f"delivery={delivery}")
+            print(f"[pr-webhook] 401 rejected {' '.join(parts)}", flush=True)
+
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length") or "0")
             body = self.rfile.read(length) if length > 0 else b""
 
             if self.path == "/github":
+                event = self.headers.get("X-GitHub-Event") or ""
                 sig = self.headers.get("X-Hub-Signature-256") or ""
                 if not verify_github_signature(body, sig, gh_secret):
+                    self._log_auth_failure("github", event, sig, body, self.headers.get("X-GitHub-Delivery") or "")
                     self._reply(401, {"error": "invalid signature"})
                     return
-                event = self.headers.get("X-GitHub-Event") or ""
                 payload = json.loads(body.decode("utf-8") or "{}")
                 cmd = dispatch_github_event(event, payload)
             elif self.path == "/bitbucket":
+                event = self.headers.get("X-Event-Key") or ""
                 sig = self.headers.get("X-Hub-Signature") or ""
                 if not verify_bitbucket_signature(body, sig, bb_secret):
+                    self._log_auth_failure("bitbucket", event, sig, body, self.headers.get("X-Request-UUID") or "")
                     self._reply(401, {"error": "invalid signature"})
                     return
-                event = self.headers.get("X-Event-Key") or ""
                 payload = json.loads(body.decode("utf-8") or "{}")
                 cmd = dispatch_bitbucket_event(event, payload)
             else:

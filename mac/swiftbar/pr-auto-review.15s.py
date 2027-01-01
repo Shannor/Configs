@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import datetime as dt
-import fcntl
 import json
 import os
-import re
-import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from factory_status import blocked_work
+import pr_handoffs
+from review_activity import is_lock_held, parse_log
 
 STATE_DIR = Path.home() / ".local" / "state" / "pr-auto-review"
 STATE_FILE = STATE_DIR / "state.json"
@@ -27,26 +29,10 @@ FACTORY_TRIAGE_LATEST_FILE = FACTORY_TRIAGE_DIR / "latest.json"
 FACTORY_TRIAGE_LOCK_FILE = FACTORY_TRIAGE_DIR / "run.lock"
 FACTORY_TRIAGE_LOG_FILE = FACTORY_TRIAGE_DIR / "launchd.log"
 FACTORY_TRIAGE_BIN = Path.home() / ".local" / "bin" / "factory-triage"
+FACTORY_DASHBOARD = Path(__file__).resolve().parents[1] / "factory-dashboard" / "dashboard.py"
 
 CACHE_TTL_SECONDS = 90
-FALLBACK_AVG_SECONDS = 90.0
 MAX_TITLE_CHARS = 58
-MAX_RECENT_ITEMS = 6
-
-REVIEWING_RE = re.compile(
-    r"^\[(?P<ts>[^\]]+)\] Reviewing (?P<key>\S+) \((?P<sha>[^,]+), (?P<focus>[^,]+), (?P<reviewers>[^)]+)\): (?P<title>.*)$"
-)
-DONE_RE = re.compile(
-    r"^\[(?P<ts>[^\]]+)\] (?:Posted review (?P<posted_pass>\d+)|Approved review (?P<approved_pass>\d+)|Completed review (?P<done_pass>\d+)|ERROR reviewing) (?P<key>\S+)"
-)
-DONE_DETAIL_RE = re.compile(
-    r"^\[(?P<ts>[^\]]+)\] (?P<verb>Posted|Approved|Completed) review (?P<pass>\d+) on (?P<key>\S+) \((?P<focus>[^,)]+)(?:, [^)]+)?\): (?P<detail>.*)$"
-)
-METRICS_RE = re.compile(
-    r"^\[(?P<ts>[^\]]+)\] Review metrics (?P<key>\S+) \((?P<sha>[^)]+)\): reviewer=\S+ outcome=(?P<outcome>\S+) elapsed_seconds=(?P<elapsed>[\d.]+)"
-)
-TIMESTAMP_FMT = "%Y-%m-%d %H:%M:%S"
-
 
 def clean_text(text: str, max_len: int = MAX_TITLE_CHARS) -> str:
     cleaned = " ".join((text or "").replace("|", "/").split())
@@ -95,116 +81,6 @@ def short_pr_id(key: str) -> str:
     pr_num = f"#{key.rsplit('#', 1)[-1]}" if "#" in key else short_key(key)
     proj = project_label(key)
     return f"{proj} {pr_num}" if proj else pr_num
-
-
-def is_lock_held(lock_path: Path) -> bool:
-    if not lock_path.exists():
-        return False
-    try:
-        with lock_path.open("r", encoding="utf-8") as fp:
-            try:
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return True
-            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
-            return False
-    except OSError:
-        return False
-
-
-def is_runner_locked() -> bool:
-    return is_lock_held(LOCK_FILE)
-
-
-def parse_ts(raw: str) -> float | None:
-    try:
-        return dt.datetime.strptime(raw, TIMESTAMP_FMT).timestamp()
-    except ValueError:
-        return None
-
-
-def parse_log(log_path: Path = LOG_FILE) -> tuple[dict[str, Any] | None, float, list[dict[str, Any]]]:
-    """Return (active_review, avg_seconds, recent_completed)."""
-    if not log_path.is_file():
-        return None, FALLBACK_AVG_SECONDS, []
-
-    try:
-        with log_path.open("rb") as fp:
-            fp.seek(0, os.SEEK_END)
-            size = fp.tell()
-            fp.seek(max(0, size - 256_000))
-            chunk = fp.read().decode("utf-8", errors="replace")
-    except OSError:
-        return None, FALLBACK_AVG_SECONDS, []
-
-    lines = chunk.splitlines()
-    if size > 256_000 and lines:
-        lines = lines[1:]
-
-    elapsed_by_run: dict[tuple[str, str, str], float] = {}
-    recent: list[dict[str, Any]] = []
-    last_reviewing: dict[str, Any] | None = None
-    last_done_key: str | None = None
-    last_done_ts: float = 0.0
-
-    for line in lines:
-        if m := METRICS_RE.match(line):
-            ts_str = m.group("ts")
-            run_key = (m.group("key"), m.group("sha"), ts_str[:16])
-            elapsed = float(m.group("elapsed"))
-            if elapsed > 0:
-                elapsed_by_run[run_key] = max(elapsed_by_run.get(run_key, 0.0), elapsed)
-            continue
-
-        if m := REVIEWING_RE.match(line):
-            ts = parse_ts(m.group("ts")) or time.time()
-            last_reviewing = {
-                "key": m.group("key"),
-                "sha": m.group("sha"),
-                "focus": m.group("focus"),
-                "reviewers": m.group("reviewers"),
-                "title": m.group("title"),
-                "started_at": ts,
-            }
-            continue
-
-        if m := DONE_DETAIL_RE.match(line):
-            ts = parse_ts(m.group("ts")) or 0.0
-            key = m.group("key")
-            last_done_key = key
-            last_done_ts = ts
-            detail = m.group("detail")
-            verdict = "Approve" if m.group("verb") == "Approved" else ""
-            if not verdict:
-                vm = re.search(r"verdict=([^,]+)", detail)
-                verdict = vm.group(1).strip() if vm else detail
-            recent.append({
-                "key": key,
-                "pass": m.group("pass"),
-                "verb": m.group("verb"),
-                "verdict": verdict,
-                "handed_off": "handed off to human" in detail,
-                "ts_str": m.group("ts")[11:16],
-                "ts": ts,
-            })
-            continue
-
-        if m := DONE_RE.match(line):
-            last_done_key = m.group("key")
-            last_done_ts = parse_ts(m.group("ts")) or 0.0
-
-    samples = list(elapsed_by_run.values())[-30:]
-    avg_seconds = statistics.mean(samples) if samples else FALLBACK_AVG_SECONDS
-
-    active: dict[str, Any] | None = None
-    if (
-        last_reviewing
-        and is_runner_locked()
-        and not (last_done_key == last_reviewing["key"] and last_done_ts >= last_reviewing["started_at"])
-    ):
-        active = last_reviewing
-
-    return active, avg_seconds, list(reversed(recent[-MAX_RECENT_ITEMS:]))
 
 
 def load_state() -> dict[str, Any]:
@@ -294,8 +170,7 @@ def fmt_iso_age(raw: str | None, now: float) -> str:
         return ""
 
 
-def render_factory_section(now: float, muted: str, warn: str, err_color: str) -> None:
-    factory = load_factory_triage_latest()
+def render_factory_section(factory: dict[str, Any] | None, now: float, muted: str, err_color: str) -> None:
     hook_running = is_lock_held(FACTORY_TRIAGE_LOCK_FILE)
     status_suffix = "running now" if hook_running else "idle"
     if not hook_running and factory:
@@ -311,47 +186,13 @@ def render_factory_section(now: float, muted: str, warn: str, err_color: str) ->
         errs = factory.get("errors") or []
         summary = (
             f"Active {counts.get('active', 0)} · Ready {counts.get('ready', 0)} · "
-            f"Blocked {counts.get('blocked', 0)} · Human {counts.get('human_review', 0)}"
+            f"Blocked {len(blocked_work(factory))} · Human {counts.get('human_review', 0)}"
         )
         summary_color = err_color if errs else None
         print(menu_item(summary, color=summary_color, size="12"))
 
-        epics = factory.get("focus_epics") or []
-        if epics:
-            print(menu_item(f"Focus Epics ({len(epics)})", color=muted, size="12"))
-            for ep in epics:
-                prio = ep.get("priority") or "Normal"
-                print(
-                    menu_item(
-                        f"{ep['id']} [{prio}] {clean_text(ep.get('summary') or '', 42)}",
-                        href=ep.get("url") or None,
-                        prefix="--",
-                    )
-                )
-
-        for label, key, item_color in (
-            ("Active", "active", None),
-            ("Ready", "ready", None),
-            ("Blocked", "blocked", warn),
-            ("Needs Human", "human_review", warn),
-        ):
-            rows = factory.get(key) or []
-            if not rows:
-                continue
-            print(menu_item(f"{label} ({len(rows)})", color=item_color, size="12"))
-            for row in rows:
-                sub = f"[{row['subsystem']}] " if row.get("subsystem") else ""
-                extra = ""
-                if key == "blocked" and row.get("blockers"):
-                    extra = f" (by {', '.join(row['blockers'])})"
-                print(
-                    menu_item(
-                        f"{row['id']} {sub}{clean_text(row.get('summary') or '', 38)}{extra}",
-                        href=row.get("url") or None,
-                        prefix="--",
-                    )
-                )
-
+    print(menu_item("Open Factory Desk", bash="/opt/homebrew/bin/python3", param1=str(FACTORY_DASHBOARD), param2="--open", terminal="true", size="12"))
+    print(menu_item("Refresh Factory Snapshot", bash="/opt/homebrew/bin/python3", param1=str(FACTORY_TRIAGE_BIN), param2="--snapshot-only", param3="--trigger", param4="manual", terminal="true", size="12"))
     print(menu_item("Run Factory Triage Now", bash="/opt/homebrew/bin/python3", param1=str(FACTORY_TRIAGE_BIN), param2="--trigger", param3="manual", terminal="true", size="12"))
     print(menu_item("Dry-Run Factory Triage", bash="/opt/homebrew/bin/python3", param1=str(FACTORY_TRIAGE_BIN), param2="--dry-run", param3="--trigger", param4="manual", terminal="true", size="12"))
     if FACTORY_TRIAGE_LOG_FILE.exists():
@@ -377,20 +218,27 @@ def main() -> int:
         return 0
 
     state = load_state()
-    active, avg_seconds, recent = parse_log()
+    active, avg_seconds, recent = parse_log(LOG_FILE, LOCK_FILE)
     now = time.time()
 
     url_by_key = {item["key"]: item.get("url") or "" for item in items if isinstance(item, dict) and "key" in item}
     active_key = active["key"] if active else None
 
-    eligible = [item for item in items if not item.get("skip")]
+    review_entries = state.get("prs") or {}
+    human_prs = [
+        item for item in items if pr_handoffs.KEY.fullmatch(item.get("key") or "")
+        and pr_handoffs.is_held(item["key"], review_entries.get(item["key"]))
+    ]
+    human_keys = {item["key"] for item in human_prs}
+    eligible = [item for item in items if not item.get("skip") and item.get("key") not in human_keys]
     waiting_queue = [item for item in eligible if item.get("key") != active_key]
-    waiting_ci = [item for item in items if item.get("skip") and str(item.get("reason") or "").startswith("ci-")]
-    drafts = [item for item in items if item.get("skip") and item.get("reason") == "draft"]
-    at_limit = [item for item in items if item.get("skip") and item.get("reason") == "review-limit"]
+    waiting_ci = [item for item in items if item.get("key") not in human_keys and item.get("skip") and str(item.get("reason") or "").startswith("ci-")]
+    drafts = [item for item in items if item.get("key") not in human_keys and item.get("skip") and item.get("reason") == "draft"]
+    at_limit = [item for item in items if item.get("skip") and item.get("reason") == "review-limit" and item.get("key") not in human_keys]
     approved_ready = [
         item for item in items
         if not item.get("handed_off")
+        and item.get("key") not in human_keys
         and item.get("reason") != "draft"
         and str(item.get("verdict") or "") in ("Approve", "Approve with comments")
     ]
@@ -405,28 +253,23 @@ def main() -> int:
     if active:
         elapsed = now - active["started_at"]
         title = f"PRs {total_remaining} · {short_pr_id(active['key'])} ({fmt_duration(elapsed)})"
-        color = "#9A4A00,#FFD60A" if quota_notes else None
         sfimage = "exclamationmark.triangle" if quota_notes else "arrow.triangle.2.circlepath"
     elif total_remaining:
         suffix = " (quota)" if quota_notes else " queued"
         title = f"PRs {total_remaining}{suffix}"
-        color = "#9A4A00,#FFD60A" if quota_notes else None
         sfimage = "exclamationmark.triangle" if quota_notes else "clock"
     else:
         title = "PRs 0"
-        color = None
         sfimage = "checkmark.circle"
 
     factory_latest = load_factory_triage_latest()
-    human_count = int(((factory_latest or {}).get("counts") or {}).get("human_review") or 0)
+    human_count = int(((factory_latest or {}).get("counts") or {}).get("human_review") or 0) + len(human_prs)
     if approved_ready:
         title = f"{title} · A:{len(approved_ready)}"
     if human_count > 0:
         title = f"{title} · H:{human_count}"
-        if color is None:
-            color = "#9A4A00,#FFD60A"
 
-    print(menu_item(title, color=color, sfimage=sfimage))
+    print(menu_item(title, sfimage=sfimage))
     print("---")
 
     muted = "#3A3A3C,#D1D1D6"
@@ -504,6 +347,13 @@ def main() -> int:
                 )
             )
 
+    if human_prs:
+        print("---")
+        print(menu_item(f"PRs Needing Human Review ({len(human_prs)})", color=warn))
+        for item in human_prs:
+            print(menu_item(f"{display_key(item['key'])} · {clean_text(item.get('title') or '', 42)}",
+                            href=item.get("url") or None, prefix="--"))
+
     if at_limit:
         print("---")
         print(menu_item(f"Handed Off / At Limit ({len(at_limit)})", color=muted))
@@ -531,7 +381,7 @@ def main() -> int:
             )
 
     print("---")
-    render_factory_section(now, muted, warn, err_color)
+    render_factory_section(factory_latest, now, muted, err_color)
 
     print("---")
     audit = load_nightly_audit_latest()

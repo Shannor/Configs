@@ -24,7 +24,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "project": "OT",
     "youtrack_bin": "/opt/homebrew/bin/youtrack",
     "base_url": "https://gruntt.youtrack.cloud",
-    "focus_epics": ["OT-162", "OT-65"],
+    "focus_epics": ["OT-162", "OT-183"],
     "promote_to_ready": True,
     "check_readiness": True,
     "backlog_stage": "Backlog",
@@ -77,6 +77,10 @@ def assess_readiness(issue: dict[str, Any]) -> dict[str, Any]:
     checks += 1
     if not _SPECIFICITY_RE.search(desc):
         missing.append("missing concrete target paths, routes, or out-of-scope boundary")
+
+    if subsystem == "Full-Stack":
+        checks += 1
+        missing.append("Full-Stack ticket needs splitting into single-repo Backend/UI tickets for factory-pickup")
 
     if subsystem in {"UI", "Full-Stack"}:
         checks += 1

@@ -1,0 +1,107 @@
+import datetime as dt
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+from factory_pipeline import pipeline_rows, review_stage
+
+
+class FactoryPipelineTests(unittest.TestCase):
+    def test_human_hold_appears_only_in_human_review_even_if_github_requests_changes(self):
+        now = dt.datetime(2026, 12, 30, 23, 40, tzinfo=dt.timezone.utc)
+        held_key = "github:oneTrickUI#170"
+        agent_key = "github:oneTrickUI#171"
+        hold = {held_key: {"status": "held", "reason": "Which behavior should we keep?"}}
+        base = {"head_sha": "current", "last_change_request_at": "2026-12-30T23:12:26Z"}
+        agent = dict(base, key=agent_key, changes_requested=True)
+        for native_request in (True, False):
+            held = dict(base, key=held_key, changes_requested=native_request)
+            groups = pipeline_rows({}, [], [held, agent], {}, None, now, handoffs=hold)
+            self.assertEqual([row[-1] for row in groups["Needs human review"]], ["oneTrickUI#170"])
+            self.assertEqual([row[-1] for row in groups["Changes requested"]], ["oneTrickUI#171"])
+            self.assertNotIn("Recent change requests", groups)
+
+    def test_change_requests_stay_distinct_from_approvals_and_human_handoffs(self):
+        pr = {"key": "github:oneTrick#42", "head_sha": "current"}
+        approved = {"head_sha": "current", "verdict": "Approve", "status": "reviewed"}
+        self.assertEqual(review_stage(pr, approved, None)[0], "Reviewed")
+        self.assertEqual(review_stage(dict(pr, changes_requested=True), approved, None)[0], "Changes requested")
+        self.assertEqual(review_stage(pr, dict(approved, verdict="Request changes"), None)[0], "Changes requested")
+        self.assertEqual(review_stage(pr, dict(approved, human_review_required=True), None)[0], "Needs human review")
+        self.assertEqual(review_stage(dict(pr, reason="ci-failed"), approved, None)[0], "Waiting for CI")
+        self.assertEqual(review_stage(pr, dict(approved, status="review_complete"), None)[0], "PR open")
+
+    def test_pickup_lock_only_marks_latest_attempt_active(self):
+        now = dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone.utc)
+        earlier = (now - dt.timedelta(minutes=2)).isoformat()
+        pickup = {
+            "OT-1": {"status": "in_progress", "started_at": earlier},
+            "OT-2": {"status": "in_progress", "started_at": now.isoformat()},
+            "OT-3": {"status": "opened_pr", "finished_at": earlier, "pr_url": "https://example.test/pull/3"},
+            "OT-4": {"status": "failed", "finished_at": earlier},
+        }
+        groups = pipeline_rows({}, [], [], {}, None, now, pickup=pickup, pickup_locked=True)
+        self.assertEqual([row[0] for row in groups["Agent working"]], ["OT-2"])
+        self.assertEqual([row[0] for row in groups["Pickup interrupted"]], ["OT-1"])
+        self.assertEqual([row[0] for row in groups["PR open"]], ["OT-3"])
+        self.assertEqual([row[0] for row in groups["Pickup failed"]], ["OT-4"])
+
+        refreshed = pipeline_rows({}, [], [], {}, None, now, pickup=pickup, cached_at=now.timestamp())
+        self.assertNotIn("PR open", refreshed)
+        self.assertNotIn("Agent working", refreshed)
+
+    def test_recent_cleared_request_stays_visible_without_active_request(self):
+        now = dt.datetime(2026, 12, 30, 23, 40, tzinfo=dt.timezone.utc)
+        pr = {
+            "key": "github:oneTrickUI#169", "title": "OT-166 Gear differences",
+            "head_sha": "new", "last_change_request_at": "2026-12-30T23:12:26Z",
+        }
+        reviews = {pr["key"]: {"head_sha": "new", "verdict": "Approve", "status": "reviewed"}}
+        groups = pipeline_rows({}, [], [pr], reviews, None, now)
+        self.assertIn("Reviewed", groups)
+        self.assertNotIn("Changes requested", groups)
+        self.assertEqual(groups["Recent change requests"][0][-1], "oneTrickUI#169")
+
+    def test_pr_observation_supersedes_pickup_outcome(self):
+        now = dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone.utc)
+        queue = [{"key": "github:oneTrick#1", "title": "OT-1 Example", "is_draft": True}]
+        pickup = {"OT-1": {"status": "opened_pr", "finished_at": now.isoformat(), "pr_url": "https://example.test/pull/1"}}
+        groups = pipeline_rows({}, [], queue, {}, None, now, pickup=pickup)
+        self.assertEqual(list(groups), ["Draft PR"])
+
+    def test_ready_item_reports_pickup_hold_reasons(self):
+        now = dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone.utc)
+        snapshot = {
+            "active": [
+                {"id": "OT-162", "url": "https://gruntt.youtrack.cloud/issue/OT-162"},
+                {"id": "OT-212", "url": "https://gruntt.youtrack.cloud/issue/OT-212"},
+                {"id": "OT-213", "url": "https://gruntt.youtrack.cloud/issue/OT-213"},
+            ],
+            "ready": [
+                {"id": "OT-167", "summary": "Enable similarity", "subsystem": "Full-Stack", "url": "https://gruntt.youtrack.cloud/issue/OT-167"},
+            ],
+        }
+        policy = {"max_active_tickets": 2, "allow_subsystems": ["Backend", "UI"]}
+        groups = pipeline_rows(snapshot, [], [], {}, None, now, pickup_policy=policy)
+        ticket, _, detail, _, _, _ = groups["Ready for pickup"][0]
+        self.assertEqual(ticket, "OT-167")
+        self.assertIn("Active cap full (3/2): OT-162, OT-212, OT-213", detail)
+        self.assertIn("Subsystem Full-Stack not auto-picked (allowed: Backend, UI)", detail)
+
+        with_epic = dict(snapshot, focus_epics=[{"id": "OT-162"}])
+        groups = pipeline_rows(with_epic, [], [], {}, None, now, pickup_policy=policy)
+        _, _, detail, _, _, _ = groups["Ready for pickup"][0]
+        self.assertIn("Active cap full (2/2): OT-212, OT-213", detail)
+        self.assertNotIn("OT-162", detail)
+
+    def test_active_fix_appears_in_agent_working(self):
+        now = dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone.utc)
+        active_fix = {"key": "github:oneTrickUI#170", "threads": 3, "title": "[OT-212]: Move merged sources"}
+        queue = [{"key": "github:oneTrickUI#170", "url": "https://github.com/Shannor/OneTrickUI/pull/170", "source_branch": "refactor/ot-212"}]
+        groups = pipeline_rows({}, [], queue, {}, None, now, active_fix=active_fix)
+        ticket, title, detail, url, _, label = groups["Agent working"][0]
+        self.assertEqual(ticket, "OT-212")
+        self.assertEqual(detail, "Auto-fixing 3 thread(s)")
+        self.assertEqual(url, "https://github.com/Shannor/OneTrickUI/pull/170")
+        self.assertEqual(label, "oneTrickUI#170")

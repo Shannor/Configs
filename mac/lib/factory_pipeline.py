@@ -1,0 +1,197 @@
+"""Combine observed Factory signals without inferring unrecorded agent activity."""
+from __future__ import annotations
+
+import datetime as dt
+import re
+from collections import defaultdict
+
+from factory_status import active_cap_items
+
+TICKET = re.compile(r"(?<![A-Z0-9])(?:OT|EX)-\d+(?![A-Z0-9])", re.IGNORECASE)
+PHASES = (
+    ("ready", "Ready", ("Ready for pickup",)),
+    ("agent", "Agent work", ("Agent working", "Harness started")),
+    ("pr", "PR & CI", ("Draft PR", "PR open", "Waiting for CI")),
+    ("review", "Review", ("Reviewing now", "Review queued")),
+    ("outcome", "Reviewed", ("Reviewed",)),
+    ("changes", "Changes requested", ("Changes requested", "Recent change requests")),
+    ("human", "Human review", ("Needs human review",)),
+    ("pickup", "Pickup issues", ("Pickup failed", "Pickup interrupted")),
+)
+STAGES = tuple(stage for _, _, stages in PHASES for stage in stages)
+PROJECT_REPOS = {
+    "eventx": ("backend", "webapp", "mobile", "landing", "release-notes"),
+    "gruntt": ("landing-page", "cloudflare-gateway", "canonical-logger", "sattchel"),
+    "onetrick": ("oneTrick", "oneTrickUI"),
+}
+
+
+def pr_in_project(pr, project):
+    key = pr.get("key") or ""
+    repo = pr.get("repo") or key.partition(":")[2].partition("#")[0]
+    return repo.casefold() in {name.casefold() for name in PROJECT_REPOS[project]}
+
+
+def ticket_for_pr(pr):
+    for value in (pr.get("source_branch"), pr.get("title")):
+        tickets = {match.upper() for match in TICKET.findall(value or "")}
+        if tickets:
+            return next(iter(tickets)) if len(tickets) == 1 else None
+    return None
+
+
+def review_stage(pr, review, active, handoff=None):
+    head = pr.get("head_sha")
+    reason = pr.get("reason") or ""
+    if handoff and handoff.get("status") == "held":
+        return "Needs human review", handoff.get("reason") or "Automation paused for your answer"
+    if active and active["key"] == pr["key"] and (not head or head.startswith(active["sha"])):
+        return "Reviewing now", active["focus"]
+    if pr.get("is_draft") or reason == "draft":
+        return "Draft PR", ""
+    if not handoff and review.get("human_review_required"):
+        return "Needs human review", "Blocking human review"
+    review_head = review.get("head_sha") or pr.get("reviewed_head_sha")
+    current_review = bool(head and review_head == head)
+    if not handoff and current_review and review.get("handed_off", pr.get("handed_off")):
+        return "Needs human review", review.get("verdict") or pr.get("verdict") or ""
+    if pr.get("changes_requested"):
+        return "Changes requested", "PR has an open change request"
+    if current_review and review.get("status") != "review_complete":
+        verdict = review.get("verdict") or pr.get("verdict")
+        if verdict == "Request changes":
+            return "Changes requested", "Automated review requested fixes"
+        if verdict and not reason.startswith("ci-"):
+            return "Reviewed", verdict
+    if reason.startswith("ci-"):
+        return "Waiting for CI", reason.removeprefix("ci-").replace("-", " ")
+    if not pr.get("skip", True):
+        return "Review queued", ""
+    return "PR open", reason.replace("-", " ")
+
+
+def pickup_hold_reasons(item, snapshot, pickup_policy, pickup=None):
+    reasons = []
+    if not pickup_policy:
+        return reasons
+    active = active_cap_items(snapshot)
+    max_active = int(pickup_policy.get("max_active_tickets") or 2)
+    if len(active) >= max_active:
+        ids = ", ".join(row["id"] for row in active)
+        reasons.append(f"Active cap full ({len(active)}/{max_active}): {ids}")
+    allowed = pickup_policy.get("allow_subsystems") or []
+    subsystem = item.get("subsystem") or ""
+    if allowed and subsystem and subsystem not in allowed:
+        reasons.append(f"Subsystem {subsystem} not auto-picked (allowed: {', '.join(allowed)})")
+    attempt = (pickup or {}).get(item.get("id"))
+    if isinstance(attempt, dict) and attempt.get("status"):
+        reasons.append(f"Already attempted ({attempt['status']})")
+    return reasons
+
+
+def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, pickup_locked=False, cached_at=None, handoffs=None, pickup_policy=None, active_fix=None):
+    groups = defaultdict(list)
+    prs = {pr["key"]: pr for pr in queue if isinstance(pr, dict) and pr.get("key")}
+    if active and active["key"] not in prs:
+        prs[active["key"]] = active
+    tickets_with_prs = set()
+    for key, pr in prs.items():
+        ticket = ticket_for_pr(pr)
+        if ticket:
+            tickets_with_prs.add(ticket)
+        stage, detail = review_stage(pr, reviews.get(key, {}), active, (handoffs or {}).get(key))
+        url = pr.get("url") or reviews.get(key, {}).get("url")
+        label = key.split(":", 1)[-1]
+        groups[stage].append((
+            ticket, pr.get("title"), detail, url, None, label,
+        ))
+        if stage == "Needs human review":
+            continue
+        if pr.get("changes_requested") and stage == "Reviewing now":
+            groups["Changes requested"].append((ticket, pr.get("title"), stage, url, None, label))
+        if not pr.get("changes_requested") and stage != "Changes requested" and pr.get("last_change_request_at"):
+            try:
+                requested = dt.datetime.fromisoformat(pr["last_change_request_at"])
+                recent = dt.timedelta(0) <= now - requested <= dt.timedelta(days=2)
+            except (TypeError, ValueError):
+                recent = False
+            if recent:
+                when = requested.astimezone().strftime("%b %d · %H:%M")
+                groups["Recent change requests"].append((
+                    ticket, pr.get("title"), f"Requested {when} · Current stage — {stage}", url, None, label,
+                ))
+
+    observed = set(tickets_with_prs)
+    if active_fix and active_fix.get("key"):
+        fix_key = active_fix["key"]
+        fix_pr = prs.get(fix_key, {})
+        fix_ticket = ticket_for_pr({"source_branch": fix_pr.get("source_branch"), "title": active_fix.get("title") or fix_pr.get("title")})
+        if fix_ticket:
+            observed.add(fix_ticket)
+        fix_url = fix_pr.get("url") or reviews.get(fix_key, {}).get("url")
+        threads = active_fix.get("threads")
+        detail = f"Auto-fixing {threads} thread(s)" if threads else "Auto-fixing PR comments"
+        groups["Agent working"].append((
+            fix_ticket, active_fix.get("title") or fix_pr.get("title"), detail,
+            fix_url, None, fix_key.split(":", 1)[-1],
+        ))
+    ticket_urls = {}
+    for section in ("focus_epics", "active", "ready", "blocked", "human_review", "needs_detail"):
+        for item in snapshot.get(section) or []:
+            if isinstance(item, dict) and item.get("id") and item.get("url"):
+                ticket_urls[str(item["id"]).upper()] = item["url"]
+    attempts = {ticket: attempt for ticket, attempt in (pickup or {}).items() if isinstance(attempt, dict)}
+    latest_start = max((attempt.get("started_at") or "", ticket) for ticket, attempt in attempts.items()) if attempts else ("", None)
+    for ticket, attempt in attempts.items():
+        if ticket in observed:
+            continue
+        status = attempt.get("status")
+        try:
+            recorded = dt.datetime.fromisoformat(attempt.get("finished_at") or attempt.get("started_at"))
+            age = now - recorded
+        except (TypeError, ValueError):
+            continue
+        if age < dt.timedelta(0) or (age > dt.timedelta(days=2) and status != "in_progress"):
+            continue
+        if status == "in_progress":
+            running = pickup_locked and ticket == latest_start[1]
+            stage = "Agent working" if running else "Pickup interrupted"
+        elif status == "opened_pr" and attempt.get("pr_url"):
+            if cached_at and cached_at >= recorded.timestamp():
+                continue
+            stage = "PR open"
+        elif status in ("needs_human", "failed"):
+            stage = "Needs human review" if status == "needs_human" else "Pickup failed"
+        else:
+            continue
+        observed.add(ticket)
+        detail = recorded.astimezone().strftime("%b %d · %H:%M")
+        pr_url = attempt.get("pr_url") or None
+        fallback_url = ticket_urls.get(ticket.upper()) or (
+            f"https://gruntt.youtrack.cloud/issue/{ticket.upper()}" if ticket.upper().startswith("OT-") else None
+        )
+        groups[stage].append((
+            ticket, attempt.get("summary") or attempt.get("branch"), detail,
+            pr_url or fallback_url, None, "Open PR" if pr_url else None,
+        ))
+
+    for updated, key, state in trees:
+        ticket = state.get("ticket_id")
+        if not ticket or ticket in observed or not state.get("stages", {}).get("preflight"):
+            continue
+        try:
+            recorded = dt.datetime.fromisoformat(updated)
+            if not dt.timedelta(0) <= now - recorded <= dt.timedelta(days=2):
+                continue
+        except (TypeError, ValueError):
+            continue
+        observed.add(ticket)
+        branch = state.get("branch") or " / ".join(dict.fromkeys((state.get("branches") or {}).values()))
+        groups["Harness started"].append((ticket, branch, "Recent local check", None, key, None))
+
+    for item in snapshot.get("ready", []):
+        ticket = item.get("id")
+        if ticket and ticket not in observed and not item.get("promoted"):
+            detail = " · ".join(pickup_hold_reasons(item, snapshot, pickup_policy, pickup))
+            groups["Ready for pickup"].append((ticket, item.get("summary"), detail, item.get("url"), None, None))
+    return groups

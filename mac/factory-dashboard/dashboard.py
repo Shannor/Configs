@@ -1,0 +1,867 @@
+#!/usr/bin/env python3
+"""Read-only view of the local review, harness, and audit outputs."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import json
+import re
+import subprocess
+import sys
+import time
+import webbrowser
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.error import URLError
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
+import harness_core
+import pr_handoffs
+from factory_status import active_cap_items, blocked_work, focus_epic_ids
+from factory_pipeline import PHASES, PROJECT_REPOS, STAGES, TICKET, pickup_hold_reasons, pipeline_rows, pr_in_project
+from review_activity import is_lock_held, parse_fix_log, parse_log, webhook_health
+
+STATE = Path.home() / ".local" / "state"
+FLAGS_BIN = Path.home() / ".local" / "bin" / "onetrick-flags"
+FLAGS_CACHE = STATE / "onetrick-flags" / "cache.json"
+FLAG_NAME_RE = re.compile(r"^ENABLE_[A-Z0-9_]+$")
+FLAG_SERVICES = ("onetrick", "onetrickui")
+DEFAULT_PICKUP_POLICY = {"max_active_tickets": 2, "allow_subsystems": ["Backend", "UI"]}
+HERE = Path(__file__).resolve().parent
+PORT = 8765
+PROJECT_NAMES = {"eventx": "EventX", "gruntt": "Gruntt", "onetrick": "OneTrick"}
+HARNESS_PROJECT = {"onetrick": "onetrick", "eventx-ui": "eventx"}
+HARNESSES = {harness: PROJECT_NAMES[project] for harness, project in HARNESS_PROJECT.items()}
+REPORT_NAME = re.compile(r"(?:SUMMARY|[\w.-]+)\.md")
+STATE_KEY = re.compile(r"(onetrick|eventx-ui)/([0-9a-f]{12})")
+WORKTREE_IDES = {
+    "backend": ("GoLand", "com.jetbrains.goland"),
+    "ui": ("WebStorm", "com.jetbrains.WebStorm"),
+}
+TERMINAL_COLOR = re.compile(r"(?:\x1b|\\u001b)\[[0-?]*[ -/]*[@-~]", re.IGNORECASE)
+
+
+def h(value):
+    return escape(str(value or ""), quote=True)
+
+
+def short_detail(value):
+    cleaned = TERMINAL_COLOR.sub("", str(value or "")).replace("\\n", " ")
+    cleaned = " ".join(cleaned.split())
+    return cleaned if len(cleaned) <= 220 else cleaned[:217].rstrip() + "…"
+
+
+def read_snapshot(path):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def outbound(url, label):
+    if isinstance(url, str):
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme == "https" and parsed.netloc:
+                return f'<a class="ticket" href="{h(url)}" target="_blank" rel="noopener noreferrer">{h(label)}</a>'
+        except ValueError:
+            pass
+    return f'<span class="ticket">{h(label)}</span>'
+
+
+def timestamp(value):
+    try:
+        return dt.datetime.fromisoformat(value).astimezone().strftime("%b %d · %H:%M")
+    except (TypeError, ValueError):
+        return "Time unavailable"
+
+
+def checkout_paths(state):
+    repos = state.get("repos") or ({"ui": state["repo"]} if state.get("repo") else {})
+    return {role: Path(path) for role, path in repos.items() if isinstance(path, str) and path}
+
+
+def ide_button(key, role, path):
+    if role not in WORKTREE_IDES or not path.is_absolute() or not (path / ".git").exists():
+        return ""
+    name, _ = WORKTREE_IDES[role]
+    return f'''<form class="ide-action" method="post" action="/worktree/{key}/open/{role}">
+        <button type="submit" aria-label="Open checkout in {name}">{name}</button></form>'''
+
+
+def worktrees():
+    records = []
+    for harness in HARNESSES:
+        for path in (STATE / "agent-harnesses" / harness).glob("*.json"):
+            key = f"{harness}/{path.stem}"
+            if not STATE_KEY.fullmatch(key):
+                continue
+            state = read_snapshot(path)
+            paths = checkout_paths(state)
+            if not paths or not all(path.is_dir() for path in paths.values()):
+                continue
+            stages = state.get("stages", {})
+            updated = max((stage.get("updated_at", "") for stage in stages.values()), default="")
+            records.append((updated, key, state))
+    return sorted(records, key=lambda record: record[:2], reverse=True)
+
+
+def load_pickup_policy():
+    policy = dict(DEFAULT_PICKUP_POLICY)
+    raw = read_snapshot(Path.home() / ".config" / "factory-pickup" / "config.json")
+    if isinstance(raw.get("max_active_tickets"), int) and raw["max_active_tickets"] > 0:
+        policy["max_active_tickets"] = raw["max_active_tickets"]
+    if isinstance(raw.get("allow_subsystems"), list) and all(isinstance(s, str) for s in raw["allow_subsystems"]):
+        policy["allow_subsystems"] = raw["allow_subsystems"]
+    return policy
+
+
+def ticket_urls(snapshot):
+    urls = {}
+    for section in ("focus_epics", "active", "ready", "blocked", "human_review", "needs_detail"):
+        for item in snapshot.get(section) or []:
+            if isinstance(item, dict) and item.get("id") and item.get("url"):
+                urls[item["id"].upper()] = item["url"]
+    return urls
+
+
+def link_tickets(text, urls):
+    escaped = h(text)
+    if not urls:
+        return escaped
+
+    def replace(match):
+        ticket_id = match.group(0).upper()
+        url = urls.get(ticket_id)
+        if not url:
+            return match.group(0)
+        try:
+            parsed = urlsplit(url)
+            if parsed.scheme == "https" and parsed.netloc:
+                return f'<a href="{h(url)}" target="_blank" rel="noopener noreferrer">{match.group(0)}</a>'
+        except ValueError:
+            pass
+        return match.group(0)
+
+    return TICKET.sub(replace, escaped)
+
+
+def active_rows(snapshot, pickup=None):
+    epics = focus_epic_ids(snapshot)
+    rows = []
+    for item in snapshot.get("active") or []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        ticket = item["id"]
+        stage = item.get("stage") or "Active"
+        subsystem = item.get("subsystem") or ""
+        attempt = (pickup or {}).get(ticket) if isinstance(pickup, dict) else None
+        pr_url = attempt.get("pr_url") if isinstance(attempt, dict) else None
+        pr_link = outbound(pr_url, "Open PR") if pr_url else ""
+        meta_parts = [outbound(item.get("url"), ticket), f'<span class="pill">{h(stage)}</span>']
+        if ticket in epics:
+            meta_parts.append('<span class="subtle">Epic · not counted</span>')
+        if subsystem:
+            meta_parts.append(f'<span class="subtle">{h(subsystem)}</span>')
+        if pr_link:
+            meta_parts.append(pr_link)
+        rows.append(f'''<li class="attention-row">
+            <div><div class="issue-meta">{"".join(meta_parts)}</div>
+            <p class="issue-title">{h(item.get("summary"))}</p></div>
+        </li>''')
+    return rows
+
+
+def blocked_rows(snapshot, pickup_policy=None, pickup=None):
+    urls = ticket_urls(snapshot)
+    rows = []
+    seen = set()
+    for item in blocked_work(snapshot):
+        ticket = item.get("id")
+        if not ticket or ticket in seen:
+            continue
+        seen.add(ticket)
+        blockers = ", ".join(item.get("blockers") or [])
+        detail = f'<p class="subtle">Waiting on {link_tickets(blockers, urls)}</p>' if blockers else ""
+        rows.append(f'''<li class="attention-row">
+            <div><div class="issue-meta">{outbound(item.get("url"), ticket)}
+            <span class="pill">Blocked</span></div>
+            <p class="issue-title">{h(item.get("summary"))}</p>{detail}</div>
+        </li>''')
+    if pickup_policy:
+        for item in snapshot.get("ready") or []:
+            ticket = item.get("id")
+            if not ticket or ticket in seen:
+                continue
+            reasons = pickup_hold_reasons(item, snapshot, pickup_policy, pickup)
+            if not reasons:
+                continue
+            seen.add(ticket)
+            detail = "".join(f'<p class="subtle">{link_tickets(reason, urls)}</p>' for reason in reasons)
+            rows.append(f'''<li class="attention-row">
+                <div><div class="issue-meta">{outbound(item.get("url"), ticket)}
+                <span class="pill">Pickup hold</span></div>
+                <p class="issue-title">{h(item.get("summary"))}</p>{detail}</div>
+            </li>''')
+    return rows
+
+
+def report_dates():
+    root = STATE / "nightly-audit" / "reports"
+    dates = []
+    for path in root.glob("*/SUMMARY.md"):
+        try:
+            date = dt.date.fromisoformat(path.parent.name)
+        except ValueError:
+            continue
+        if path.parent.name == date.isoformat() and not path.parent.is_symlink() and not path.is_symlink():
+            dates.append(date)
+    return sorted(dates, reverse=True)
+
+
+def fmt_elapsed(started_ts):
+    seconds = max(0, int(round(time.time() - started_ts)))
+    if seconds < 60:
+        return f"{seconds}s"
+    mins, secs = divmod(seconds, 60)
+    return f"{mins}m {secs:02d}s" if secs else f"{mins}m"
+
+
+def working_now_panel(project=None):
+    review_dir = STATE / "pr-auto-review"
+    fix_dir = STATE / "pr-auto-fix"
+    pickup_dir = STATE / "factory-pickup"
+    triage_dir = STATE / "factory-triage"
+    cache = read_snapshot(review_dir / "queue-cache.json")
+    pr_urls = {pr["key"]: pr.get("url") for pr in (cache.get("items") or []) if isinstance(pr, dict) and pr.get("key") and pr.get("url")}
+
+    def in_scope(pr):
+        if project:
+            return pr_in_project(pr, project)
+        return any(pr_in_project(pr, key) for key in PROJECT_NAMES)
+
+    entries = []
+    active_review, _, _ = parse_log(review_dir / "launchd.log", review_dir / "run.lock")
+    if active_review and in_scope(active_review):
+        key = active_review["key"]
+        label = key.split(":", 1)[-1]
+        elapsed = fmt_elapsed(active_review["started_at"])
+        entries.append(("Reviewing", pr_urls.get(key), label, active_review.get("title") or "", f"{active_review.get('focus') or 'PR review'} · {elapsed}"))
+
+    active_fix = parse_fix_log(fix_dir / "launchd.log", fix_dir / "run.lock")
+    if active_fix and in_scope(active_fix):
+        key = active_fix["key"]
+        label = key.split(":", 1)[-1]
+        elapsed = fmt_elapsed(active_fix["started_at"])
+        entries.append(("Fixing PR", pr_urls.get(key), label, active_fix.get("title") or "", f"{active_fix['threads']} thread(s) · {elapsed}"))
+    elif is_lock_held(fix_dir / "run.lock") and project is None:
+        entries.append(("Fixing PR", None, "pr-auto-fix", "Checking open PR threads", "running"))
+
+    if project in (None, "onetrick") and is_lock_held(pickup_dir / "run.lock"):
+        attempts = read_snapshot(pickup_dir / "state.json").get("attempts") or {}
+        in_prog = [
+            (attempt.get("started_at") or "", ticket, attempt)
+            for ticket, attempt in attempts.items()
+            if isinstance(attempt, dict) and attempt.get("status") == "in_progress"
+        ]
+        if in_prog:
+            _, ticket, attempt = max(in_prog)
+            detail = "coding"
+            try:
+                started_ts = dt.datetime.fromisoformat(attempt["started_at"]).timestamp()
+                detail = f"coding · {fmt_elapsed(started_ts)}"
+            except (KeyError, TypeError, ValueError):
+                pass
+            entries.append(("Coding", f"https://gruntt.youtrack.cloud/issue/{ticket}", ticket, attempt.get("branch") or attempt.get("summary") or "", detail))
+        else:
+            entries.append(("Coding", None, "factory-pickup", "Preparing next ticket", "running"))
+
+    if project in (None, "onetrick") and is_lock_held(triage_dir / "run.lock"):
+        entries.append(("Triaging", None, "factory-triage", "Syncing YouTrack board", "running"))
+
+    dot_cls = "working-dot busy" if entries else "working-dot"
+    if entries:
+        rows = "".join(
+            f'<li class="attention-row"><div class="issue-meta"><span class="pill">{h(kind)}</span>'
+            f'{outbound(url, label)}<span class="subtle review-verdict">{h(detail)}</span></div>'
+            f'{f"<p class=\"issue-title\">{h(title)}</p>" if title else ""}</li>'
+            for kind, url, label, title, detail in entries
+        )
+        content = f'<ul class="attention-list">{rows}</ul>'
+    else:
+        content = '<p class="empty">All agents idle — watching PR review, PR auto-fix, and ticket pickup.</p>'
+    notices = []
+    for provider, info in sorted(webhook_health(STATE / "pr-webhook" / "launchd.log").items()):
+        detail = f" ({info['detail']})" if info.get("detail") else ""
+        notices.append(
+            f'<p class="notice">Webhook auth failing: {info["count"]} recent {provider.title()} POST(s) rejected with 401{h(detail)}.</p>'
+        )
+    notice_html = "".join(notices)
+    return f'''<section class="panel working-panel" id="working-now" data-live-panel>
+        <div class="panel-head"><h2><span class="{dot_cls}" aria-hidden="true"></span>Working now</h2><span class="count">{len(entries)}</span></div>
+        {notice_html}{content}</section>'''
+
+
+def flags_panel():
+    cache = read_snapshot(FLAGS_CACHE)
+    services = cache.get("services") or {}
+    errors = cache.get("errors") or []
+    updated = timestamp(cache.get("updated_at")) if cache.get("updated_at") else "Not loaded yet"
+    rows = []
+    for svc in FLAG_SERVICES:
+        for name, val in (services.get(svc) or {}).items():
+            if not FLAG_NAME_RE.fullmatch(str(name)):
+                continue
+            pill_cls = "pill flag-pill-on" if val == "true" else "pill flag-pill-off"
+            next_val = "false" if val == "true" else "true"
+            btn_label = "Disable" if val == "true" else "Enable"
+            rows.append(f'''<li class="flag-row">
+                <div class="flag-info">
+                    <div class="issue-meta"><span class="flag-name">{h(name)}</span><span class="{pill_cls}">{h(val)}</span></div>
+                    <p class="subtle">{h(svc)}</p>
+                </div>
+                <form class="ide-action" method="post" action="/flags/toggle">
+                    <input type="hidden" name="service" value="{h(svc)}">
+                    <input type="hidden" name="flag" value="{h(name)}">
+                    <input type="hidden" name="value" value="{next_val}">
+                    <button type="submit">{btn_label}</button>
+                </form>
+            </li>''')
+    err_html = "".join(f'<p class="notice">{h(err)}</p>' for err in errors)
+    body = f'<ul class="clean-list">{"".join(rows)}</ul>' if rows else '<p class="empty">Click Refresh to load live Cloud Run flags.</p>'
+    return f'''<section class="panel" id="feature-flags" data-live-panel>
+        <div class="panel-head"><div><h2>Feature flags</h2><p>Cloud Run · {updated}</p></div>
+        <form class="ide-action" method="post" action="/flags/refresh"><button type="submit">Refresh</button></form></div>
+        {err_html}{body}</section>'''
+
+
+def snapshot_revision():
+    review = STATE / "pr-auto-review"
+    fix = STATE / "pr-auto-fix"
+    pickup = STATE / "factory-pickup"
+    triage = STATE / "factory-triage"
+    audit = STATE / "nightly-audit"
+    files = [
+        review / "queue-cache.json", review / "state.json", review / "launchd.log",
+        fix / "state.json", fix / "launchd.log",
+        pickup / "state.json", Path.home() / ".config" / "factory-pickup" / "config.json",
+        STATE / "pr-webhook" / "launchd.log",
+        FLAGS_CACHE,
+        triage / "latest.json",
+        audit / "latest.json", audit / "reports",
+    ]
+    for harness in HARNESSES:
+        files.extend(sorted((STATE / "agent-harnesses" / harness).glob("*.json")))
+    files.extend(sorted(pr_handoffs.ROOT.glob("*.json")))
+    revision = []
+    for path in files:
+        try:
+            info = path.stat()
+            revision.append((path, info.st_ino, info.st_mtime_ns, info.st_size))
+        except OSError:
+            revision.append((path,))
+    return (
+        revision,
+        is_lock_held(review / "run.lock"),
+        is_lock_held(fix / "run.lock"),
+        is_lock_held(pickup / "run.lock"),
+        is_lock_held(triage / "run.lock"),
+    )
+
+
+def page(title, body, project=None, *, live=False):
+    project_links = "".join(
+        f'<a href="/{key}"' + (' aria-current="page"' if key == project else '') + f'>{name}</a>'
+        for key, name in PROJECT_NAMES.items()
+    )
+    live_script = '<script src="/live.js" defer></script>' if live else ""
+    graph_scripts = (
+        '<script src="/vendor/cytoscape-3.35.1.min.js" defer></script>'
+        '<script src="/pipeline.js" defer></script>'
+        if live and project else ""
+    )
+    live_status = '<span id="live-status" role="status" hidden></span>' if live else ""
+    return f'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{h(title)} · Factory desk</title><link rel="stylesheet" href="/style.css">{graph_scripts}{live_script}</head>
+<body><header class="topbar"><div class="shell bar-inner">
+<a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Factory desk</a>
+<nav aria-label="Projects">{project_links}<a href="/#audits">Audits</a></nav>{live_status}
+</div></header><main class="shell">{body}</main></body></html>'''
+
+
+def load_activity(project, snapshot, trees):
+    review_dir = STATE / "pr-auto-review"
+    fix_dir = STATE / "pr-auto-fix"
+    cache = read_snapshot(review_dir / "queue-cache.json")
+    reviews = read_snapshot(review_dir / "state.json").get("prs") or {}
+    active, _, _ = parse_log(review_dir / "launchd.log", review_dir / "run.lock")
+    active_fix = parse_fix_log(fix_dir / "launchd.log", fix_dir / "run.lock")
+    def in_scope(pr):
+        if project:
+            return pr_in_project(pr, project)
+        return any(pr_in_project(pr, key) for key in PROJECT_NAMES)
+
+    queue = [pr for pr in (cache.get("items") or []) if isinstance(pr, dict) and in_scope(pr)]
+    if active and not in_scope(active):
+        active = None
+    if active_fix and not in_scope(active_fix):
+        active_fix = None
+    fetched = cache.get("fetched_at")
+    if type(fetched) not in (int, float):
+        fetched = None
+    now = dt.datetime.now(dt.timezone.utc)
+    records = pr_handoffs.records()
+    cached_keys = {(pr.get("key") or "").casefold() for pr in queue}
+    for normalized, record in records.items():
+        key = record["key"]
+        if record.get("status") != "held" or normalized in cached_keys or not in_scope(record):
+            continue
+        try:
+            updated = dt.datetime.fromisoformat(record["updated_at"]).timestamp()
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
+            continue
+        if updated > (fetched or now.timestamp() - 2 * 86400):
+            queue.append({"key": key, "title": record.get("title"), "url": record.get("url")})
+    handoffs = {}
+    for pr in queue:
+        key = pr.get("key") or ""
+        record = records.get(key.casefold())
+        if record:
+            handoffs[key] = record
+        elif reviews.get(key, {}).get("human_review_required") or reviews.get(key, {}).get("handed_off"):
+            handoffs[key] = {"status": "held"}
+    pickup_dir = STATE / "factory-pickup"
+    pickup = read_snapshot(pickup_dir / "state.json").get("attempts") if project in (None, "onetrick") else None
+    pickup_policy = load_pickup_policy() if project == "onetrick" else None
+    groups = pipeline_rows(
+        snapshot, trees, queue, reviews, active, now,
+        pickup=pickup, pickup_locked=bool(pickup) and is_lock_held(pickup_dir / "run.lock"),
+        cached_at=fetched, handoffs=handoffs, pickup_policy=pickup_policy,
+        active_fix=active_fix,
+    )
+    try:
+        cached_at = timestamp(dt.datetime.fromtimestamp(fetched, dt.timezone.utc).isoformat())
+    except (TypeError, ValueError, OverflowError, OSError):
+        cached_at = "No PR snapshot yet"
+    return groups, cached_at
+
+
+def review_priority(groups, snapshot):
+    handoffs = list(groups.get("Needs human review", []))
+    handed_off_tickets = {row[0] for row in handoffs if row[0]}
+    for issue in snapshot.get("human_review", []):
+        ticket = issue.get("id")
+        if ticket and ticket not in handed_off_tickets:
+            handoffs.append((ticket, issue.get("summary"), "Ticket handoff", issue.get("url"), None, None))
+            handed_off_tickets.add(ticket)
+    approvals = [
+        row for row in groups.get("Reviewed", [])
+        if row[2] in ("Approve", "Approve with comments") and row[0] not in handed_off_tickets
+    ]
+
+    def rows(items):
+        return "".join(
+            f'<li class="attention-row"><div class="issue-meta">{f"<span>{h(ticket)}</span>" if ticket and pr else ""}'
+            f'{outbound(url, pr or ticket)}<span class="subtle review-verdict">{h(short_detail(detail))}</span></div>'
+            f'<p class="issue-title">{h(title)}</p></li>'
+            for ticket, title, detail, url, _, pr in items
+        )
+
+    sections = []
+    if handoffs:
+        sections.append(f'<section class="priority-group"><h3>Human handoffs</h3><ul class="attention-list">{rows(handoffs)}</ul></section>')
+    if approvals:
+        more = ""
+        if len(approvals) > 3:
+            more = (
+                f'<details class="more" data-disclosure="more-pr-approvals"><summary>Show {len(approvals) - 3} more approved PRs</summary>'
+                f'<ul class="attention-list">{rows(approvals[3:])}</ul></details>'
+            )
+        sections.append(f'<section class="priority-group"><h3>Automated review passed</h3><ul class="attention-list">{rows(approvals[:3])}</ul>{more}</section>')
+    content = "".join(sections) or '<p class="empty">No handoffs or approved PRs in the current snapshots.</p>'
+    return f'''<section class="panel priority-panel" id="your-review" data-live-panel>
+        <div class="panel-head"><h2>Needs your review</h2><span class="count">{len(handoffs) + len(approvals)}</span></div>
+        {content}</section>'''
+
+
+def activity_panel(project, groups, cached_at, phase, *, urls=None):
+    selected_name = "All stages"
+    selected_stages = STAGES
+    steps = []
+    for key, name, stage_names in PHASES:
+        count = sum(len(groups.get(stage, [])) for stage in stage_names if stage != "Recent change requests")
+        recent = len(groups.get("Recent change requests", [])) if key == "changes" else 0
+        history_label = f'<span class="pipeline-history">{recent} recent</span>' if recent else ""
+        target = f'/{project}?phase={key}#activity'
+        current = ""
+        if phase == key:
+            selected_name, selected_stages = name, stage_names
+            current = ' aria-current="true"'
+        steps.append(f'''<li class="step-{key}"><a class="pipeline-step" data-stage="{key}" href="{target}"{current}>
+            <strong>{count}<span class="sr-only"> items in </span></strong>
+            <span class="pipeline-label">{h(name)}</span>{history_label}</a></li>''')
+    chart = f'''<section class="pipeline" id="pipeline" data-live-panel aria-labelledby="pipeline-heading">
+        <div class="pipeline-heading"><h2 id="pipeline-heading">Factory pipeline</h2>
+        <a href="/{project}#activity">All stages</a></div>
+        <div class="pipeline-map">
+            <div class="pipeline-topology">
+                <div class="pipeline-canvas" data-pipeline-canvas aria-hidden="true"></div>
+                <ul class="pipeline-nodes" aria-label="Filter work by stage">{"".join(steps)}</ul>
+            </div>
+            <p class="sr-only">Ready work goes to an agent, then PR and CI, then review. Agent work or review can pause for human review. Once answered, work can return to the agent or reviewer. Ordinary change requests return through PR and CI after the fixes.</p>
+            <ul class="pipeline-legend" aria-hidden="true">
+                <li class="legend-forward">Forward</li><li class="legend-return">Return to work</li>
+                <li class="legend-human">Human hold</li>
+            </ul>
+        </div></section>'''
+    sections = []
+    for stage in selected_stages:
+        if stage not in groups:
+            continue
+        rows = []
+        for ticket, title, detail, url, worktree, pr_label in groups[stage]:
+            link = outbound(url, pr_label or ticket)
+            if worktree:
+                link = f'<a class="ticket" href="/worktree/{worktree}">Worktree</a>'
+            meta = f'{h(ticket)} · ' if ticket and (worktree or pr_label) else ""
+            rows.append(f'''<li class="attention-row"><div class="issue-meta">{meta}{link}</div>
+                <p class="issue-title">{h(title)}</p>
+                {f'<p class="subtle">{link_tickets(short_detail(detail), urls)}</p>' if detail else ''}</li>''')
+        expanded = " open" if phase or stage in ("Reviewing now", "Needs human review", "Changes requested", "Harness started", "Agent working") else ""
+        disclosure = stage.casefold().replace(" ", "-")
+        sections.append(f'''<details class="more activity-group" data-disclosure="{disclosure}"{expanded}>
+            <summary>{stage} <span class="count">{len(rows)}</span></summary>
+            <ul class="attention-list">{"".join(rows)}</ul></details>''')
+    stages = "".join(sections) or '<p class="empty">No activity in this view from the saved snapshots.</p>'
+    description = {
+        "human": "Automation is paused on these items until you provide an answer.",
+        "changes": "PRs waiting on fixes. Agents can address these without a human hold.",
+    }.get(phase, f"Observed activity · PR cache: {cached_at}")
+    return chart, f'''<section class="panel" id="activity" data-live-panel><div class="panel-head"><div><h2>{selected_name}</h2>
+        <p>{description}</p></div></div>{stages}</section>'''
+
+
+def audit_history():
+    audit = read_snapshot(STATE / "nightly-audit" / "latest.json")
+    links = "".join(
+        f'<li><a href="/audit/{date}">{date.strftime("%b %d, %Y")} <span aria-hidden="true">↗</span></a></li>'
+        for date in report_dates()
+    )
+    summary = "No published audit snapshot."
+    if audit:
+        summary = f'{h(audit.get("report_count", 0)) or "0"} reports · {h(audit.get("error_count", 0)) or "0"} errors'
+    reports = f'<ul class="audit-list">{links}</ul>' if links else '<p class="empty">No audit reports saved yet.</p>'
+    return f'''<aside class="panel audit-panel" id="audits" data-live-panel><div class="panel-head"><div>
+        <h2>Nightly audits</h2><p>{summary}</p></div></div>{reports}</aside>'''
+
+
+def overview():
+    projects = "".join(
+        f'<li><a href="/{key}"><strong>{name}</strong><span aria-hidden="true">→</span></a>'
+        f'<p class="subtle">{h(", ".join(PROJECT_REPOS[key]))}</p></li>'
+        for key, name in PROJECT_NAMES.items()
+    )
+    snapshot = read_snapshot(STATE / "factory-triage" / "latest.json")
+    groups, _ = load_activity(None, snapshot, [])
+    return page("Overview", f'''
+<section class="intro"><div><h1>Factory desk</h1><p>Project activity and local audit reports.</p></div></section>
+{working_now_panel()}
+{review_priority(groups, snapshot)}
+<div class="layout"><section class="panel" id="activity"><div class="panel-head"><h2>Projects</h2></div>
+<ul class="project-list">{projects}</ul></section>{audit_history()}</div>''', live=True)
+
+
+def dashboard(project, phase=None):
+    name = PROJECT_NAMES[project]
+    snapshot = read_snapshot(STATE / "factory-triage" / "latest.json") if project == "onetrick" else {}
+    pickup_policy = load_pickup_policy() if project == "onetrick" else None
+    pickup = read_snapshot(STATE / "factory-pickup" / "state.json").get("attempts") if project == "onetrick" else None
+    issues = blocked_rows(snapshot, pickup_policy, pickup)
+    issue_empty = "No blocked work in the latest snapshot." if snapshot else "No Factory triage snapshot yet."
+    trees = [row for row in worktrees() if HARNESS_PROJECT[row[1].split("/")[0]] == project]
+    tree_rows = []
+    for updated, key, state in trees:
+        stages = state.get("stages", {})
+        failed = sum(stage.get("status") == "fail" for stage in stages.values())
+        branches = " / ".join(dict.fromkeys((state.get("branches") or {}).values()))
+        label = state.get("ticket_id") or state.get("branch") or branches or "Worktree"
+        harness_name = HARNESSES[key.split("/")[0]]
+        stage_status = f"{failed} recorded failure{'s' if failed != 1 else ''}" if failed else f"{len(stages)} recorded stages"
+        actions = "".join(ide_button(key, role, path) for role, path in checkout_paths(state).items())
+        tree_rows.append(f'''<li class="line-row"><a href="/worktree/{key}"><strong>{h(label)}</strong>
+            <span>{harness_name} · {timestamp(updated)}</span></a>
+            <div class="worktree-actions"><span class="mono">{stage_status}</span>{actions}</div></li>''')
+    issue_list = '<ul class="attention-list">' + "".join(issues) + "</ul>" if issues else f'<p class="empty">{issue_empty}</p>'
+    worktree_list = '<p class="empty">No local worktree records with an available checkout.</p>'
+    if tree_rows:
+        worktree_list = '<ul class="clean-list">' + "".join(tree_rows[:3]) + "</ul>"
+    if len(tree_rows) > 3:
+        worktree_list += (
+            f'<details class="more" data-disclosure="more-worktrees"><summary>Show {len(tree_rows) - 3} more worktrees</summary>'
+            '<ul class="clean-list">' + "".join(tree_rows[3:]) + "</ul></details>"
+        )
+    active_items = active_rows(snapshot, pickup)
+    counted_active = len(active_cap_items(snapshot))
+    max_active = (pickup_policy or {}).get("max_active_tickets", DEFAULT_PICKUP_POLICY["max_active_tickets"])
+    active_list = '<ul class="attention-list">' + "".join(active_items) + "</ul>" if active_items else '<p class="empty">No active tickets in the latest triage snapshot.</p>'
+    active_section = f'''<section class="panel" id="active-work" data-live-panel><div class="panel-head"><div><h2>Active work</h2>
+    <p>OneTrick · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''} · pickup cap {counted_active}/{max_active}</p></div><span class="count">{len(active_items)}</span></div>
+    {active_list}</section>''' if project == "onetrick" else ""
+    attention_section = f'''<section class="panel" id="attention" data-live-panel><div class="panel-head"><div><h2>Blocked work</h2>
+    <p>OneTrick · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''}</p></div><span class="count">{len(issues)}</span></div>
+    {'<p class="notice">The triage run recorded errors. The snapshot may be incomplete.</p>' if snapshot.get("errors") else ''}
+    {issue_list}</section>''' if project == "onetrick" else ""
+    worktree_section = f'''<section class="panel" id="worktrees" data-live-panel><div class="panel-head"><div><h2>Harness worktrees</h2>
+    <p>Recorded checks and browser evidence</p></div><span class="count">{len(trees)}</span></div>
+    {worktree_list}</section>''' if project in HARNESS_PROJECT.values() else ""
+    flag_section = flags_panel() if project == "onetrick" else ""
+    side = f'<div class="primary">{active_section}{attention_section}{flag_section}{worktree_section}</div>' if active_section or attention_section or flag_section or worktree_section else ""
+    groups, cached_at = load_activity(project, snapshot, trees)
+    chart, activity = activity_panel(project, groups, cached_at, phase, urls=ticket_urls(snapshot))
+    return page(name, f'''
+<section class="intro"><div><h1>{name}</h1><p>{h(", ".join(PROJECT_REPOS[project]))}</p></div>
+<a class="refresh" href="/{project}">Refresh snapshots <span aria-hidden="true">↻</span></a></section>
+{working_now_panel(project)}
+{review_priority(groups, snapshot)}
+{chart}
+<div class="{'layout' if side else 'primary'}">{activity}{side}</div>''', project, live=True)
+
+
+def worktree_page(key):
+    match = STATE_KEY.fullmatch(key)
+    if not match:
+        return None
+    harness, state_id = match.groups()
+    state = read_snapshot(STATE / "agent-harnesses" / harness / f"{state_id}.json")
+    if not state:
+        return None
+    paths = checkout_paths(state)
+    current = None
+    if paths and all(path.is_dir() for path in paths.values()):
+        try:
+            current = (harness_core.git_tree_fingerprint(paths["ui"]) if harness == "eventx-ui"
+                       else harness_core.combined_fingerprint(paths))
+        except (OSError, subprocess.SubprocessError, KeyError):
+            pass
+    title = state.get("ticket_id") or state.get("branch") or HARNESSES[harness]
+    rows = []
+    for name, stage in state.get("stages", {}).items():
+        status = stage.get("status", "unknown")
+        freshness = "Current" if current and current == stage.get("fingerprint") else "Stale" if current else "Current checkout unverified"
+        details = stage.get("details") or {}
+        screenshot_dir = details.get("screenshot_dir")
+        evidence = f'<p class="subtle path">Screenshots: {h(screenshot_dir)}</p>' if screenshot_dir else ""
+        for step in details.get("steps") or []:
+            if isinstance(step, dict) and not step.get("passed"):
+                evidence += f'<p class="subtle">Failed check: {h(step.get("stage") or step.get("cmd"))}</p>'
+        rows.append(f'''<li class="attention-row"><div><strong>{h(name.title())}</strong>
+        <p class="subtle">{h(status.title())} · {freshness} · {timestamp(stage.get("updated_at"))}</p>{evidence}</div></li>''')
+    checkout = "".join(
+        f'<li class="line-row"><span class="path">{h(path)}</span>{ide_button(key, role, path)}</li>'
+        for role, path in paths.items()
+    )
+    project = HARNESS_PROJECT[harness]
+    return page(title, f'''<a class="back" href="/{project}#worktrees">← {HARNESSES[harness]} worktrees</a>
+    <section class="intro"><div><h1>{h(title)}</h1><p>{HARNESSES[harness]} harness</p></div></section>
+    <section class="panel"><div class="panel-head"><h2>Recorded stages</h2></div>
+    <ul class="attention-list">{"".join(rows)}</ul></section>
+    <section class="panel detail-panel"><div class="panel-head"><h2>Checkouts</h2></div>
+    <ul class="paths">{checkout}</ul></section>''', project)
+
+
+def audit_page(date, name="SUMMARY.md"):
+    if date not in {day.isoformat() for day in report_dates()} or not REPORT_NAME.fullmatch(name):
+        return None
+    directory = STATE / "nightly-audit" / "reports" / date
+    path = directory / name
+    if path.is_symlink():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    links = "".join(
+        f'<li><a href="/audit/{date}/{h(report.name)}">{h(report.stem)}</a></li>'
+        for report in sorted(directory.glob("*.md"))
+        if REPORT_NAME.fullmatch(report.name) and not report.is_symlink()
+    )
+    return page("Nightly audit", f'''<a class="back" href="/#audits">← Audits</a>
+    <section class="intro"><div><h1>Nightly audit</h1><p>{date} · {h(path.stem)}</p></div></section>
+    <div class="layout"><section class="panel"><pre class="report">{h(text)}</pre></section>
+    <aside class="panel audit-panel"><div class="panel-head"><h2>Reports</h2></div>
+    <ul class="audit-list">{links}</ul></aside></div>''')
+
+
+class DashboardHandler(BaseHTTPRequestHandler):
+    def stream_updates(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        previous = None
+        last_sent = 0.0
+        try:
+            while True:
+                revision = snapshot_revision()
+                now = time.monotonic()
+                if revision != previous:
+                    self.wfile.write(b"event: snapshots\ndata: changed\n\n")
+                    previous = revision
+                    last_sent = now
+                elif now - last_sent >= 10:
+                    self.wfile.write(b": keep-alive\n\n")
+                    last_sent = now
+                time.sleep(1)
+        except OSError:
+            pass
+
+    def do_POST(self):
+        host = f"127.0.0.1:{self.server.server_port}"
+        if self.headers.get("Host") != host or self.headers.get("Origin") != f"http://{host}":
+            self.send_error(403)
+            return
+        req_path = urlsplit(self.path).path
+        if req_path == "/flags/refresh":
+            try:
+                subprocess.run(["/opt/homebrew/bin/python3", str(FLAGS_BIN), "list", "--refresh"], check=True, capture_output=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                self.send_error(503, "Could not refresh Cloud Run flags")
+                return
+            self.send_response(303)
+            self.send_header("Location", "/onetrick#feature-flags")
+            self.end_headers()
+            return
+        if req_path == "/flags/toggle":
+            length = int(self.headers.get("Content-Length") or "0")
+            form = parse_qs(self.rfile.read(length).decode("utf-8", errors="replace")) if length > 0 else {}
+            service = (form.get("service") or [""])[0]
+            flag = (form.get("flag") or [""])[0]
+            value = (form.get("value") or [""])[0]
+            if service not in FLAG_SERVICES or not FLAG_NAME_RE.fullmatch(flag) or value not in ("true", "false"):
+                self.send_error(400, "Invalid flag parameters")
+                return
+            try:
+                subprocess.run(["/opt/homebrew/bin/python3", str(FLAGS_BIN), "set", service, flag, value], check=True, capture_output=True, timeout=120)
+            except (OSError, subprocess.SubprocessError):
+                self.send_error(503, "Could not update Cloud Run flag")
+                return
+            self.send_response(303)
+            self.send_header("Location", "/onetrick#feature-flags")
+            self.end_headers()
+            return
+        key, separator, role = req_path.removeprefix("/worktree/").rpartition("/open/")
+        if not self.path.startswith("/worktree/") or not separator or role not in WORKTREE_IDES:
+            self.send_error(404)
+            return
+        match = STATE_KEY.fullmatch(key)
+        if not match:
+            self.send_error(404)
+            return
+        harness, state_id = match.groups()
+        state = read_snapshot(STATE / "agent-harnesses" / harness / f"{state_id}.json")
+        checkout = checkout_paths(state).get(role)
+        if checkout is None or not checkout.is_absolute() or not (checkout / ".git").exists():
+            self.send_error(404, "Checkout is unavailable")
+            return
+        name, bundle_id = WORKTREE_IDES[role]
+        try:
+            subprocess.run(
+                ["/usr/bin/open", "-b", bundle_id, str(checkout)],
+                check=True, capture_output=True, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            self.send_error(503, f"Could not open {name}")
+            return
+        self.send_response(303)
+        self.send_header("Location", f"/worktree/{key}")
+        self.end_headers()
+
+    def do_GET(self):
+        if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+            self.send_error(403)
+            return
+        request = urlsplit(self.path)
+        path = request.path
+        if path == "/events":
+            if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin"):
+                self.send_error(403)
+                return
+            self.stream_updates()
+            return
+        content_type = "text/html; charset=utf-8"
+        if path == "/":
+            body = overview()
+        elif path[1:] in PROJECT_NAMES:
+            phase = parse_qs(request.query).get("phase", [None])[0]
+            body = dashboard(path[1:], phase if phase in {key for key, _, _ in PHASES} else None)
+        elif path == "/style.css":
+            body = (HERE / "style.css").read_text(encoding="utf-8")
+            content_type = "text/css; charset=utf-8"
+        elif path in ("/live.js", "/pipeline.js", "/vendor/cytoscape-3.35.1.min.js"):
+            body = (HERE / path[1:]).read_text(encoding="utf-8")
+            content_type = "text/javascript; charset=utf-8"
+        elif path.startswith("/worktree/"):
+            body = worktree_page(path.removeprefix("/worktree/"))
+        elif path.startswith("/audit/"):
+            date, _, name = path.removeprefix("/audit/").partition("/")
+            body = audit_page(date, name or "SUMMARY.md")
+        else:
+            body = None
+        if body is None:
+            self.send_error(404)
+            return
+        data = body.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Factory-Desk", "1")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def reopen_dashboard(port):
+    url = f"http://127.0.0.1:{port}/"
+    try:
+        with urlopen(url, timeout=2) as response:
+            if response.headers.get("X-Factory-Desk") != "1":
+                return False
+    except (URLError, TimeoutError):
+        return False
+    webbrowser.open(url)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--open", action="store_true", help="Open the dashboard in your browser.")
+    args = parser.parse_args()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", args.port), DashboardHandler)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE and args.open and reopen_dashboard(args.port):
+            return
+        parser.exit(1, f"Could not start Factory desk: {exc}\n")
+    with server:
+        url = f"http://127.0.0.1:{server.server_port}/"
+        print(f"Factory desk at {url}", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

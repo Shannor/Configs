@@ -1,0 +1,80 @@
+"use strict";
+
+const liveStatus = document.getElementById("live-status");
+const events = new EventSource("/events");
+const disclosureStates = new Map();
+let refreshPending = false;
+let refreshing = false;
+let retryTimer;
+
+function showStatus(text, connected) {
+  liveStatus.hidden = false;
+  liveStatus.textContent = text;
+  liveStatus.classList.toggle("connected", connected);
+}
+
+function focusKey(element) {
+  if (element.matches("summary")) return element.parentElement.dataset.disclosure;
+  if (element.matches("a")) return element.getAttribute("href");
+  if (element.matches("button")) return element.form?.getAttribute("action");
+  return null;
+}
+
+function updatePanels(nextPage) {
+  for (const panel of document.querySelectorAll("[data-live-panel]")) {
+    const replacement = nextPage.getElementById(panel.id);
+    if (!replacement) continue;
+
+    for (const details of panel.querySelectorAll("[data-disclosure]")) {
+      disclosureStates.set(details.dataset.disclosure, details.open);
+    }
+    for (const details of replacement.querySelectorAll("[data-disclosure]")) {
+      if (disclosureStates.has(details.dataset.disclosure)) {
+        details.open = disclosureStates.get(details.dataset.disclosure);
+      }
+    }
+    const graphLayer = replacement.querySelector("[data-pipeline-canvas]");
+    if (graphLayer) {
+      const comparable = panel.cloneNode(true);
+      comparable.querySelector("[data-pipeline-canvas]").replaceWith(graphLayer.cloneNode());
+      if (comparable.isEqualNode(replacement)) continue;
+    } else if (panel.isEqualNode(replacement)) {
+      continue;
+    }
+
+    const focused = document.activeElement;
+    const key = panel.contains(focused) ? focusKey(focused) : null;
+    panel.replaceWith(replacement);
+    if (key) {
+      const focusTarget = Array.from(replacement.querySelectorAll("summary, a, button"))
+        .find((element) => element.tagName === focused.tagName && focusKey(element) === key);
+      focusTarget?.focus({ preventScroll: true });
+    }
+  }
+}
+
+async function refreshPanels() {
+  refreshPending = true;
+  if (refreshing) return;
+  refreshing = true;
+  clearTimeout(retryTimer);
+  try {
+    while (refreshPending) {
+      refreshPending = false;
+      const response = await fetch(location.pathname + location.search, { cache: "no-store" });
+      if (!response.ok) throw new Error("Snapshot refresh failed");
+      const nextPage = new DOMParser().parseFromString(await response.text(), "text/html");
+      updatePanels(nextPage);
+      if (events.readyState === EventSource.OPEN) showStatus("Live", true);
+    }
+  } catch {
+    showStatus("Reconnecting", false);
+    retryTimer = setTimeout(refreshPanels, 3000);
+  } finally {
+    refreshing = false;
+  }
+}
+
+showStatus("Connecting", false);
+events.addEventListener("snapshots", refreshPanels);
+events.addEventListener("error", () => showStatus("Reconnecting", false));

@@ -70,6 +70,12 @@ class FactoryPickupTests(unittest.TestCase):
         self.assertIsNone(row)
         self.assertIn("max active", reason)
 
+        # Focus epics are excluded from the active cap count.
+        with_epic = dict(snapshot, focus_epics=[{"id": "OT-162"}], active=[{"id": "OT-162"}, {"id": "OT-199"}])
+        row, _ = fp.select_candidate(with_epic, {"attempts": {}}, self.config)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["id"], "OT-172")
+
         # Explicit ticket must pass readiness gate unless forced.
         row, reason = fp.select_candidate(snapshot, {"attempts": {}}, self.config, explicit_ticket="OT-18")
         self.assertIsNone(row)

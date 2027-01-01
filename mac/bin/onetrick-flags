@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Inspect and toggle OneTrick Cloud Run runtime feature flags."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+PROJECT = "gruntt-destiny"
+REGION = "us-central1"
+SERVICES = ("onetrick", "onetrickui")
+KNOWN_FLAGS: dict[str, tuple[str, ...]] = {
+    "onetrick": ("ENABLE_SIMILARITY_V2",),
+    "onetrickui": ("ENABLE_MERGED_BUILD_REVIEW", "ENABLE_SIMILARITY_V2", "ENABLE_LOADOUT_FILTERS"),
+}
+FLAG_RE = re.compile(r"^ENABLE_[A-Z0-9_]+$")
+CACHE_FILE = Path.home() / ".local" / "state" / "onetrick-flags" / "cache.json"
+
+
+def gcloud_bin() -> str:
+    return shutil.which("gcloud") or str(Path.home() / "google-cloud-sdk" / "bin" / "gcloud")
+
+
+def fetch_service_flags(service: str) -> dict[str, str]:
+    res = subprocess.run(
+        [
+            gcloud_bin(), "run", "services", "describe", service,
+            f"--project={PROJECT}",
+            f"--region={REGION}",
+            "--format=json(spec.template.spec.containers[0].env)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"gcloud describe {service} failed: {(res.stderr or res.stdout).strip()[:240]}")
+    payload = json.loads(res.stdout or "{}")
+    containers = ((((payload.get("spec") or {}).get("template") or {}).get("spec") or {}).get("containers") or [{}])
+    env_list = containers[0].get("env") or []
+    values: dict[str, str] = {}
+    for entry in env_list:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        if not FLAG_RE.fullmatch(name):
+            continue
+        if "value" in entry:
+            values[name] = str(entry["value"])
+        elif "valueFrom" in entry:
+            values[name] = "<secret>"
+    return values
+
+
+def collect_snapshot() -> dict[str, Any]:
+    services: dict[str, dict[str, str]] = {}
+    errors: list[str] = []
+    for svc in SERVICES:
+        try:
+            raw = fetch_service_flags(svc)
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+            errors.append(str(exc))
+            raw = {}
+        names = list(KNOWN_FLAGS.get(svc, ()))
+        for extra in sorted(raw):
+            if extra not in names:
+                names.append(extra)
+        services[svc] = {name: raw.get(name, "unset") for name in names}
+    return {
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "project": PROJECT,
+        "region": REGION,
+        "services": services,
+        "errors": errors,
+    }
+
+
+def save_cache(snapshot: dict[str, Any]) -> None:
+    CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(CACHE_FILE)
+
+
+def load_cache() -> dict[str, Any] | None:
+    try:
+        data = json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def set_flag(service: str, flag: str, value: str) -> dict[str, Any]:
+    if service not in SERVICES:
+        raise ValueError(f"Unknown service {service!r}; expected one of {', '.join(SERVICES)}")
+    if not FLAG_RE.fullmatch(flag):
+        raise ValueError(f"Invalid flag name {flag!r}; must match {FLAG_RE.pattern}")
+    if value not in ("true", "false"):
+        raise ValueError(f"Invalid value {value!r}; expected 'true' or 'false'")
+
+    res = subprocess.run(
+        [
+            gcloud_bin(), "run", "services", "update", service,
+            f"--project={PROJECT}",
+            f"--region={REGION}",
+            "--update-env-vars", f"{flag}={value}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"gcloud update {service} failed: {(res.stderr or res.stdout).strip()[:240]}")
+
+    snapshot = collect_snapshot()
+    save_cache(snapshot)
+    return snapshot
+
+
+def print_table(snapshot: dict[str, Any]) -> None:
+    print(f"Cloud Run flags ({snapshot.get('project')} · {snapshot.get('region')} · updated {snapshot.get('updated_at', '')})")
+    for svc, flags in (snapshot.get("services") or {}).items():
+        print(f"\n[{svc}]")
+        for name, val in flags.items():
+            print(f"  {name:<30} {val}")
+    for err in snapshot.get("errors") or []:
+        print(f"\nERROR: {err}", file=sys.stderr)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_list = sub.add_parser("list", help="Show current feature flags from Cloud Run")
+    p_list.add_argument("--json", action="store_true")
+    p_list.add_argument("--refresh", action="store_true", help="Always query Cloud Run instead of cache")
+
+    p_set = sub.add_parser("set", help="Set a feature flag on Cloud Run")
+    p_set.add_argument("service", choices=SERVICES)
+    p_set.add_argument("flag")
+    p_set.add_argument("value", choices=("true", "false"))
+    p_set.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "list"
+
+    try:
+        if cmd == "set":
+            snapshot = set_flag(args.service, args.flag, args.value)
+        else:
+            refresh = getattr(args, "refresh", False)
+            snapshot = None if refresh else load_cache()
+            if snapshot is None:
+                snapshot = collect_snapshot()
+                if not snapshot.get("errors"):
+                    save_cache(snapshot)
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(snapshot, indent=2))
+    else:
+        print_table(snapshot)
+    return 1 if snapshot.get("errors") else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
