@@ -100,6 +100,8 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
         if ticket:
             tickets_with_prs.add(ticket)
         stage, detail = review_stage(pr, reviews.get(key, {}), active, (handoffs or {}).get(key))
+        if pr.get("conflicting"):
+            detail = f"Merge conflict · {detail}" if detail else "Merge conflict"
         url = pr.get("url") or reviews.get(key, {}).get("url")
         label = key.split(":", 1)[-1]
         groups[stage].append((

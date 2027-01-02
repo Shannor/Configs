@@ -1037,11 +1037,105 @@ def handle_pr(
         run_cmd(["git", "-C", str(pr.repo.path), "worktree", "prune"], timeout=15)
 
 
+def pr_has_conflict(pr: PullRequest, wt_path: Path, gh_env: dict[str, str] | None = None) -> tuple[bool, list[str]]:
+    """Test-merge origin/<dest_branch> in wt_path and return (has_conflict, conflicted_files)."""
+    merge_res = run_cmd(
+        ["git", "merge", "--no-commit", "--no-ff", f"origin/{pr.dest_branch}"],
+        cwd=wt_path,
+        timeout=60,
+    )
+    if merge_res.returncode == 0:
+        run_cmd(["git", "merge", "--abort"], cwd=wt_path, timeout=30)
+        return False, []
+    files_res = run_cmd(["git", "diff", "--name-only", "--diff-filter=U"], cwd=wt_path, timeout=30)
+    files = [line.strip() for line in files_res.stdout.splitlines() if line.strip()]
+    return True, files
+
+
+def handle_conflict_pr(
+    pr: PullRequest,
+    config: dict[str, Any],
+    gh_env: dict[str, str] | None = None,
+) -> None:
+    ssh_env = build_git_ssh_env(config)
+    wt_path = WORKTREE_ROOT / f"{pr.repo.name}-{pr.pr_id}-conflict"
+    WORKTREE_ROOT.mkdir(parents=True, exist_ok=True)
+    if wt_path.exists():
+        run_cmd(["git", "-C", str(pr.repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+        shutil.rmtree(wt_path, ignore_errors=True)
+
+    run_cmd(["git", "-C", str(pr.repo.path), "fetch", "origin", pr.source_branch, pr.dest_branch], timeout=60, extra_env=ssh_env)
+    add_res = run_cmd(
+        ["git", "-C", str(pr.repo.path), "worktree", "add", "--detach", str(wt_path), f"origin/{pr.source_branch}"],
+        timeout=60,
+    )
+    if add_res.returncode != 0:
+        log(f"WARN: failed to create conflict worktree for {pr.state_key}: {add_res.stderr.strip()}")
+        return
+
+    try:
+        has_conflict, files = pr_has_conflict(pr, wt_path, gh_env=gh_env)
+        if not has_conflict:
+            return
+        log(f"Merge conflict on {pr.state_key}: {', '.join(files) or 'unknown files'}")
+        file_list = "\n".join(f"- `{f}`" for f in files) or "- (inspect `git status`)"
+        prompt = (
+            f"Resolve the merge conflict from merging `origin/{pr.dest_branch}` into PR #{pr.pr_id} "
+            f"({pr.title}) in `{pr.repo.name}`.\n\n"
+            f"Conflicted files:\n{file_list}\n\n"
+            "Rules:\n"
+            "- Only resolve trivial, unambiguous conflicts (e.g., additive changelog entries, separate fixture constants, imports, formatting) preserving both sides' intent.\n"
+            "- If any conflict is semantic or requires a human product/design decision, DO NOT guess — abort/leave untouched and mark `decision: \"human_review\"` in plain English following `human-handoffs`.\n"
+            "- Use `thread_id: \"merge-conflict\"` in your single JSON result entry.\n"
+            "- Do NOT commit or push; the runner handles verification, commit, and push.\n"
+            "- Return ONLY JSON matching the requested schema.\n"
+        )
+        agent_out = run_agent(config, wt_path, prompt)
+        results = [r for r in (agent_out.get("results") or []) if isinstance(r, dict)]
+        first = results[0] if results else {}
+        if first.get("decision") != "fixed":
+            reason = str(first.get("summary") or f"Merge conflict with `{pr.dest_branch}` needs human review ({', '.join(files)}).").strip()
+            pause_for_human(pr, reason, gh_env)
+            return
+        leftovers = run_cmd(["git", "diff", "--name-only", "--diff-filter=U"], cwd=wt_path, timeout=30).stdout.strip()
+        if leftovers:
+            pause_for_human(pr, f"Unresolved conflict markers remain in: {leftovers.replace(chr(10), ', ')}", gh_env)
+            return
+        ok, detail = run_repo_checks(wt_path, pr.repo.name)
+        if not ok:
+            pause_for_human(pr, f"Conflict resolved, but checks failed:\n\n```\n{clean_check_detail(detail)}\n```", gh_env)
+            return
+        run_cmd(["git", "add", "-A"], cwd=wt_path, timeout=30)
+        identity = bot_commit_identity_args(pr.repo.platform)
+        c_res = run_cmd(
+            ["git", *identity, "commit", "--no-edit"],
+            cwd=wt_path,
+            timeout=60,
+        )
+        if c_res.returncode != 0:
+            pause_for_human(pr, f"Conflict commit failed: {(c_res.stderr or c_res.stdout).strip()[:240]}", gh_env)
+            return
+        p_res = run_cmd(
+            ["git", "push", "origin", f"HEAD:refs/heads/{pr.source_branch}"],
+            cwd=wt_path,
+            timeout=60,
+            extra_env=ssh_env,
+        )
+        if p_res.returncode != 0:
+            pause_for_human(pr, f"Conflict push failed: {p_res.stderr.strip()[:240]}", gh_env)
+            return
+        log(f"Auto-resolved merge conflict on {pr.state_key} ({pr.source_branch})")
+    finally:
+        run_cmd(["git", "-C", str(pr.repo.path), "worktree", "remove", "--force", str(wt_path)], timeout=30)
+        shutil.rmtree(wt_path, ignore_errors=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="List eligible self-authored PRs with unresolved threads.")
     parser.add_argument("--dry-run", action="store_true", help="Preview eligible threads without running agent or pushing.")
     parser.add_argument("--seed", action="store_true", help="Mark current unresolved threads as handled without editing.")
+    parser.add_argument("--check-conflicts", action="store_true", help="Detect and auto-resolve merge conflicts on open PRs.")
     parser.add_argument("--repo", help="Target a specific repo name.")
     parser.add_argument("--pr", help="Target a specific PR ID.")
     parser.add_argument("--agent", choices=("codex", "agy"), help="Override agent runner.")
@@ -1071,6 +1165,28 @@ def main() -> int:
         repos = discover_repos(config)
         if args.repo:
             repos = [r for r in repos if r.name == args.repo]
+
+        if args.check_conflicts:
+            allowed = list(config.get("allowed_authors") or [])
+            for repo in repos:
+                gh_env = _github_app_env(repo) if repo.platform == "github" else None
+                for pr in list_open_prs(repo, gh_env=gh_env):
+                    if args.pr and pr.pr_id != str(args.pr):
+                        continue
+                    if config.get("skip_drafts", True) and pr.is_draft and not args.pr:
+                        continue
+                    if not args.allow_any_author and not is_allowed_author(pr.author, allowed):
+                        continue
+                    if pr_handoffs.is_held(pr.state_key, review_entries.get(pr.state_key)):
+                        continue
+                    try:
+                        with pr_handoffs.claim(pr.state_key) as claimed:
+                            if not claimed:
+                                continue
+                            handle_conflict_pr(pr, config, gh_env=gh_env)
+                    except Exception as exc:
+                        log(f"ERROR checking conflicts on {pr.state_key}: {exc}")
+            return 0
 
         max_rounds = int(config.get("max_fix_rounds_per_pr") or 2)
         allowed = list(config.get("allowed_authors") or [])

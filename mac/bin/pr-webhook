@@ -162,6 +162,14 @@ def cleanup_merged_branch(repo_name: str, branch: str, pr_id: str = "", media_re
                 cur_branch = line.split(" ", 1)[1].strip().removeprefix("refs/heads/")
     subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, env=env)
     subprocess.run(["git", "-C", str(repo), "fetch", "--prune", "origin"], capture_output=True, env=env)
+    if PR_AUTO_FIX_BIN.is_file():
+        import time
+        time.sleep(10)
+        print(f"[pr-webhook] checking open PR conflicts in {repo_name} after merge", flush=True)
+        subprocess.run(
+            [str(PR_AUTO_FIX_BIN), "--check-conflicts", "--repo", repo_name],
+            env=env, stdin=subprocess.DEVNULL, check=False,
+        )
 
 
 def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | None:
