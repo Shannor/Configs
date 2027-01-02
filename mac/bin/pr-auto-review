@@ -518,7 +518,32 @@ def github_change_requests(pr: dict[str, Any]) -> tuple[bool, str]:
     return outstanding, last_requested_at
 
 
-def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
+def fetch_bitbucket_pr_meta(repo: RepoInfo, config: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+    """Fetch draft and participants metadata omitted by `bb pr list -o json`."""
+    auth_header = bitbucket_auth_header(config or load_config())
+    parsed = parse_bitbucket_workspace_repo(repo.remote_url)
+    if not auth_header or not parsed:
+        return {}
+    workspace, repo_slug = parsed
+    url = (
+        f"https://api.bitbucket.org/2.0/repositories/{workspace}/{repo_slug}/pullrequests"
+        "?state=OPEN&pagelen=50&fields=values.id,values.draft,values.participants"
+    )
+    req = urllib.request.Request(url, headers={"Authorization": auth_header})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
+    except (urllib.error.URLError, json.JSONDecodeError, OSError) as exc:
+        log(f"WARN: Bitbucket draft metadata lookup failed for {repo.name}: {exc}")
+        return {}
+    return {
+        str(entry["id"]): entry
+        for entry in (payload.get("values") or [])
+        if isinstance(entry, dict) and entry.get("id") is not None
+    }
+
+
+def list_bitbucket_prs(repo: RepoInfo, config: dict[str, Any] | None = None) -> list[PullRequest]:
     res = run_cmd(["bb", "pr", "list", "-o", "json"], cwd=repo.path, timeout=30)
     if res.returncode != 0:
         log(f"WARN: bb pr list failed for {repo.name}: {res.stderr.strip()}")
@@ -529,16 +554,20 @@ def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
     raw = json.loads(raw_text)
     if not isinstance(raw, list):
         return []
+    meta_by_id = fetch_bitbucket_pr_meta(repo, config=config)
     prs: list[PullRequest] = []
     for item in raw:
+        pr_id = str(item["id"])
+        meta = meta_by_id.get(pr_id) or {}
         author_obj = item.get("author") or {}
         src = item.get("source") or {}
         dst = item.get("destination") or {}
         links = item.get("links") or {}
+        participants = meta.get("participants") if "participants" in meta else (item.get("participants") or [])
         prs.append(
             PullRequest(
                 repo=repo,
-                pr_id=str(item["id"]),
+                pr_id=pr_id,
                 title=item.get("title") or "",
                 body=item.get("description") or "",
                 author=author_obj.get("display_name") or author_obj.get("nickname") or "",
@@ -546,12 +575,12 @@ def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
                 source_branch=(src.get("branch") or {}).get("name") or "",
                 dest_branch=(dst.get("branch") or {}).get("name") or "",
                 head_sha=(src.get("commit") or {}).get("hash") or "",
-                is_draft=bool(item.get("draft")),
+                is_draft=bool(meta.get("draft", item.get("draft"))),
                 updated_at=item.get("updated_on") or "",
                 url=(links.get("html") or {}).get("href") or "",
                 changes_requested=any(
                     participant.get("state") == "changes_requested"
-                    for participant in (item.get("participants") or [])
+                    for participant in (participants or [])
                     if isinstance(participant, dict)
                 ),
             )
@@ -559,10 +588,10 @@ def list_bitbucket_prs(repo: RepoInfo) -> list[PullRequest]:
     return prs
 
 
-def list_open_prs(repo: RepoInfo, gh_env: dict[str, str] | None = None) -> list[PullRequest]:
+def list_open_prs(repo: RepoInfo, gh_env: dict[str, str] | None = None, config: dict[str, Any] | None = None) -> list[PullRequest]:
     if repo.platform == "github":
         return list_github_prs(repo, gh_env=gh_env)
-    return list_bitbucket_prs(repo)
+    return list_bitbucket_prs(repo, config=config)
 
 
 def get_current_user_login(
@@ -1453,7 +1482,7 @@ def build_review_prompt(
    - `Suggestion`: recommended improvements, maintainability, or non-blocking edge cases/performance ideas.
    - `Nit`: minor style, naming, or wording preferences. Do NOT report `Nit` items unless requested.
    Scope the overview to this pass. Use `Request changes` only for a concrete `Blocking` issue (describe it in the overview if there is no suitable new inline anchor) or when there are {SUGGESTION_BLOCK_THRESHOLD}+ `Suggestion` findings. Use `Approve with comments` when posting fewer than {SUGGESTION_BLOCK_THRESHOLD} `Suggestion` findings and no `Blocking` issues. Use `Approve` with an empty `inline_comments` array when there is no actionable feedback.
-8. Set `human_review_required` to true and return `Request changes` whenever you explicitly need a human answer, decision, or verification before either bot should continue, regardless of the finding's severity. State the exact question in the overview. Leave this false for optional suggestions or fixes automation can safely handle. A human answer supplied in this prompt authorizes continuing within that answer.
+8. Set `human_review_required` to true and return `Request changes` whenever you explicitly need a human answer, decision, or verification before either bot should continue, regardless of the finding's severity. Write the question in concise plain English following `human-handoffs`: start with importance (`Blocker`, `Important`, or `Low`) + user impact, ask 1 simple question with no jargon, give 2 short numbered options (recommended first), and tuck file paths/codes under `Details:` at the end. Leave this false for optional suggestions or fixes automation can safely handle. A human answer supplied in this prompt authorizes continuing within that answer.
 9. Return ONLY the structured JSON matching the schema. Do not post comments or modify files.{final_pass_note}
 """
 
@@ -2431,7 +2460,7 @@ def collect_all_prs(config: dict[str, Any], gh_env: dict[str, str] | None = None
             except RuntimeError as exc:
                 log(f"WARN: GitHub auth failed for {repo.name}: {exc}")
                 continue
-        prs.extend(list_open_prs(repo, gh_env=repo_gh_env))
+        prs.extend(list_open_prs(repo, gh_env=repo_gh_env, config=config))
     return prs
 
 
@@ -2729,7 +2758,7 @@ def main() -> int:
             prs = (
                 list_github_prs(repo, pr_id=args.pr, gh_env=gh_env)
                 if repo.platform == "github"
-                else list_open_prs(repo, gh_env=gh_env)
+                else list_open_prs(repo, gh_env=gh_env, config=config)
             )
             candidates.extend(p for p in prs if p.pr_id == args.pr)
         if len(candidates) != 1:
@@ -2753,7 +2782,7 @@ def main() -> int:
         for repo in project_repos(config):
             if repo.name != args.repo:
                 continue
-            candidates.extend(p for p in list_open_prs(repo) if p.pr_id == args.pr)
+            candidates.extend(p for p in list_open_prs(repo, config=config) if p.pr_id == args.pr)
         if len(candidates) != 1:
             log(f"ERROR: expected one open PR #{args.pr} in {args.repo}, found {len(candidates)}.")
             return 1
