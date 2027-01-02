@@ -24,7 +24,7 @@ PROJECT_REPOS = {
     "gruntt": ("landing-page", "cloudflare-gateway", "canonical-logger"),
     "onetrick": ("oneTrick", "oneTrickUI"),
     "sattchel": ("sattchel",),
-    "13tenants": (),
+    "13tenants": ("landing-site",),
 }
 
 
