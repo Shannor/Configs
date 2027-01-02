@@ -25,7 +25,6 @@ import pr_handoffs
 from factory_status import active_cap_items, blocked_work, focus_epic_ids
 from factory_pipeline import (
     PHASES,
-    PROJECT_REPOS,
     PROJECT_TICKET_PREFIXES,
     PROJECT_YOUTRACK_PREFIXES,
     STAGES,
@@ -295,30 +294,35 @@ def working_now_panel(project=None):
         if project is None
         else PROJECT_TICKET_PREFIXES.get(project, ())
     )
-    if pickup_prefixes and is_lock_held(pickup_dir / "run.lock"):
+    pickup_locks = [pickup_dir / "run.lock", *sorted(pickup_dir.glob("run.*.lock"))]
+    pickup_locked = any(is_lock_held(p) for p in pickup_locks)
+    if pickup_prefixes and pickup_locked:
         attempts = read_snapshot(pickup_dir / "state.json").get("attempts") or {}
-        in_prog = [
-            (attempt.get("started_at") or "", ticket, attempt)
-            for ticket, attempt in attempts.items()
-            if isinstance(attempt, dict)
-            and attempt.get("status") == "in_progress"
-            and ticket.upper().startswith(pickup_prefixes)
-        ]
+        in_prog = sorted(
+            [
+                (attempt.get("started_at") or "", ticket, attempt)
+                for ticket, attempt in attempts.items()
+                if isinstance(attempt, dict)
+                and attempt.get("status") == "in_progress"
+                and ticket.upper().startswith(pickup_prefixes)
+            ],
+            reverse=True,
+        )
         if in_prog:
-            _, ticket, attempt = max(in_prog)
-            agent_label = attempt.get("agent")
-            detail = f"{agent_label} · coding" if agent_label else "coding"
-            try:
-                started_ts = dt.datetime.fromisoformat(attempt["started_at"]).timestamp()
-                detail = f"{detail} · {fmt_elapsed(started_ts)}"
-            except (KeyError, TypeError, ValueError):
-                pass
-            ticket_url = (
-                f"https://stayintheloop.atlassian.net/browse/{ticket}"
-                if ticket.upper().startswith("EX-")
-                else f"https://gruntt.youtrack.cloud/issue/{ticket}"
-            )
-            entries.append(("Coding", ticket_url, ticket, attempt.get("branch") or attempt.get("summary") or "", detail))
+            for _, ticket, attempt in in_prog:
+                agent_label = attempt.get("agent")
+                detail = f"{agent_label} · coding" if agent_label else "coding"
+                try:
+                    started_ts = dt.datetime.fromisoformat(attempt["started_at"]).timestamp()
+                    detail = f"{detail} · {fmt_elapsed(started_ts)}"
+                except (KeyError, TypeError, ValueError):
+                    pass
+                ticket_url = (
+                    f"https://stayintheloop.atlassian.net/browse/{ticket}"
+                    if ticket.upper().startswith("EX-")
+                    else f"https://gruntt.youtrack.cloud/issue/{ticket}"
+                )
+                entries.append(("Coding", ticket_url, ticket, attempt.get("branch") or attempt.get("summary") or "", detail))
         elif project is None:
             entries.append(("Coding", None, "factory-pickup", "Preparing next ticket", "running"))
 
@@ -620,9 +624,10 @@ def load_activity(project, snapshot, trees):
     else:
         pickup = None
     pickup_policy = load_pickup_policy() if project in PROJECT_YOUTRACK_PREFIXES else None
+    pickup_locks = [pickup_dir / "run.lock", *sorted(pickup_dir.glob("run.*.lock"))]
     groups = pipeline_rows(
         snapshot, trees, queue, reviews, active, now,
-        pickup=pickup, pickup_locked=bool(pickup) and is_lock_held(pickup_dir / "run.lock"),
+        pickup=pickup, pickup_locked=bool(pickup) and any(is_lock_held(p) for p in pickup_locks),
         cached_at=fetched, handoffs=handoffs, pickup_policy=pickup_policy,
         active_fix=active_fix,
     )
@@ -661,16 +666,19 @@ def review_priority(groups):
         )
 
     sections = []
-    if handoffs:
-        sections.append(f'<section class="priority-group"><h3>Human handoffs</h3><ul class="attention-list">{rows(handoffs)}</ul></section>')
-    if approvals:
+    for label, items, disclosure in (
+        ("Human decisions", handoffs, "more-handoffs"),
+        ("Ready to merge", approvals, "more-pr-approvals"),
+    ):
+        if not items:
+            continue
         more = ""
-        if len(approvals) > 3:
+        if len(items) > 3:
             more = (
-                f'<details class="more" data-disclosure="more-pr-approvals"><summary>Show {len(approvals) - 3} more approved PRs</summary>'
-                f'<ul class="attention-list">{rows(approvals[3:])}</ul></details>'
+                f'<details class="more" data-disclosure="{disclosure}"><summary>Show {len(items) - 3} more</summary>'
+                f'<ul class="attention-list">{rows(items[3:])}</ul></details>'
             )
-        sections.append(f'<section class="priority-group"><h3>Ready to merge</h3><ul class="attention-list">{rows(approvals[:3])}</ul>{more}</section>')
+        sections.append(f'<section class="priority-group"><h3>{label}</h3><ul class="attention-list">{rows(items[:3])}</ul>{more}</section>')
     content = "".join(sections) or '<p class="empty">No handoffs or approved PRs in the current snapshots.</p>'
     return f'''<section class="panel priority-panel" id="your-review" data-live-panel>
         <div class="panel-head"><h2>Needs you</h2><span class="count">{len(handoffs) + len(approvals)}</span></div>
@@ -685,7 +693,7 @@ def pipeline_url(project, phase=None):
 def pipeline_intro(project, phase):
     scopes = [(None, "All projects"), *PROJECT_NAMES.items()]
     links = "".join(
-        f'<a href="{pipeline_url(key, phase)}"'+ (' aria-current="page"' if key == project else "") + f'>{label}</a>'
+        f'<a href="{pipeline_url(key, phase)}"' + (' aria-current="page"' if key == project else "") + f'>{label}</a>'
         for key, label in scopes
     )
     return f'''<section class="intro pipeline-intro"><div><h1>Factory pipeline</h1>
@@ -779,21 +787,48 @@ def audit_history():
         <h2>Nightly audits</h2><p>{summary}</p></div></div>{reports}</aside>'''
 
 
-def overview():
-    projects = "".join(
-        f'<li><a href="/{key}"><strong>{name}</strong><span aria-hidden="true">→</span></a>'
-        f'<p class="subtle">{h(", ".join(PROJECT_REPOS[key]))}</p></li>'
-        for key, name in PROJECT_NAMES.items()
-    )
-    snapshot = read_snapshot(STATE / "factory-triage" / "latest.json")
-    groups, _ = load_activity(None, snapshot, [])
-    return page("Overview", f'''
-<section class="intro"><div><h1>Factory desk</h1><p>Project activity and local audit reports.</p></div></section>
-{working_now_panel()}
-{up_next_panel()}
-{review_priority(groups, snapshot)}
-<div class="layout"><section class="panel" id="activity"><div class="panel-head"><h2>Projects</h2></div>
-<ul class="project-list">{projects}</ul></section>{audit_history()}</div>''', live=True)
+def factory_health(cached_at):
+    pickup_dir = STATE / "factory-pickup"
+    if is_lock_held(pickup_dir / "run.lock"):
+        pickup = "Running"
+    elif (pickup_dir / "state.json").is_file():
+        pickup = "No active run"
+    else:
+        pickup = "No runner state"
+    audit = read_snapshot(STATE / "nightly-audit" / "latest.json")
+    reports = audit.get("report_count", 0)
+    errors = audit.get("error_count", 0)
+    audit_result = f'{reports} reports · {errors} errors' if audit else "No snapshot"
+    return f'''<dl class="factory-health" id="factory-health" data-live-panel aria-label="Factory health">
+        <div><dt>Pickup runner</dt><dd>{pickup}</dd></div>
+        <div><dt>PR snapshot</dt><dd>{h(cached_at)}</dd></div>
+        <div><dt>Nightly audit</dt><dd>{h(audit_result)}</dd></div></dl>'''
+
+
+def pipeline_workspace(project, phase, snapshot, trees):
+    groups, cached_at = load_activity(project, snapshot, trees)
+    groups["Needs human review"] = human_handoff_rows(groups, snapshot)
+    selected_phase = phase or "agent"
+    return f'''{pipeline_intro(project, phase)}
+        {pipeline_strip(project, groups, selected_phase)}
+        <div class="layout pipeline-workspace">
+          {activity_panel(groups, selected_phase, urls=ticket_urls(snapshot))}{review_priority(groups)}
+        </div>
+        {factory_health(cached_at)}
+        {pipeline_map(project, groups, selected_phase)}'''
+
+
+def overview(phase=None):
+    triage = STATE / "factory-triage"
+    snapshots = [read_snapshot(triage / name) for name in ("latest.json", "eventx.json")]
+    snapshot = {
+        section: [item for source in snapshots for item in (source.get(section) or [])]
+        for section in ("focus_epics", "active", "ready", "blocked", "human_review", "needs_detail")
+    }
+    return page("Factory pipeline", f'''
+{pipeline_workspace(None, phase, snapshot, worktrees())}
+<div class="layout factory-support"><div>{working_now_panel()}{up_next_panel()}</div>{audit_history()}</div>''',
+                live=True, pipeline=True)
 
 
 def dashboard(project, phase=None):
@@ -858,16 +893,11 @@ def dashboard(project, phase=None):
     {worktree_list}</section>''' if project in HARNESS_PROJECT.values() else ""
     flag_section = flags_panel() if project == "onetrick" else ""
     side = f'<div class="primary">{active_section}{attention_section}{flag_section}{worktree_section}</div>' if active_section or attention_section or flag_section or worktree_section else ""
-    groups, cached_at = load_activity(project, snapshot, trees)
-    chart, activity = activity_panel(project, groups, cached_at, phase, urls=ticket_urls(snapshot))
     return page(name, f'''
-<section class="intro"><div><h1>{name}</h1><p>{h(", ".join(PROJECT_REPOS[project]))}</p></div>
-<a class="refresh" href="/{project}">Refresh snapshots <span aria-hidden="true">↻</span></a></section>
-{working_now_panel(project)}
-{up_next_panel(project)}
-{review_priority(groups, snapshot)}
-{chart}
-<div class="{'layout' if side else 'primary'}">{activity}{side}</div>''', project, live=True)
+{pipeline_workspace(project, phase, snapshot, trees)}
+<div class="{'layout' if side else 'primary'} factory-support">
+  <div>{working_now_panel(project)}{up_next_panel(project)}</div>{side}
+</div>''', project, live=True, pipeline=True)
 
 
 def worktree_page(key):
@@ -1197,13 +1227,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.stream_updates()
             return
         content_type = "text/html; charset=utf-8"
-        if path == "/":
-            body = overview()
+        if path == "/" or path[1:] in PROJECT_NAMES:
+            phase = parse_qs(request.query).get("phase", [None])[0]
+            phase = phase if phase in PIPELINE_DETAIL else None
+            body = overview(phase) if path == "/" else dashboard(path[1:], phase)
         elif path == "/jobs":
             body = jobs_page()
-        elif path[1:] in PROJECT_NAMES:
-            phase = parse_qs(request.query).get("phase", [None])[0]
-            body = dashboard(path[1:], phase if phase in {key for key, _, _ in PHASES} else None)
         elif path == "/style.css":
             body = (HERE / "style.css").read_text(encoding="utf-8")
             content_type = "text/css; charset=utf-8"

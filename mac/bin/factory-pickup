@@ -552,47 +552,92 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _project_lock_path(project: str) -> Path:
+    return STATE_DIR / f"run.{project.strip().lower()}.lock"
+
+
+def _is_lock_held(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        with path.open("r", encoding="utf-8") as fp:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+    except OSError:
+        return False
+
+
+def _update_state(mutator: Any) -> Any:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    slock = STATE_DIR / "state.lock"
+    with slock.open("w", encoding="utf-8") as fp:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        try:
+            state = load_state()
+            result = mutator(state)
+            save_state(state)
+            return result
+        finally:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     config = load_config()
     STATE_DIR.mkdir(parents=True, exist_ok=True)
 
-    lock_fp = LOCK_FILE.open("w", encoding="utf-8")
+    if args.refresh_triage and Path(config["triage_bin"]).exists():
+        run_cmd([config["triage_bin"], "--snapshot-only", "--trigger", "hook"], timeout=120)
+
+    snapshot = load_triage_snapshot()
+    if not snapshot:
+        msg = f"No triage snapshot found at {TRIAGE_LATEST_FILE}; run factory-triage first."
+        if args.json:
+            print(json.dumps({"action": "skip", "reason": msg}))
+        else:
+            log(msg)
+        return 0
+
+    open_prs = load_open_prs()
+    # Skip any project that already has an active per-project pickup lock.
+    filtered_ready = [
+        r for r in (snapshot.get("ready") or [])
+        if isinstance(r, dict) and r.get("id") and (args.ticket or not _is_lock_held(_project_lock_path(ticket_project(str(r["id"])))))
+    ]
+    selection_snapshot = dict(snapshot, ready=filtered_ready)
+
+    state = load_state()
+    row, reason = select_candidate(
+        selection_snapshot, state, config,
+        explicit_ticket=args.ticket,
+        force=args.force,
+        open_prs=open_prs,
+    )
+    if not row:
+        if args.json:
+            print(json.dumps({"action": "skip", "reason": reason}))
+        else:
+            log(f"No pickup: {reason}")
+        return 0
+
+    tid = str(row["id"])
+    proj = ticket_project(tid)
+    lock_path = _project_lock_path(proj)
+    lock_fp = lock_path.open("w", encoding="utf-8")
     try:
         try:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if not args.json:
-                log("Another factory-pickup run is already in progress; skipping.")
+                log(f"Another factory-pickup run for {proj} is already in progress; skipping {tid}.")
             return 0
 
-        if args.refresh_triage and Path(config["triage_bin"]).exists():
-            run_cmd([config["triage_bin"], "--snapshot-only", "--trigger", "hook"], timeout=120)
-
-        snapshot = load_triage_snapshot()
-        if not snapshot:
-            msg = f"No triage snapshot found at {TRIAGE_LATEST_FILE}; run factory-triage first."
-            if args.json:
-                print(json.dumps({"action": "skip", "reason": msg}))
-            else:
-                log(msg)
-            return 0
-
-        state = load_state()
-        row, reason = select_candidate(
-            snapshot, state, config,
-            explicit_ticket=args.ticket,
-            force=args.force,
-            open_prs=load_open_prs(),
-        )
-        if not row:
-            if args.json:
-                print(json.dumps({"action": "skip", "reason": reason}))
-            else:
-                log(f"No pickup: {reason}")
-            return 0
-
-        tid = str(row["id"])
         repo_path = resolve_repo_path(row, config)
         if repo_path is None:
             msg = f"Repo path not found for {tid} (subsystem={row.get('subsystem')})"
@@ -621,16 +666,19 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"[dry-run] Would pick up {tid} ({row.get('subsystem')}) -> {repo_path} on branch {branch}: {row.get('summary')}")
             return 0
 
-        agent = pick_next_agent(config, state)
+        def _mark_start(st: dict[str, Any]) -> str:
+            chosen = pick_next_agent(config, st)
+            st["attempts"][tid] = {
+                "status": "in_progress",
+                "agent": chosen,
+                "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "branch": branch,
+                "repo": str(repo_path),
+            }
+            return chosen
+
+        agent = _update_state(_mark_start)
         log(f"Picking up {tid} ({row.get('subsystem')}) with {agent} in {repo_path} on branch {branch}")
-        state["attempts"][tid] = {
-            "status": "in_progress",
-            "agent": agent,
-            "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "branch": branch,
-            "repo": str(repo_path),
-        }
-        save_state(state)
         set_ticket_stage(config, tid, "In Progress")
         refresh_snapshot_for_ticket(config, tid)
 
@@ -648,13 +696,15 @@ def main(argv: list[str] | None = None) -> int:
             pr_url = ""
             summary = str(exc)
 
-        state["attempts"][tid].update({
-            "status": status,
-            "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "pr_url": pr_url,
-            "summary": summary,
-        })
-        save_state(state)
+        def _mark_done(st: dict[str, Any]) -> None:
+            st["attempts"].setdefault(tid, {}).update({
+                "status": status,
+                "finished_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "pr_url": pr_url,
+                "summary": summary,
+            })
+
+        _update_state(_mark_done)
 
         if status == "opened_pr" and pr_url:
             set_ticket_stage(config, tid, "In Review")
