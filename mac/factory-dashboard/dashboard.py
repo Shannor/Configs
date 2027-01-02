@@ -704,6 +704,39 @@ def fmt_schedule(plist):
     return " · ".join(parts) or "Manual"
 
 
+def fmt_next_run(plist, pid, log_path):
+    if pid:
+        return "running now" if not plist.get("KeepAlive") else "always on"
+    now = dt.datetime.now().astimezone()
+    interval = plist.get("StartInterval")
+    if isinstance(interval, int) and interval > 0 and log_path:
+        path = Path(log_path)
+        if path.is_file():
+            try:
+                remaining = int(round((path.stat().st_mtime + interval) - time.time()))
+                if remaining <= 0:
+                    return "due now"
+                return f"next in {fmt_elapsed(time.time() - remaining)}"
+            except OSError:
+                pass
+    cal = plist.get("StartCalendarInterval")
+    cal_items = cal if isinstance(cal, list) else ([cal] if isinstance(cal, dict) else [])
+    upcoming = []
+    for entry in cal_items:
+        if not isinstance(entry, dict) or not isinstance(entry.get("Hour"), int):
+            continue
+        target = now.replace(hour=entry["Hour"], minute=int(entry.get("Minute", 0)), second=0, microsecond=0)
+        if target <= now:
+            target += dt.timedelta(days=1)
+        upcoming.append(target)
+    if upcoming:
+        delta = max(0, int((min(upcoming) - now).total_seconds()))
+        hours, rem = divmod(delta, 3600)
+        mins = rem // 60
+        return f"next in {hours}h {mins:02d}m" if hours else f"next in {mins}m"
+    return ""
+
+
 def last_log_summary(path_str):
     if not path_str:
         return "", ""
@@ -762,12 +795,15 @@ def jobs_page():
         prog_args = " ".join(str(a) for a in (data.get("ProgramArguments") or []))
         log_path = str(data.get("StandardOutPath") or data.get("StandardErrorPath") or "")
         log_updated, log_tail = last_log_summary(log_path)
+        next_run = fmt_next_run(data, pid, log_path) if label in loaded else ""
         meta = [f'<span class="ticket">{h(short_name)}</span>', status_pill]
         if symlink_pill:
             meta.append(symlink_pill)
         if exit_note:
             meta.append(f'<span class="subtle">{h(exit_note)}</span>')
         meta.append(f'<span class="subtle">{h(schedule)}</span>')
+        if next_run:
+            meta.append(f'<span class="mono">{h(next_run)}</span>')
         detail_lines = []
         if prog_args:
             detail_lines.append(f'<p class="subtle path">{h(prog_args)}</p>')
