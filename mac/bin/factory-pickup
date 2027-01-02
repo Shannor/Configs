@@ -169,6 +169,10 @@ def slugify_branch(ticket_id: str, summary: str) -> str:
     return f"{prefix}/{ticket_id.lower()}-{slug}"
 
 
+def ticket_project(ticket_id: str) -> str:
+    return str(ticket_id or "").partition("-")[0].upper()
+
+
 def select_candidate(
     snapshot: dict[str, Any],
     state: dict[str, Any],
@@ -178,7 +182,11 @@ def select_candidate(
     force: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     ready_rows = [r for r in (snapshot.get("ready") or []) if isinstance(r, dict) and r.get("id")]
-    active_count = len(active_cap_items(snapshot))
+    active_by_project: dict[str, int] = {}
+    for active_row in active_cap_items(snapshot):
+        proj = ticket_project(str(active_row.get("id") or ""))
+        if proj:
+            active_by_project[proj] = active_by_project.get(proj, 0) + 1
     max_active = int(config.get("max_active_tickets") or 2)
     allowed_subsystems = set(config.get("allow_subsystems") or ["Backend", "UI"])
     attempts = state.get("attempts") or {}
@@ -195,10 +203,8 @@ def select_candidate(
                 return row, "selected explicit ticket"
         return None, f"{explicit_ticket} is not in factory-triage ready list (must pass 3-rotation readiness gate)"
 
-    if active_count >= max_active:
-        return None, f"at max active tickets ({active_count}/{max_active})"
-
-    candidates: list[dict[str, Any]] = []
+    eligible: list[dict[str, Any]] = []
+    capped_projects: set[str] = set()
     for row in ready_rows:
         tid = str(row["id"])
         tags = set(row.get("tags") or [])
@@ -212,10 +218,22 @@ def select_candidate(
             continue
         if not force and tid in attempts:
             continue
+        eligible.append(row)
+
+    if not eligible:
+        return None, "no eligible readiness-gated tickets in Ready"
+
+    candidates: list[dict[str, Any]] = []
+    for row in eligible:
+        proj = ticket_project(str(row["id"]))
+        if active_by_project.get(proj, 0) >= max_active:
+            capped_projects.add(f"{proj} ({active_by_project.get(proj, 0)}/{max_active})")
+            continue
         candidates.append(row)
 
     if not candidates:
-        return None, "no eligible readiness-gated tickets in Ready"
+        summary = ", ".join(sorted(capped_projects))
+        return None, f"at max active tickets per project: {summary}"
 
     candidates.sort(key=ticket_sort_key)
     return candidates[0], f"selected top candidate from {len(candidates)} eligible"

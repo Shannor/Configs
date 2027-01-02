@@ -96,7 +96,11 @@ def pickup_hold_reasons(item, snapshot, pickup_policy, pickup=None):
     reasons = []
     if not pickup_policy:
         return reasons
-    active = active_cap_items(snapshot)
+    item_project = str(item.get("id") or "").partition("-")[0].upper()
+    active = [
+        row for row in active_cap_items(snapshot)
+        if not item_project or str(row.get("id") or "").partition("-")[0].upper() == item_project
+    ]
     max_active = int(pickup_policy.get("max_active_tickets") or 2)
     if len(active) >= max_active:
         ids = ", ".join(row["id"] for row in active)
@@ -200,6 +204,23 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
             pr_url or fallback_url, None, "Open PR" if pr_url else None,
         ))
 
+    reviewed_at_by_ticket: dict[str, dt.datetime] = {}
+    for review in reviews.values():
+        if not isinstance(review, dict):
+            continue
+        reviewed_raw = review.get("reviewed_at")
+        if not reviewed_raw:
+            continue
+        try:
+            reviewed_dt = dt.datetime.fromisoformat(str(reviewed_raw).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            continue
+        for match in TICKET.findall(str(review.get("title") or "")):
+            tid = match.upper()
+            prev = reviewed_at_by_ticket.get(tid)
+            if prev is None or reviewed_dt > prev:
+                reviewed_at_by_ticket[tid] = reviewed_dt
+
     for updated, key, state in trees:
         ticket = state.get("ticket_id")
         if not ticket or ticket in observed or not state.get("stages", {}).get("preflight"):
@@ -209,6 +230,9 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
             if not dt.timedelta(0) <= now - recorded <= dt.timedelta(days=2):
                 continue
         except (TypeError, ValueError):
+            continue
+        reviewed_dt = reviewed_at_by_ticket.get(ticket.upper())
+        if reviewed_dt is not None and reviewed_dt >= recorded:
             continue
         observed.add(ticket)
         branch = state.get("branch") or " / ".join(dict.fromkeys((state.get("branches") or {}).values()))

@@ -87,6 +87,38 @@ class FactoryPickupTests(unittest.TestCase):
         self.assertIsNone(row)
         self.assertIn("not in factory-triage ready list", reason)
 
+    def test_select_candidate_caps_active_tickets_per_project(self) -> None:
+        cfg = json.loads(json.dumps(self.config))
+        cfg["allow_subsystems"] = ["Backend", "UI", "Landing"]
+        snapshot = {
+            "active": [{"id": "OT-10"}, {"id": "OT-11"}],
+            "ready": [
+                {
+                    "id": "OT-12",
+                    "subsystem": "UI",
+                    "priority": "Critical",
+                    "tags": ["handoff:agent-ready"],
+                    "readiness": {"ready": True},
+                },
+                {
+                    "id": "13T-1",
+                    "subsystem": "Landing",
+                    "priority": "Normal",
+                    "tags": ["handoff:agent-ready"],
+                    "readiness": {"ready": True},
+                },
+            ],
+        }
+        row, _ = fp.select_candidate(snapshot, {"attempts": {}}, cfg)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["id"], "13T-1")
+
+        both_capped = dict(snapshot, active=[{"id": "OT-10"}, {"id": "OT-11"}, {"id": "13T-2"}, {"id": "13T-3"}])
+        row, reason = fp.select_candidate(both_capped, {"attempts": {}}, cfg)
+        self.assertIsNone(row)
+        self.assertIn("13T (2/2)", reason)
+        self.assertIn("OT (2/2)", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

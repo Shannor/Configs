@@ -699,7 +699,7 @@ def dashboard(project, phase=None):
             '<ul class="clean-list">' + "".join(tree_rows[3:]) + "</ul></details>"
         )
     active_items = active_rows(snapshot, pickup)
-    counted_active = len(active_cap_items(raw_snapshot))
+    counted_active = len(active_cap_items(snapshot))
     max_active = (pickup_policy or {}).get("max_active_tickets", DEFAULT_PICKUP_POLICY["max_active_tickets"])
     active_list = '<ul class="attention-list">' + "".join(active_items) + "</ul>" if active_items else '<p class="empty">No active tickets in the latest triage snapshot.</p>'
     active_section = f'''<section class="panel" id="active-work" data-live-panel><div class="panel-head"><div><h2>Active work</h2>
