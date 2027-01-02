@@ -43,12 +43,12 @@ def ticket_for_pr(pr):
 def review_stage(pr, review, active, handoff=None):
     head = pr.get("head_sha")
     reason = pr.get("reason") or ""
+    if pr.get("is_draft") or reason == "draft":
+        return "Draft PR", ""
     if handoff and handoff.get("status") == "held":
         return "Needs human review", handoff.get("reason") or "Automation paused for your answer"
     if active and active["key"] == pr["key"] and (not head or head.startswith(active["sha"])):
         return "Reviewing now", active["focus"]
-    if pr.get("is_draft") or reason == "draft":
-        return "Draft PR", ""
     if not handoff and review.get("human_review_required"):
         return "Needs human review", "Blocking human review"
     review_head = review.get("head_sha") or pr.get("reviewed_head_sha")
