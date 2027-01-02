@@ -410,7 +410,11 @@ def create_worktree(repo_path: Path, branch: str, config: dict[str, Any]) -> Pat
     wt_bin = config["wt_bin"]
     res = run_cmd([wt_bin, "switch", "--create", branch, "--base=^"], cwd=repo_path, timeout=60)
     if res.returncode != 0:
-        raise RuntimeError(f"wt switch failed: {res.stderr.strip() or res.stdout.strip()}")
+        err = res.stderr.strip() or res.stdout.strip()
+        if "already exists" in err.lower():
+            res = run_cmd([wt_bin, "switch", branch], cwd=repo_path, timeout=60)
+        if res.returncode != 0:
+            raise RuntimeError(f"wt switch failed: {res.stderr.strip() or res.stdout.strip()}")
     sanitized = branch.replace("/", "-")
     candidate = repo_path.parent / f"{repo_path.name}.{sanitized}"
     if candidate.is_dir():
