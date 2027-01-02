@@ -86,7 +86,7 @@ def pickup_hold_reasons(item, snapshot, pickup_policy, pickup=None):
     if allowed and subsystem and subsystem not in allowed:
         reasons.append(f"Subsystem {subsystem} not auto-picked (allowed: {', '.join(allowed)})")
     attempt = (pickup or {}).get(item.get("id"))
-    if isinstance(attempt, dict) and attempt.get("status"):
+    if isinstance(attempt, dict) and attempt.get("status") and attempt.get("status") != "in_progress":
         reasons.append(f"Already attempted ({attempt['status']})")
     return reasons
 
