@@ -38,7 +38,6 @@ PROJECT_NAMES = {
     "eventx": "EventX",
     "gruntt": "Gruntt",
     "onetrick": "OneTrick",
-    "sattchel": "Sattchel",
     "13tenants": "13 Tenants",
 }
 HARNESS_PROJECT = {"onetrick": "onetrick", "eventx-ui": "eventx"}

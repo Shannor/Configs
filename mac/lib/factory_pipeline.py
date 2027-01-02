@@ -21,9 +21,8 @@ PHASES = (
 STAGES = tuple(stage for _, _, stages in PHASES for stage in stages)
 PROJECT_REPOS = {
     "eventx": ("backend", "webapp", "mobile", "landing", "release-notes"),
-    "gruntt": ("landing-page", "cloudflare-gateway", "canonical-logger"),
+    "gruntt": ("landing-page", "cloudflare-gateway", "canonical-logger", "sattchel"),
     "onetrick": ("oneTrick", "oneTrickUI"),
-    "sattchel": ("sattchel",),
     "13tenants": ("landing-site",),
 }
 
