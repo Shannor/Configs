@@ -181,6 +181,14 @@ class FactoryPickupTests(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row["id"], "EX-850")
 
+        # Local skip_tickets blacklist skips tickets without mutating Jira.
+        skipped_cfg = dict(self.config, skip_tickets=["EX-850"])
+        row, reason = fp.select_candidate(snapshot, {"attempts": {}}, skipped_cfg, open_prs=partner_prs)
+        self.assertIsNone(row)
+        row, reason = fp.select_candidate(snapshot, {"attempts": {}}, skipped_cfg, explicit_ticket="EX-850", open_prs=partner_prs)
+        self.assertIsNone(row)
+        self.assertIn("skip_tickets", reason)
+
 
 if __name__ == "__main__":
     unittest.main()

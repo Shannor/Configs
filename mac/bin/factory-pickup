@@ -30,6 +30,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wt_bin": "/opt/homebrew/bin/wt",
     "triage_bin": str(Path.home() / ".local" / "bin" / "factory-triage"),
     "max_active_tickets": 2,
+    "skip_tickets": [],
     "allow_subsystems": ["Backend", "UI"],
     "repo_map": {
         "Backend": str(Path.home() / "Documents" / "projects" / "oneTrick"),
@@ -282,6 +283,7 @@ def select_candidate(
 
     active_by_project = {proj: len(ids) for proj, ids in active_ids_by_project.items()}
     max_active = int(config.get("max_active_tickets") or 2)
+    skip_tickets = {str(t).strip().upper() for t in (config.get("skip_tickets") or []) if str(t).strip()}
     allowed_subsystems = set(config.get("allow_subsystems") or ["Backend", "UI"])
 
     if explicit_ticket:
@@ -291,6 +293,8 @@ def select_candidate(
                 tags = set(row.get("tags") or [])
                 if not force and ((readiness and not readiness.get("ready", False)) or "needs-more-detail" in tags):
                     return None, f"{row['id']} failed readiness gate (tagged needs-more-detail); pass --force to override"
+                if not force and row["id"].upper() in skip_tickets:
+                    return None, f"{row['id']} is in local skip_tickets blacklist; pass --force to override"
                 if not force and row["id"] in attempts:
                     return None, f"{row['id']} already attempted ({attempts[row['id']].get('status')}); pass --force to retry"
                 return row, "selected explicit ticket"
@@ -308,6 +312,8 @@ def select_candidate(
         if "needs-more-detail" in tags or "handoff:human-review" in tags or "handoff:qa" in tags or "handoff:blocked" in tags:
             continue
         if subsystem not in allowed_subsystems:
+            continue
+        if not force and tid.upper() in skip_tickets:
             continue
         if not force and tid in attempts:
             continue
