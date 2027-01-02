@@ -398,6 +398,76 @@ def working_now_panel(project=None):
         {notice_html}{content}</section>'''
 
 
+def up_next_panel(project=None, limit=3):
+    pickup_cfg = read_snapshot(Path.home() / ".config" / "factory-pickup" / "config.json")
+    pickup_state = read_snapshot(STATE / "factory-pickup" / "state.json")
+    attempts = pickup_state.get("attempts") or {}
+    skip_tickets = {str(t).strip().upper() for t in (pickup_cfg.get("skip_tickets") or []) if str(t).strip()}
+    allowed_subsystems = set(pickup_cfg.get("allow_subsystems") or ["Backend", "UI"])
+    agents = [str(a).strip().lower() for a in (pickup_cfg.get("agents") or ["codex", "agy"]) if str(a).strip()]
+    last_agent = str(pickup_state.get("last_agent") or "").strip().lower()
+    next_agent_idx = (agents.index(last_agent) + 1) % len(agents) if (agents and last_agent in agents) else 0
+    prio_order = {"show-stopper": 0, "critical": 1, "major": 2, "normal": 3, "minor": 4}
+
+    ready_rows = []
+    if project in (None, "onetrick", "13tenants"):
+        yt = read_snapshot(STATE / "factory-triage" / "latest.json")
+        if project:
+            yt = filter_snapshot_for_project(yt, project)
+        ready_rows.extend(r for r in (yt.get("ready") or []) if isinstance(r, dict))
+    if project in (None, "eventx"):
+        ex = read_snapshot(STATE / "factory-triage" / "eventx.json")
+        ready_rows.extend(r for r in (ex.get("ready") or []) if isinstance(r, dict))
+
+    eligible = []
+    for row in ready_rows:
+        tid = str(row.get("id") or "")
+        if not tid or tid.upper() in skip_tickets or tid in attempts:
+            continue
+        if str(row.get("subsystem") or "") not in allowed_subsystems:
+            continue
+        tags = set(row.get("tags") or [])
+        if tags & {"needs-more-detail", "handoff:human-review", "handoff:qa", "handoff:blocked"}:
+            continue
+        readiness = row.get("readiness") or {}
+        if readiness and not readiness.get("ready", False):
+            continue
+        eligible.append(row)
+
+    def sort_key(r):
+        prio = prio_order.get(str(r.get("priority") or "").strip().casefold(), 3)
+        tid = str(r.get("id") or "")
+        m = re.search(r"(\d+)$", tid)
+        return (prio, int(m.group(1)) if m else 999999, tid)
+
+    eligible.sort(key=sort_key)
+    shown = eligible[:limit]
+    if shown:
+        items = []
+        for idx, row in enumerate(shown):
+            tid = str(row.get("id") or "")
+            url = row.get("url") or (
+                f"https://stayintheloop.atlassian.net/browse/{tid}"
+                if tid.upper().startswith("EX-")
+                else f"https://gruntt.youtrack.cloud/issue/{tid}"
+            )
+            sub = str(row.get("subsystem") or "")
+            prio = str(row.get("priority") or "")
+            agent = agents[(next_agent_idx + idx) % len(agents)] if agents else "codex"
+            meta = " · ".join(x for x in (sub, prio, f"next: {agent}") if x)
+            items.append(
+                f'<li class="attention-row"><div class="issue-meta">{outbound(url, tid)}'
+                f'<span class="subtle review-verdict">{h(meta)}</span></div>'
+                f'<p class="issue-title">{h(row.get("summary") or "")}</p></li>'
+            )
+        body = f'<ul class="attention-list">{"".join(items)}</ul>'
+    else:
+        body = '<p class="empty">No eligible tickets waiting in Ready (after local skip list and attempted tickets).</p>'
+    return f'''<section class="panel working-panel" id="up-next" data-live-panel>
+        <div class="panel-head"><div><h2>Up next</h2><p>Next eligible Ready tickets for factory-pickup</p></div><span class="count">{len(eligible)}</span></div>
+        {body}</section>'''
+
+
 def flags_panel():
     cache = read_snapshot(FLAGS_CACHE)
     services = cache.get("services") or {}
@@ -561,7 +631,7 @@ def review_priority(groups, snapshot):
             handoffs.append((ticket, issue.get("summary"), "Ticket handoff", issue.get("url"), None, None))
             handed_off_tickets.add(ticket)
     approvals = [
-        row for row in groups.get("Reviewed", [])
+        row for row in (*groups.get("Ready for sign-off", []), *groups.get("Reviewed", []))
         if row[2] in ("Approve", "Approve with comments") and row[0] not in handed_off_tickets
     ]
 
@@ -614,7 +684,7 @@ def activity_panel(project, groups, cached_at, phase, *, urls=None):
                 <div class="pipeline-canvas" data-pipeline-canvas aria-hidden="true"></div>
                 <ul class="pipeline-nodes" aria-label="Filter work by stage">{"".join(steps)}</ul>
             </div>
-            <p class="sr-only">Ready work goes to an agent, then PR and CI, then review. Agent work or review can pause for human review. Once answered, work can return to the agent or reviewer. Ordinary change requests return through PR and CI after the fixes.</p>
+            <p class="sr-only">Ready work goes to an agent, then PR and CI, then review, then reviewed. After review, approved work hands off to human sign-off; items needing fixes or decisions hand off to human review. Ordinary change requests return through PR and CI after the fixes.</p>
             <ul class="pipeline-legend" aria-hidden="true">
                 <li class="legend-forward">Forward</li><li class="legend-return">Return to work</li>
                 <li class="legend-human">Human hold</li>
@@ -672,6 +742,7 @@ def overview():
     return page("Overview", f'''
 <section class="intro"><div><h1>Factory desk</h1><p>Project activity and local audit reports.</p></div></section>
 {working_now_panel()}
+{up_next_panel()}
 {review_priority(groups, snapshot)}
 <div class="layout"><section class="panel" id="activity"><div class="panel-head"><h2>Projects</h2></div>
 <ul class="project-list">{projects}</ul></section>{audit_history()}</div>''', live=True)
@@ -745,6 +816,7 @@ def dashboard(project, phase=None):
 <section class="intro"><div><h1>{name}</h1><p>{h(", ".join(PROJECT_REPOS[project]))}</p></div>
 <a class="refresh" href="/{project}">Refresh snapshots <span aria-hidden="true">↻</span></a></section>
 {working_now_panel(project)}
+{up_next_panel(project)}
 {review_priority(groups, snapshot)}
 {chart}
 <div class="{'layout' if side else 'primary'}">{activity}{side}</div>''', project, live=True)
