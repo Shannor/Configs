@@ -183,6 +183,14 @@ def sync_ticket_and_dashboard_on_merge(branch: str, env: dict[str, str]) -> None
                 ["/opt/homebrew/bin/python3", str(triage_bin), "--snapshot-only", "--trigger", "merge"],
                 capture_output=True, text=True, timeout=30, env=env,
             )
+        pickup_bin = Path.home() / ".local" / "bin" / "factory-pickup"
+        if pickup_bin.is_file():
+            print("[pr-webhook] triggering factory-pickup after OT merge", flush=True)
+            subprocess.Popen(
+                ["/opt/homebrew/bin/python3", str(pickup_bin)],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
     swiftbar_plugin = Path(__file__).resolve().parents[1] / "swiftbar" / "pr-auto-review.15s.py"
     if swiftbar_plugin.is_file():
         subprocess.run(
