@@ -292,26 +292,54 @@ def working_now_panel(project=None):
 
     local_entries = []
     now_ts = time.time()
-    cutoff = 15 * 60
+    harness_cutoff = 15 * 60
+    edit_cutoff = 5 * 60
     for updated, key, state in worktrees():
         harness = key.split("/", 1)[0]
         if project and HARNESS_PROJECT.get(harness) != project:
             continue
-        if not updated:
+        edit_ts = 0.0
+        dirty_count = 0
+        for checkout in checkout_paths(state).values():
+            if not (checkout / ".git").exists():
+                continue
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(checkout), "status", "--porcelain"],
+                    capture_output=True, text=True, timeout=2,
+                )
+                if proc.returncode != 0:
+                    continue
+                for line in proc.stdout.splitlines():
+                    rel = line[3:].strip().split(" -> ")[-1].strip('"')
+                    if not rel:
+                        continue
+                    dirty_count += 1
+                    fp = checkout / rel
+                    if fp.is_file():
+                        edit_ts = max(edit_ts, fp.stat().st_mtime)
+            except (OSError, subprocess.SubprocessError):
+                continue
+        stage_ts = 0.0
+        if updated:
+            try:
+                stage_ts = dt.datetime.fromisoformat(updated).timestamp()
+            except (TypeError, ValueError):
+                pass
+        editing_now = dirty_count > 0 and 0 <= (now_ts - edit_ts) <= edit_cutoff
+        recent_stage = stage_ts > 0 and 0 <= (now_ts - stage_ts) <= harness_cutoff
+        if not (editing_now or recent_stage):
             continue
-        try:
-            updated_ts = dt.datetime.fromisoformat(updated).timestamp()
-        except (TypeError, ValueError):
-            continue
-        age_secs = now_ts - updated_ts
-        if not (0 <= age_secs <= cutoff):
-            continue
-        stages = state.get("stages") or {}
-        stage_summary = " · ".join(f"{name}: {s.get('status', '?')}" for name, s in stages.items() if isinstance(s, dict))
         ticket = state.get("ticket_id") or state.get("branch") or HARNESSES.get(harness, harness)
         branch = state.get("branch") or " / ".join(dict.fromkeys((state.get("branches") or {}).values()))
-        age_label = fmt_elapsed(updated_ts)
-        local_entries.append((key, ticket, branch, f"{stage_summary} · {age_label} ago" if stage_summary else f"{age_label} ago"))
+        if editing_now:
+            detail = f"Editing files ({dirty_count} changed) · {fmt_elapsed(edit_ts)} ago"
+        else:
+            stages = state.get("stages") or {}
+            stage_summary = " · ".join(f"{name}: {s.get('status', '?')}" for name, s in stages.items() if isinstance(s, dict))
+            age_label = fmt_elapsed(stage_ts)
+            detail = f"{stage_summary} · {age_label} ago" if stage_summary else f"{age_label} ago"
+        local_entries.append((key, ticket, branch, detail))
 
     total_count = len(entries) + len(local_entries)
     dot_cls = "working-dot busy" if entries else ("working-dot local" if local_entries else "working-dot")
