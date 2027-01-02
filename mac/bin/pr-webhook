@@ -174,21 +174,9 @@ def cleanup_merged_branch(repo_name: str, branch: str, pr_id: str = "", media_re
 
 
 def sync_ticket_and_dashboard_on_merge(branch: str, env: dict[str, str]) -> None:
-    """Move OT-* ticket to Done and refresh triage + PR cache so Factory Desk updates immediately."""
+    """Refresh local triage snapshot and PR cache so Factory Desk updates immediately after a merge."""
     import re
-    match = re.search(r"(?<![A-Z0-9])(OT-\d+)(?![A-Z0-9])", branch or "", re.IGNORECASE)
-    if match:
-        ticket_id = match.group(1).upper()
-        yt_bin = Path("/opt/homebrew/bin/youtrack")
-        if yt_bin.is_file():
-            res = subprocess.run(
-                [str(yt_bin), "issue", "field", "set", ticket_id, "Stage", "--value", "Done"],
-                capture_output=True, text=True, timeout=20, env=env,
-            )
-            if res.returncode == 0:
-                print(f"[pr-webhook] moved merged ticket {ticket_id} -> Done", flush=True)
-            else:
-                print(f"[pr-webhook] WARN: could not move {ticket_id} -> Done: {res.stderr.strip()[:200]}", flush=True)
+    if re.search(r"(?<![A-Z0-9])OT-\d+(?![A-Z0-9])", branch or "", re.IGNORECASE):
         triage_bin = Path.home() / ".local" / "bin" / "factory-triage"
         if triage_bin.is_file():
             subprocess.run(
