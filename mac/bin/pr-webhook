@@ -10,7 +10,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,8 @@ CONFIG_FILE = Path.home() / ".config" / "pr-webhook" / "config.json"
 CREDENTIALS_FILE = Path.home() / ".config" / "mmr" / "credentials.toml"
 PR_AUTO_REVIEW_BIN = Path.home() / ".local" / "bin" / "pr-auto-review"
 PR_AUTO_FIX_BIN = Path.home() / ".local" / "bin" / "pr-auto-fix"
+QUEUE_CACHE_FILE = Path.home() / ".local" / "state" / "pr-auto-review" / "queue-cache.json"
+_QUEUE_CACHE_LOCK = threading.Lock()
 
 
 def load_secrets() -> tuple[str, str]:
@@ -129,14 +133,58 @@ def cleanup_pr_media(repo_names: list[str], pr_id: str) -> None:
             print(f"[pr-webhook] R2 cleanup failed ({prefix}): {res.stderr.strip() or res.stdout.strip()}", flush=True)
 
 
+HARNESS_STATE_ROOT = Path.home() / ".local" / "state" / "agent-harnesses"
+
+
+def cleanup_harness_state(branch: str, removed_paths: set[Path] | None = None) -> int:
+    """Remove recorded harness state JSON files for a merged branch or removed worktree."""
+    if not branch and not removed_paths:
+        return 0
+    if not HARNESS_STATE_ROOT.is_dir():
+        return 0
+    removed = 0
+    norm_paths = {p.resolve() for p in (removed_paths or set())}
+    for state_file in HARNESS_STATE_ROOT.glob("*/*.json"):
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(state, dict):
+            continue
+        state_branches = {str(state.get("branch") or "")}
+        branches_map = state.get("branches")
+        if isinstance(branches_map, dict):
+            state_branches.update(str(v or "") for v in branches_map.values())
+        state_paths: set[Path] = set()
+        if isinstance(state.get("repo"), str) and state["repo"]:
+            state_paths.add(Path(state["repo"]).resolve())
+        repos_map = state.get("repos")
+        if isinstance(repos_map, dict):
+            for value in repos_map.values():
+                if isinstance(value, str) and value:
+                    state_paths.add(Path(value).resolve())
+        branch_match = bool(branch and branch in state_branches)
+        path_match = bool(norm_paths and (state_paths & norm_paths))
+        if branch_match or path_match:
+            try:
+                state_file.unlink()
+                removed += 1
+                print(f"[pr-webhook] cleaned harness state {state_file} ({branch})", flush=True)
+            except OSError as exc:
+                print(f"[pr-webhook] WARN: failed removing harness state {state_file}: {exc}", flush=True)
+    return removed
+
+
 def cleanup_merged_branch(repo_name: str, branch: str, pr_id: str = "", media_repo: str = "") -> None:
-    """Safely remove a clean secondary worktree, merged local branch, and R2 PR media."""
+    """Safely remove a clean secondary worktree, merged local branch, harness state, and R2 PR media."""
     if pr_id:
         cleanup_pr_media([media_repo, repo_name], pr_id)
     if not branch or branch in ("main", "master"):
         return
+    removed_paths: set[Path] = set()
     repo = _find_repo_path(repo_name)
     if not repo:
+        cleanup_harness_state(branch)
         return
     env = os.environ.copy()
     env["PATH"] = f"{Path.home() / '.local/bin'}:/opt/homebrew/bin:/usr/local/bin:{env.get('PATH', '')}"
@@ -154,6 +202,7 @@ def cleanup_merged_branch(repo_name: str, branch: str, pr_id: str = "", media_re
                         if not dirty:
                             rm = subprocess.run(["git", "-C", str(repo), "worktree", "remove", str(p)], text=True, capture_output=True, env=env)
                             if rm.returncode == 0:
+                                removed_paths.add(p)
                                 print(f"[pr-webhook] cleaned merged worktree {p} ({branch})", flush=True)
                 cur_path = cur_branch = ""
             elif line.startswith("worktree "):
@@ -162,6 +211,7 @@ def cleanup_merged_branch(repo_name: str, branch: str, pr_id: str = "", media_re
                 cur_branch = line.split(" ", 1)[1].strip().removeprefix("refs/heads/")
     subprocess.run(["git", "-C", str(repo), "worktree", "prune"], capture_output=True, env=env)
     subprocess.run(["git", "-C", str(repo), "fetch", "--prune", "origin"], capture_output=True, env=env)
+    cleanup_harness_state(branch, removed_paths=removed_paths)
     sync_ticket_and_dashboard_on_merge(branch, env)
     if PR_AUTO_FIX_BIN.is_file():
         import time
@@ -199,6 +249,57 @@ def sync_ticket_and_dashboard_on_merge(branch: str, env: dict[str, str]) -> None
         )
 
 
+def update_queue_cache(item: dict[str, Any] | None = None, remove_key: str | None = None) -> None:
+    """Atomically upsert or remove a PR entry in pr-auto-review's queue cache."""
+    target_key = (remove_key or (item or {}).get("key") or "").casefold()
+    if not target_key:
+        return
+    with _QUEUE_CACHE_LOCK:
+        try:
+            data = json.loads(QUEUE_CACHE_FILE.read_text(encoding="utf-8")) if QUEUE_CACHE_FILE.is_file() else {}
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, json.JSONDecodeError):
+            data = {}
+        items = data.get("items") if isinstance(data.get("items"), list) else []
+        existing: dict[str, Any] | None = None
+        kept: list[dict[str, Any]] = []
+        for entry in items:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("key") or "").casefold() == target_key:
+                existing = entry
+            else:
+                kept.append(entry)
+        if item is not None:
+            merged = dict(existing) if existing else {}
+            if existing and item.get("head_sha") and existing.get("head_sha") != item.get("head_sha"):
+                merged.pop("verdict", None)
+                merged.pop("changes_requested", None)
+                merged.pop("reviewed_head_sha", None)
+            merged.update({k: v for k, v in item.items() if v is not None})
+            kept.append(merged)
+        payload = {
+            "fetched_at": data.get("fetched_at") or time.time(),
+            "items": kept,
+        }
+        try:
+            QUEUE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=QUEUE_CACHE_FILE.parent, prefix=".queue-cache-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                    json.dump(payload, fp, indent=2)
+                os.replace(tmp_name, QUEUE_CACHE_FILE)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError as exc:
+            print(f"[pr-webhook] WARN: could not update queue cache: {exc}", flush=True)
+
+
 def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | None:
     repo = str((payload.get("repository") or {}).get("name") or "").strip()
     raw_repo = repo
@@ -210,19 +311,38 @@ def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | No
     if event == "pull_request":
         pr = payload.get("pull_request") or {}
         action = payload.get("action")
-        if action == "closed" and pr.get("merged"):
-            branch = str(((pr.get("head") or {}).get("ref")) or "").strip()
-            pr_id = str(pr.get("number") or "").strip()
-            if repo and branch:
-                cmd = [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch]
-                if pr_id:
-                    cmd.extend(["--cleanup-pr", pr_id, "--cleanup-media-repo", raw_repo])
-                return cmd
+        pr_id = str(pr.get("number") or "").strip()
+        key = f"github:{repo}#{pr_id}" if repo and pr_id else ""
+        if action == "closed":
+            if key:
+                update_queue_cache(remove_key=key)
+            if pr.get("merged"):
+                branch = str(((pr.get("head") or {}).get("ref")) or "").strip()
+                if repo and branch:
+                    cmd = [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch]
+                    if pr_id:
+                        cmd.extend(["--cleanup-pr", pr_id, "--cleanup-media-repo", raw_repo])
+                    return cmd
             return None
-        if action in ("opened", "reopened", "synchronize", "ready_for_review"):
-            if pr.get("draft"):
+        if action in ("opened", "reopened", "synchronize", "ready_for_review", "converted_to_draft"):
+            is_draft = bool(pr.get("draft"))
+            if key:
+                update_queue_cache(item={
+                    "key": key,
+                    "repo": repo,
+                    "platform": "github",
+                    "pr_id": pr_id,
+                    "title": str(pr.get("title") or "").strip(),
+                    "author": str(((pr.get("user") or {}).get("login")) or "").strip(),
+                    "url": str(pr.get("html_url") or "").strip(),
+                    "head_sha": str(((pr.get("head") or {}).get("sha")) or "").strip(),
+                    "source_branch": str(((pr.get("head") or {}).get("ref")) or "").strip(),
+                    "is_draft": is_draft,
+                    "skip": is_draft,
+                    "reason": "draft" if is_draft else "queued",
+                })
+            if action == "converted_to_draft" or is_draft:
                 return None
-            pr_id = str(pr.get("number") or "").strip()
             if repo and pr_id:
                 return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", pr_id]
 
@@ -259,13 +379,34 @@ def dispatch_github_event(event: str, payload: dict[str, Any]) -> list[str] | No
 
 def dispatch_bitbucket_event(event: str, payload: dict[str, Any]) -> list[str] | None:
     repo = str((payload.get("repository") or {}).get("name") or "").strip().lower()
-    pr_id = str((payload.get("pullrequest") or {}).get("id") or "").strip()
+    pr = payload.get("pullrequest") or {}
+    pr_id = str(pr.get("id") or "").strip()
     if not (repo and pr_id):
         return None
+    key = f"bitbucket:{repo}#{pr_id}"
     if event in ("pullrequest:created", "pullrequest:updated"):
+        is_draft = bool(pr.get("draft"))
+        update_queue_cache(item={
+            "key": key,
+            "repo": repo,
+            "platform": "bitbucket",
+            "pr_id": pr_id,
+            "title": str(pr.get("title") or "").strip(),
+            "author": str(((pr.get("author") or {}).get("display_name") or (pr.get("author") or {}).get("nickname")) or "").strip(),
+            "url": str(((pr.get("links") or {}).get("html") or {}).get("href") or "").strip(),
+            "head_sha": str((((pr.get("source") or {}).get("commit") or {}).get("hash")) or "").strip(),
+            "source_branch": str((((pr.get("source") or {}).get("branch") or {}).get("name")) or "").strip(),
+            "is_draft": is_draft,
+            "skip": is_draft,
+            "reason": "draft" if is_draft else "queued",
+        })
         return [str(PR_AUTO_REVIEW_BIN), "--repo", repo, "--pr", pr_id]
+    if event == "pullrequest:rejected":
+        update_queue_cache(remove_key=key)
+        return None
     if event == "pullrequest:fulfilled":
-        branch = str((((payload.get("pullrequest") or {}).get("source") or {}).get("branch") or {}).get("name") or "").strip()
+        update_queue_cache(remove_key=key)
+        branch = str(((pr.get("source") or {}).get("branch") or {}).get("name") or "").strip()
         if branch:
             return [str(Path(__file__).resolve()), "--cleanup-repo", repo, "--cleanup-branch", branch, "--cleanup-pr", pr_id]
         return None

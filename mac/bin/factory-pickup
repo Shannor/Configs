@@ -19,12 +19,14 @@ from factory_status import active_cap_items
 
 CONFIG_FILE = Path.home() / ".config" / "factory-pickup" / "config.json"
 TRIAGE_LATEST_FILE = Path.home() / ".local" / "state" / "factory-triage" / "latest.json"
+EVENTX_SNAPSHOT_FILE = Path.home() / ".local" / "state" / "factory-triage" / "eventx.json"
 STATE_DIR = Path.home() / ".local" / "state" / "factory-pickup"
 STATE_FILE = STATE_DIR / "state.json"
 LOCK_FILE = STATE_DIR / "run.lock"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "youtrack_bin": "/opt/homebrew/bin/youtrack",
+    "jira_bin": "/opt/homebrew/bin/jira",
     "wt_bin": "/opt/homebrew/bin/wt",
     "triage_bin": str(Path.home() / ".local" / "bin" / "factory-triage"),
     "max_active_tickets": 2,
@@ -33,12 +35,29 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "Backend": str(Path.home() / "Documents" / "projects" / "oneTrick"),
         "UI": str(Path.home() / "WebStormProjects" / "oneTrickUI"),
     },
-    "agent": "codex",
+    "eventx_repo_map": {
+        "Backend": str(Path.home() / "Documents" / "projects" / "backend"),
+        "UI": str(Path.home() / "Documents" / "projects" / "webapp"),
+    },
+    "agent": "alternate",
+    "agents": ["codex", "agy"],
     "codex_model": "gpt-6.2-sol",
+    "codex_effort": "high",
+    "agy_model": "gemini-helium-high",
+    "agy_effort": "high",
     "timeout_seconds": 1800,
     "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
     "bot_git_name": "1-trick-ticket-bot[bot]",
     "bot_git_email": "6127270+1-trick-ticket-bot[bot]@users.noreply.github.com",
+    "owner_pr_authors": [
+        "Shannor",
+        "Shannor Trotty",
+        "Shannor Agent",
+        "jarvisclaw6",
+        "1-trick-ticket-bot[bot]",
+        "app/1-trick-ticket-bot",
+        "557058:1b5dd6dd-6103-400f-a8ad-27908ec32931",
+    ],
 }
 
 PRIORITY_ORDER = {
@@ -72,8 +91,8 @@ def load_config() -> dict[str, Any]:
     if CONFIG_FILE.is_file():
         user = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
         for k, v in user.items():
-            if k == "repo_map" and isinstance(v, dict):
-                cfg["repo_map"].update(v)
+            if k in ("repo_map", "eventx_repo_map") and isinstance(v, dict):
+                cfg[k].update(v)
             else:
                 cfg[k] = v
     return cfg
@@ -99,13 +118,23 @@ def save_state(state: dict[str, Any]) -> None:
 
 
 def load_triage_snapshot() -> dict[str, Any]:
-    if not TRIAGE_LATEST_FILE.is_file():
-        return {}
-    try:
-        data = json.loads(TRIAGE_LATEST_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+    snapshot: dict[str, Any] = {}
+    if TRIAGE_LATEST_FILE.is_file():
+        try:
+            data = json.loads(TRIAGE_LATEST_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                snapshot = dict(data)
+        except (OSError, json.JSONDecodeError):
+            pass
+    if EVENTX_SNAPSHOT_FILE.is_file():
+        try:
+            ex = json.loads(EVENTX_SNAPSHOT_FILE.read_text(encoding="utf-8"))
+            if isinstance(ex, dict):
+                snapshot["active"] = [*(snapshot.get("active") or []), *(ex.get("active") or [])]
+                snapshot["ready"] = [*(snapshot.get("ready") or []), *(ex.get("ready") or [])]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return snapshot
 
 
 def run_cmd(
@@ -173,6 +202,39 @@ def ticket_project(ticket_id: str) -> str:
     return str(ticket_id or "").partition("-")[0].upper()
 
 
+def is_jira_ticket(ticket_id: str) -> bool:
+    return ticket_project(ticket_id) == "EX"
+
+
+QUEUE_CACHE_FILE = Path.home() / ".local" / "state" / "pr-auto-review" / "queue-cache.json"
+_TICKET_RE = re.compile(r"(?<![A-Z0-9])(?:OT|EX|GTT|13T)-\d+(?![A-Z0-9])", re.IGNORECASE)
+_REPO_PROJECT_MAP = {
+    "onetrick": "OT",
+    "onetrickui": "OT",
+    "landing-site": "13T",
+    "backend": "EX",
+    "webapp": "EX",
+    "mobile": "EX",
+    "landing": "EX",
+    "release-notes": "EX",
+    "landing-page": "GTT",
+    "cloudflare-gateway": "GTT",
+    "canonical-logger": "GTT",
+    "sattchel": "GTT",
+}
+
+
+def load_open_prs() -> list[dict[str, Any]]:
+    if not QUEUE_CACHE_FILE.is_file():
+        return []
+    try:
+        data = json.loads(QUEUE_CACHE_FILE.read_text(encoding="utf-8"))
+        items = data.get("items") if isinstance(data, dict) else []
+        return [row for row in (items or []) if isinstance(row, dict)]
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
 def select_candidate(
     snapshot: dict[str, Any],
     state: dict[str, Any],
@@ -180,16 +242,48 @@ def select_candidate(
     *,
     explicit_ticket: str | None = None,
     force: bool = False,
+    open_prs: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     ready_rows = [r for r in (snapshot.get("ready") or []) if isinstance(r, dict) and r.get("id")]
-    active_by_project: dict[str, int] = {}
+    attempts = state.get("attempts") or {}
+    active_ids_by_project: dict[str, set[str]] = {}
+
+    def add_active(proj: str, item_id: str) -> None:
+        if proj and item_id:
+            active_ids_by_project.setdefault(proj, set()).add(item_id.upper())
+
     for active_row in active_cap_items(snapshot):
-        proj = ticket_project(str(active_row.get("id") or ""))
-        if proj:
-            active_by_project[proj] = active_by_project.get(proj, 0) + 1
+        tid = str(active_row.get("id") or "")
+        proj = ticket_project(tid)
+        # EX Jira In Progress includes epics, stale items, and other teammates' work;
+        # count EX via active factory-pickup attempts and open PRs instead.
+        if proj and proj != "EX":
+            add_active(proj, tid)
+
+    for tid, attempt in attempts.items():
+        if isinstance(attempt, dict) and attempt.get("status") == "in_progress":
+            add_active(ticket_project(str(tid)), str(tid))
+
+    owner_authors = {str(a).strip().casefold() for a in (config.get("owner_pr_authors") or []) if str(a).strip()}
+    for pr in (open_prs or []):
+        if pr.get("is_draft") or pr.get("reason") == "draft":
+            continue
+        author = str(pr.get("author") or "").strip().casefold()
+        if owner_authors and (not author or author not in owner_authors):
+            continue
+        repo = str(pr.get("repo") or "").strip().casefold()
+        proj = _REPO_PROJECT_MAP.get(repo, "")
+        if not proj:
+            continue
+        tickets = {m.upper() for m in _TICKET_RE.findall(f"{pr.get('source_branch') or ''} {pr.get('title') or ''}")}
+        if len(tickets) == 1:
+            add_active(proj, next(iter(tickets)))
+        else:
+            add_active(proj, str(pr.get("key") or f"{repo}#{pr.get('pr_id') or ''}"))
+
+    active_by_project = {proj: len(ids) for proj, ids in active_ids_by_project.items()}
     max_active = int(config.get("max_active_tickets") or 2)
     allowed_subsystems = set(config.get("allow_subsystems") or ["Backend", "UI"])
-    attempts = state.get("attempts") or {}
 
     if explicit_ticket:
         for row in ready_rows:
@@ -241,7 +335,8 @@ def select_candidate(
 
 def resolve_repo_path(row: dict[str, Any], config: dict[str, Any]) -> Path | None:
     subsystem = str(row.get("subsystem") or "")
-    raw = (config.get("repo_map") or {}).get(subsystem)
+    repo_map = config.get("eventx_repo_map") if is_jira_ticket(str(row.get("id") or "")) else config.get("repo_map")
+    raw = (repo_map or {}).get(subsystem)
     if not raw:
         return None
     path = Path(raw).expanduser()
@@ -250,8 +345,32 @@ def resolve_repo_path(row: dict[str, Any], config: dict[str, Any]) -> Path | Non
 
 def build_agent_prompt(row: dict[str, Any], branch: str, repo_path: Path, config: dict[str, Any]) -> str:
     tid = row["id"]
-    url = row.get("url") or f"https://gruntt.youtrack.cloud/issue/{tid}"
     subsystem = row.get("subsystem") or ""
+    if is_jira_ticket(tid):
+        url = row.get("url") or f"https://stayintheloop.atlassian.net/browse/{tid}"
+        check_hint = (
+            "`eventx-ui-harness check --strict-hygiene --json` (and relevant Vitest tests)"
+            if subsystem == "UI"
+            else "the relevant Go unit/integration tests and `go vet ./...` (with `TZ=UTC`)"
+        )
+        return (
+            f"Implement EventX Jira ticket {tid} ({url}) end-to-end in this isolated worktree.\n"
+            f"- Repo: {repo_path} (Subsystem: {subsystem})\n"
+            f"- Branch: {branch}\n"
+            f"- Summary: {row.get('summary')}\n\n"
+            "Instructions:\n"
+            f"1. Read full ticket details via `/opt/homebrew/bin/jira issue view {tid} --plain`.\n"
+            "2. Stay strictly within the ticket scope and follow repository AGENTS.md conventions.\n"
+            f"3. Run the relevant deterministic checks: {check_hint}. "
+            "For UI changes with visual/layout impact, capture desktop and mobile verification evidence.\n"
+            "4. Commit changes using a clear Chris Beams-style commit message referencing the ticket.\n"
+            f"5. Push with `git push -u origin {branch}`.\n"
+            f"6. Open a Bitbucket PR targeting `master` via `bb pr create` referencing `[{tid}]({url})`.\n"
+            "7. If blocked by missing requirements, credentials, or ambiguity, do NOT force a PR — "
+            "return status `needs_human` with a concise plain-English `summary`.\n"
+            "8. Return ONLY JSON matching the requested schema."
+        )
+    url = row.get("url") or f"https://gruntt.youtrack.cloud/issue/{tid}"
     bot_name = config["bot_git_name"]
     bot_email = config["bot_git_email"]
     ssh_cmd = f"ssh -o IdentityAgent=none -i {config['ssh_identity_file']} -o IdentitiesOnly=yes"
@@ -302,8 +421,23 @@ def create_worktree(repo_path: Path, branch: str, config: dict[str, Any]) -> Pat
     raise RuntimeError(f"Could not locate created worktree for branch {branch}")
 
 
-def run_agent(config: dict[str, Any], wt_path: Path, prompt: str) -> dict[str, Any]:
-    agent = str(config.get("agent") or "codex")
+def pick_next_agent(config: dict[str, Any], state: dict[str, Any]) -> str:
+    configured = str(config.get("agent") or "alternate").strip().lower()
+    if configured and configured != "alternate":
+        return configured
+    pool = [str(a).strip().lower() for a in (config.get("agents") or ["codex", "agy"]) if str(a).strip()]
+    if not pool:
+        pool = ["codex", "agy"]
+    last = str(state.get("last_agent") or "").strip().lower()
+    chosen = pool[(pool.index(last) + 1) % len(pool)] if last in pool else pool[0]
+    state["last_agent"] = chosen
+    return chosen
+
+
+def run_agent(config: dict[str, Any], wt_path: Path, prompt: str, agent: str | None = None) -> dict[str, Any]:
+    agent = str(agent or config.get("agent") or "codex")
+    if agent == "alternate":
+        agent = "codex"
     timeout = int(config.get("timeout_seconds") or 1800)
     with tempfile.TemporaryDirectory() as tmp:
         schema_path = Path(tmp) / "schema.json"
@@ -313,29 +447,65 @@ def run_agent(config: dict[str, Any], wt_path: Path, prompt: str) -> dict[str, A
             cmd = [
                 "codex", "exec",
                 "-m", str(config.get("codex_model") or "gpt-6.2-sol"),
+                "--effort", str(config.get("codex_effort") or "high"),
                 "--approve-for-me",
                 "--output-schema", str(schema_path),
                 "-o", str(out_path),
                 prompt,
             ]
         else:
-            cmd = ["agy", "--print", prompt]
+            cmd = [
+                "agy",
+                "--model", str(config.get("agy_model") or "gemini-helium-high"),
+                "--effort", str(config.get("agy_effort") or "high"),
+                "--dangerously-skip-permissions",
+                "--print", prompt,
+            ]
         res = run_cmd(cmd, cwd=wt_path, timeout=timeout)
         if res.returncode != 0:
-            raise RuntimeError(f"agent exited {res.returncode}: {(res.stderr or res.stdout)[-500:]}")
+            raise RuntimeError(f"{agent} exited {res.returncode}: {(res.stderr or res.stdout)[-500:]}")
         raw = out_path.read_text(encoding="utf-8") if out_path.is_file() else res.stdout
-        return json.loads(raw)
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        if not match:
+            raise RuntimeError(f"{agent} did not return valid JSON")
+        return json.loads(match.group(0))
+
+
+def refresh_snapshot_for_ticket(config: dict[str, Any], ticket_id: str) -> None:
+    if is_jira_ticket(ticket_id):
+        bin_path = Path.home() / ".local" / "bin" / "eventx-jira-snapshot"
+        if bin_path.is_file():
+            try:
+                run_cmd([str(bin_path)], timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return
+    triage_bin = Path(str(config.get("triage_bin") or ""))
+    if triage_bin.is_file():
+        try:
+            run_cmd([str(triage_bin), "--snapshot-only", "--trigger", "hook"], timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
 
 def set_ticket_stage(config: dict[str, Any], ticket_id: str, stage: str) -> None:
+    if is_jira_ticket(ticket_id):
+        run_cmd([config["jira_bin"], "issue", "move", ticket_id, stage])
+        return
     run_cmd([config["youtrack_bin"], "issue", "field", "set", ticket_id, "Stage", "--value", stage, "--quiet"])
 
 
 def add_ticket_tag(config: dict[str, Any], ticket_id: str, tag: str) -> None:
+    if is_jira_ticket(ticket_id):
+        run_cmd([config["jira_bin"], "issue", "edit", ticket_id, "-l", tag, "--no-input"])
+        return
     run_cmd([config["youtrack_bin"], "issue", "tag", "add", ticket_id, tag, "--quiet"])
 
 
 def add_ticket_comment(config: dict[str, Any], ticket_id: str, text: str) -> None:
+    if is_jira_ticket(ticket_id):
+        run_cmd([config["jira_bin"], "issue", "comment", "add", ticket_id, "-b", text, "--no-input"])
+        return
     subprocess.run(
         [config["youtrack_bin"], "issue", "comment", "create", ticket_id, "--text-file", "-", "--quiet"],
         input=text,
@@ -386,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
             snapshot, state, config,
             explicit_ticket=args.ticket,
             force=args.force,
+            open_prs=load_open_prs(),
         )
         if not row:
             if args.json:
@@ -423,20 +594,23 @@ def main(argv: list[str] | None = None) -> int:
                 log(f"[dry-run] Would pick up {tid} ({row.get('subsystem')}) -> {repo_path} on branch {branch}: {row.get('summary')}")
             return 0
 
-        log(f"Picking up {tid} ({row.get('subsystem')}) in {repo_path} on branch {branch}")
+        agent = pick_next_agent(config, state)
+        log(f"Picking up {tid} ({row.get('subsystem')}) with {agent} in {repo_path} on branch {branch}")
         state["attempts"][tid] = {
             "status": "in_progress",
+            "agent": agent,
             "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "branch": branch,
             "repo": str(repo_path),
         }
         save_state(state)
         set_ticket_stage(config, tid, "In Progress")
+        refresh_snapshot_for_ticket(config, tid)
 
         try:
             wt_path = create_worktree(repo_path, branch, config)
             prompt = build_agent_prompt(row, branch, wt_path, config)
-            result = run_agent(config, wt_path, prompt)
+            result = run_agent(config, wt_path, prompt, agent=agent)
             status = str(result.get("status") or "failed")
             pr_url = str(result.get("pr_url") or "")
             summary = str(result.get("summary") or "")
@@ -455,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if status == "opened_pr" and pr_url:
             set_ticket_stage(config, tid, "In Review")
+            refresh_snapshot_for_ticket(config, tid)
             notify_macos("Factory: PR Opened", f"{tid} — {pr_url}")
             log(f"Completed {tid}: opened {pr_url}")
         elif status == "needs_human":

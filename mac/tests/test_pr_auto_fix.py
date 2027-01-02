@@ -160,6 +160,31 @@ class PrAutoFixTests(unittest.TestCase):
         req_changes = mod.filter_threads_for_verdict(threads, {"verdict": "Request changes"})
         self.assertEqual([t.thread_id for t in req_changes], ["t1", "t2", "t3"])
 
+    def test_parse_fix_log_matches_paused_entry_with_trailing_colon(self) -> None:
+        sys.path.insert(0, str(CONFIGS_REPO / "mac/lib"))
+        import review_activity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "launchd.log"
+            lock = Path(tmp) / "run.lock"
+            lock.write_text("", encoding="utf-8")
+            log.write_text(
+                "[2026-12-31 20:44:16] Auto-fixing 5 thread(s) on github:oneTrickUI#171 ([OT-173]: Add Restore)...\n"
+                "[2026-12-31 20:44:46] Paused automated review and fixes on github:oneTrickUI#171: needs human review.\n",
+                encoding="utf-8",
+            )
+            with patch.object(review_activity, "is_lock_held", return_value=True):
+                self.assertIsNone(review_activity.parse_fix_log(log, lock))
+
+    def test_pick_next_agent_alternates_and_respects_override(self) -> None:
+        cfg = json.loads(json.dumps(mod.DEFAULT_CONFIG)) if "json" in globals() else dict(mod.DEFAULT_CONFIG)
+        state: dict = {}
+        self.assertEqual(mod.pick_next_agent(cfg, state), "codex")
+        self.assertEqual(mod.pick_next_agent(cfg, state), "agy")
+        self.assertEqual(mod.pick_next_agent(cfg, state), "codex")
+        cfg["agent"] = "agy"
+        self.assertEqual(mod.pick_next_agent(cfg, state), "agy")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -119,6 +119,68 @@ class FactoryPickupTests(unittest.TestCase):
         self.assertIn("13T (2/2)", reason)
         self.assertIn("OT (2/2)", reason)
 
+    def test_jira_ticket_routes_repo_and_prompt(self) -> None:
+        self.assertTrue(fp.is_jira_ticket("EX-850"))
+        self.assertFalse(fp.is_jira_ticket("OT-173"))
+        be_row = {"id": "EX-850", "subsystem": "Backend", "summary": "Fix disconnect"}
+        ui_row = {"id": "EX-686", "subsystem": "UI", "summary": "Verify UX"}
+        cfg = json.loads(json.dumps(self.config))
+        cfg["eventx_repo_map"] = {
+            "Backend": str(CONFIGS_REPO),
+            "UI": str(CONFIGS_REPO),
+        }
+        self.assertEqual(fp.resolve_repo_path(be_row, cfg), CONFIGS_REPO)
+        self.assertEqual(fp.resolve_repo_path(ui_row, cfg), CONFIGS_REPO)
+        prompt = fp.build_agent_prompt(be_row, "fix/ex-850", CONFIGS_REPO, cfg)
+        self.assertIn("/opt/homebrew/bin/jira issue view EX-850", prompt)
+        self.assertIn("bb pr create", prompt)
+        self.assertIn("master", prompt)
+
+    def test_pick_next_agent_alternates_codex_and_agy(self) -> None:
+        state: dict = {}
+        self.assertEqual(fp.pick_next_agent(self.config, state), "codex")
+        self.assertEqual(fp.pick_next_agent(self.config, state), "agy")
+        self.assertEqual(fp.pick_next_agent(self.config, state), "codex")
+        override = dict(self.config, agent="agy")
+        self.assertEqual(fp.pick_next_agent(override, state), "agy")
+
+    def test_select_candidate_counts_open_prs_and_skips_raw_ex_jira_active(self) -> None:
+        snapshot = {
+            "active": [
+                {"id": "EX-272"},
+                {"id": "EX-151"},
+                {"id": "EX-33"},
+                {"id": "EX-292"},
+            ],
+            "ready": [
+                {"id": "EX-850", "subsystem": "Backend", "priority": "Normal", "tags": ["agent-ready"]},
+            ],
+        }
+        # Raw EX Jira In Progress items don't block pickup on their own.
+        row, _ = fp.select_candidate(snapshot, {"attempts": {}}, self.config, open_prs=[])
+        self.assertIsNotNone(row)
+        self.assertEqual(row["id"], "EX-850")
+
+        # Two open non-draft EX PRs authored by us/bot DO cap EX at 2/2.
+        open_prs = [
+            {"key": "bitbucket:backend#651", "repo": "backend", "title": "EX-827: fix", "author": "Shannor Trotty", "is_draft": False},
+            {"key": "bitbucket:webapp#426", "repo": "webapp", "title": "EX-4: fix", "author": "Shannor Agent", "is_draft": False},
+            {"key": "bitbucket:backend#658", "repo": "backend", "title": "EX-497: draft", "author": "Shannor Trotty", "is_draft": True},
+        ]
+        row, reason = fp.select_candidate(snapshot, {"attempts": {}}, self.config, open_prs=open_prs)
+        self.assertIsNone(row)
+        self.assertIn("EX (2/2)", reason)
+
+        # Draft PRs and partner PRs do not count toward the cap.
+        partner_prs = [
+            open_prs[0],
+            open_prs[2],
+            {"key": "bitbucket:backend#660", "repo": "backend", "title": "EX-999: partner", "author": "Partner Name", "is_draft": False},
+        ]
+        row, _ = fp.select_candidate(snapshot, {"attempts": {}}, self.config, open_prs=partner_prs)
+        self.assertIsNotNone(row)
+        self.assertEqual(row["id"], "EX-850")
+
 
 if __name__ == "__main__":
     unittest.main()

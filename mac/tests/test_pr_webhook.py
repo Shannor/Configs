@@ -5,6 +5,7 @@ import hmac
 import importlib.machinery
 import importlib.util
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +19,15 @@ loader.exec_module(mod)
 
 
 class PrWebhookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self._cache_patch = patch.object(mod, "QUEUE_CACHE_FILE", Path(self._tmpdir.name) / "queue-cache.json")
+        self._cache_patch.start()
+
+    def tearDown(self) -> None:
+        self._cache_patch.stop()
+        self._tmpdir.cleanup()
+
     def test_verify_github_signature(self) -> None:
         body = b'{"action":"opened"}'
         secret = "topsecret"
@@ -135,6 +145,79 @@ class PrWebhookTests(unittest.TestCase):
                 )
             )
         resume_mock.assert_not_called()
+
+    def test_queue_cache_upsert_and_remove_on_pr_events(self) -> None:
+        import json
+
+        mod.dispatch_github_event(
+            "pull_request",
+            {
+                "action": "opened",
+                "repository": {"name": "OneTrickUI"},
+                "pull_request": {
+                    "number": 179,
+                    "title": "[OT-220]: Fast handoff",
+                    "html_url": "https://github.com/Shannor/OneTrickUI/pull/179",
+                    "draft": False,
+                    "head": {"ref": "feat/ot-220", "sha": "abc123"},
+                },
+            },
+        )
+        data = json.loads(mod.QUEUE_CACHE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual([item["key"] for item in data["items"]], ["github:oneTrickUI#179"])
+        self.assertEqual(data["items"][0]["head_sha"], "abc123")
+        self.assertEqual(data["items"][0]["reason"], "queued")
+
+        mod.dispatch_github_event(
+            "pull_request",
+            {
+                "action": "closed",
+                "repository": {"name": "OneTrickUI"},
+                "pull_request": {"number": 179, "merged": True, "head": {"ref": "feat/ot-220"}},
+            },
+        )
+        data = json.loads(mod.QUEUE_CACHE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(data["items"], [])
+
+        mod.dispatch_bitbucket_event(
+            "pullrequest:created",
+            {
+                "repository": {"name": "webapp"},
+                "pullrequest": {
+                    "id": 432,
+                    "title": "EX-484: Fast BB handoff",
+                    "draft": False,
+                    "links": {"html": {"href": "https://bitbucket.org/yeroinc/webapp/pull-requests/432"}},
+                    "source": {"branch": {"name": "feat/ex-484"}, "commit": {"hash": "def456"}},
+                },
+            },
+        )
+        data = json.loads(mod.QUEUE_CACHE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual([item["key"] for item in data["items"]], ["bitbucket:webapp#432"])
+
+        mod.dispatch_bitbucket_event(
+            "pullrequest:fulfilled",
+            {"repository": {"name": "webapp"}, "pullrequest": {"id": 432, "source": {"branch": {"name": "feat/ex-484"}}}},
+        )
+        data = json.loads(mod.QUEUE_CACHE_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(data["items"], [])
+
+    def test_cleanup_harness_state_removes_matching_branch_json(self) -> None:
+        import json
+
+        root = Path(self._tmpdir.name) / "agent-harnesses"
+        eventx_dir = root / "eventx-ui"
+        eventx_dir.mkdir(parents=True)
+        matched = eventx_dir / "a2b56166b872.json"
+        other = eventx_dir / "000000000000.json"
+        matched.write_text(json.dumps({"branch": "test/EX-483-tag-quota-usage", "repo": "/tmp/wt-483"}), encoding="utf-8")
+        other.write_text(json.dumps({"branch": "feat/EX-999-other", "repo": "/tmp/wt-999"}), encoding="utf-8")
+
+        with patch.object(mod, "HARNESS_STATE_ROOT", root):
+            removed = mod.cleanup_harness_state("test/EX-483-tag-quota-usage")
+        self.assertEqual(removed, 1)
+        self.assertFalse(matched.exists())
+        self.assertTrue(other.exists())
 
 
 if __name__ == "__main__":

@@ -29,6 +29,12 @@ PROJECT_YOUTRACK_PREFIXES = {
     "onetrick": ("OT-",),
     "13tenants": ("13T-",),
 }
+PROJECT_TICKET_PREFIXES = {
+    "eventx": ("EX-",),
+    "gruntt": ("GTT-",),
+    "onetrick": ("OT-",),
+    "13tenants": ("13T-",),
+}
 
 
 def filter_snapshot_for_project(snapshot, project):
@@ -196,8 +202,15 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
         observed.add(ticket)
         detail = recorded.astimezone().strftime("%b %d · %H:%M")
         pr_url = attempt.get("pr_url") or None
-        fallback_url = ticket_urls.get(ticket.upper()) or (
-            f"https://gruntt.youtrack.cloud/issue/{ticket.upper()}" if ticket.upper().startswith("OT-") else None
+        upper_ticket = ticket.upper()
+        fallback_url = ticket_urls.get(upper_ticket) or (
+            f"https://stayintheloop.atlassian.net/browse/{upper_ticket}"
+            if upper_ticket.startswith("EX-")
+            else (
+                f"https://gruntt.youtrack.cloud/issue/{upper_ticket}"
+                if upper_ticket.startswith(("OT-", "13T-", "GTT-"))
+                else None
+            )
         )
         groups[stage].append((
             ticket, attempt.get("summary") or attempt.get("branch"), detail,

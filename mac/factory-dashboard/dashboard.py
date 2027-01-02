@@ -26,6 +26,7 @@ from factory_status import active_cap_items, blocked_work, focus_epic_ids
 from factory_pipeline import (
     PHASES,
     PROJECT_REPOS,
+    PROJECT_TICKET_PREFIXES,
     PROJECT_YOUTRACK_PREFIXES,
     STAGES,
     TICKET,
@@ -278,26 +279,39 @@ def working_now_panel(project=None):
     elif is_lock_held(fix_dir / "run.lock") and project is None:
         entries.append(("Fixing PR", None, "pr-auto-fix", "Checking open PR threads", "running"))
 
-    if project in (None, "onetrick") and is_lock_held(pickup_dir / "run.lock"):
+    pickup_prefixes = (
+        tuple(prefix for prefixes in PROJECT_TICKET_PREFIXES.values() for prefix in prefixes)
+        if project is None
+        else PROJECT_TICKET_PREFIXES.get(project, ())
+    )
+    if pickup_prefixes and is_lock_held(pickup_dir / "run.lock"):
         attempts = read_snapshot(pickup_dir / "state.json").get("attempts") or {}
         in_prog = [
             (attempt.get("started_at") or "", ticket, attempt)
             for ticket, attempt in attempts.items()
-            if isinstance(attempt, dict) and attempt.get("status") == "in_progress"
+            if isinstance(attempt, dict)
+            and attempt.get("status") == "in_progress"
+            and ticket.upper().startswith(pickup_prefixes)
         ]
         if in_prog:
             _, ticket, attempt = max(in_prog)
-            detail = "coding"
+            agent_label = attempt.get("agent")
+            detail = f"{agent_label} · coding" if agent_label else "coding"
             try:
                 started_ts = dt.datetime.fromisoformat(attempt["started_at"]).timestamp()
-                detail = f"coding · {fmt_elapsed(started_ts)}"
+                detail = f"{detail} · {fmt_elapsed(started_ts)}"
             except (KeyError, TypeError, ValueError):
                 pass
-            entries.append(("Coding", f"https://gruntt.youtrack.cloud/issue/{ticket}", ticket, attempt.get("branch") or attempt.get("summary") or "", detail))
-        else:
+            ticket_url = (
+                f"https://stayintheloop.atlassian.net/browse/{ticket}"
+                if ticket.upper().startswith("EX-")
+                else f"https://gruntt.youtrack.cloud/issue/{ticket}"
+            )
+            entries.append(("Coding", ticket_url, ticket, attempt.get("branch") or attempt.get("summary") or "", detail))
+        elif project is None:
             entries.append(("Coding", None, "factory-pickup", "Preparing next ticket", "running"))
 
-    if project in (None, "onetrick") and is_lock_held(triage_dir / "run.lock"):
+    if (project is None or project in PROJECT_YOUTRACK_PREFIXES) and is_lock_held(triage_dir / "run.lock"):
         entries.append(("Triaging", None, "factory-triage", "Syncing YouTrack board", "running"))
 
     local_entries = []
@@ -429,7 +443,7 @@ def snapshot_revision():
         pickup / "state.json", Path.home() / ".config" / "factory-pickup" / "config.json",
         STATE / "pr-webhook" / "launchd.log",
         FLAGS_CACHE,
-        triage / "latest.json",
+        triage / "latest.json", triage / "eventx.json",
         audit / "latest.json", audit / "reports",
     ]
     for harness in HARNESSES:
@@ -519,8 +533,8 @@ def load_activity(project, snapshot, trees):
     raw_attempts = read_snapshot(pickup_dir / "state.json").get("attempts") or {}
     if project is None:
         pickup = raw_attempts
-    elif project in PROJECT_YOUTRACK_PREFIXES:
-        prefixes = PROJECT_YOUTRACK_PREFIXES[project]
+    elif project in PROJECT_TICKET_PREFIXES:
+        prefixes = PROJECT_TICKET_PREFIXES[project]
         pickup = {k: v for k, v in raw_attempts.items() if k.upper().startswith(prefixes)}
     else:
         pickup = None
@@ -666,8 +680,18 @@ def overview():
 def dashboard(project, phase=None):
     name = PROJECT_NAMES[project]
     has_youtrack = project in PROJECT_YOUTRACK_PREFIXES
-    raw_snapshot = read_snapshot(STATE / "factory-triage" / "latest.json") if has_youtrack else {}
-    snapshot = filter_snapshot_for_project(raw_snapshot, project) if has_youtrack else {}
+    has_jira = project == "eventx"
+    has_tracker = has_youtrack or has_jira
+    if has_youtrack:
+        raw_snapshot = read_snapshot(STATE / "factory-triage" / "latest.json")
+        snapshot = filter_snapshot_for_project(raw_snapshot, project)
+        tracker_label = "YouTrack triage"
+    elif has_jira:
+        snapshot = read_snapshot(STATE / "factory-triage" / "eventx.json")
+        tracker_label = "Jira"
+    else:
+        snapshot = {}
+        tracker_label = ""
     pickup_policy = load_pickup_policy() if has_youtrack else None
     raw_attempts = read_snapshot(STATE / "factory-pickup" / "state.json").get("attempts") or {}
     pickup = (
@@ -675,7 +699,7 @@ def dashboard(project, phase=None):
         if has_youtrack else None
     )
     issues = blocked_rows(snapshot, pickup_policy, pickup)
-    issue_empty = "No blocked work in the latest snapshot." if snapshot else "No Factory triage snapshot yet."
+    issue_empty = "No blocked work in the latest snapshot." if snapshot else f"No {tracker_label or 'triage'} snapshot yet."
     trees = [row for row in worktrees() if HARNESS_PROJECT[row[1].split("/")[0]] == project]
     tree_rows = []
     for updated, key, state in trees:
@@ -701,14 +725,15 @@ def dashboard(project, phase=None):
     active_items = active_rows(snapshot, pickup)
     counted_active = len(active_cap_items(snapshot))
     max_active = (pickup_policy or {}).get("max_active_tickets", DEFAULT_PICKUP_POLICY["max_active_tickets"])
-    active_list = '<ul class="attention-list">' + "".join(active_items) + "</ul>" if active_items else '<p class="empty">No active tickets in the latest triage snapshot.</p>'
+    active_cap_label = f" · pickup cap {counted_active}/{max_active}" if has_youtrack else ""
+    active_list = '<ul class="attention-list">' + "".join(active_items) + "</ul>" if active_items else '<p class="empty">No active tickets in the latest snapshot.</p>'
     active_section = f'''<section class="panel" id="active-work" data-live-panel><div class="panel-head"><div><h2>Active work</h2>
-    <p>{name} · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''} · pickup cap {counted_active}/{max_active}</p></div><span class="count">{len(active_items)}</span></div>
-    {active_list}</section>''' if has_youtrack else ""
+    <p>{name} · {tracker_label}{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''}{active_cap_label}</p></div><span class="count">{len(active_items)}</span></div>
+    {active_list}</section>''' if has_tracker else ""
     attention_section = f'''<section class="panel" id="attention" data-live-panel><div class="panel-head"><div><h2>Blocked work</h2>
-    <p>{name} · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''}</p></div><span class="count">{len(issues)}</span></div>
+    <p>{name} · {tracker_label}{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''}</p></div><span class="count">{len(issues)}</span></div>
     {'<p class="notice">The triage run recorded errors. The snapshot may be incomplete.</p>' if snapshot.get("errors") else ''}
-    {issue_list}</section>''' if has_youtrack else ""
+    {issue_list}</section>''' if has_tracker else ""
     worktree_section = f'''<section class="panel" id="worktrees" data-live-panel><div class="panel-head"><div><h2>Harness worktrees</h2>
     <p>Recorded checks and browser evidence</p></div><span class="count">{len(trees)}</span></div>
     {worktree_list}</section>''' if project in HARNESS_PROJECT.values() else ""

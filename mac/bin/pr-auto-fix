@@ -46,8 +46,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     ],
     "skip_drafts": True,
     "max_fix_rounds_per_pr": 2,
-    "agent": "codex",
+    "agent": "alternate",
+    "agents": ["codex", "agy"],
     "codex_model": "gpt-6.2-sol",
+    "codex_effort": "high",
+    "agy_model": "gemini-helium-high",
+    "agy_effort": "high",
     "ssh_identity_file": str(Path.home() / ".ssh" / "id_rsa"),
     "run_checks": True,
     "timeout_seconds": 600,
@@ -360,6 +364,9 @@ def fetch_github_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) 
           comments(last: 20) {
             nodes { id databaseId author { login } body }
           }
+          reviews(last: 10) {
+            nodes { id state author { login } body commit { oid } }
+          }
         }
       }
     }
@@ -419,6 +426,29 @@ def fetch_github_threads(pr: PullRequest, gh_env: dict[str, str] | None = None) 
                 is_top_level=True,
             )
         )
+    if not threads:
+        review_nodes = (pr_node.get("reviews") or {}).get("nodes") or []
+        head = (pr.head_sha or "").strip().lower()
+        for rev in reversed(review_nodes):
+            if str(rev.get("state") or "").upper() != "CHANGES_REQUESTED":
+                continue
+            rev_body = str(rev.get("body") or "").strip()
+            rev_oid = str((rev.get("commit") or {}).get("oid") or "").strip().lower()
+            if not rev_body or (head and rev_oid and not rev_oid.startswith(head[:7]) and not head.startswith(rev_oid[:7])):
+                continue
+            threads.append(
+                ReviewThread(
+                    thread_id=f"review:{rev['id']}",
+                    reply_target_id=str(rev.get("id") or ""),
+                    path="",
+                    line=None,
+                    author=str((rev.get("author") or {}).get("login") or ""),
+                    body=rev_body,
+                    already_handled=False,
+                    is_top_level=True,
+                )
+            )
+            break
     return threads
 
 
@@ -508,8 +538,23 @@ def build_agent_prompt(pr: PullRequest, threads: list[ReviewThread], deferred_to
     )
 
 
-def run_agent(config: dict[str, Any], wt_path: Path, prompt: str) -> dict[str, Any]:
-    agent = str(config.get("agent") or "codex")
+def pick_next_agent(config: dict[str, Any], state: dict[str, Any]) -> str:
+    configured = str(config.get("agent") or "alternate").strip().lower()
+    if configured and configured != "alternate":
+        return configured
+    pool = [str(a).strip().lower() for a in (config.get("agents") or ["codex", "agy"]) if str(a).strip()]
+    if not pool:
+        pool = ["codex", "agy"]
+    last = str(state.get("last_agent") or "").strip().lower()
+    chosen = pool[(pool.index(last) + 1) % len(pool)] if last in pool else pool[0]
+    state["last_agent"] = chosen
+    return chosen
+
+
+def run_agent(config: dict[str, Any], wt_path: Path, prompt: str, agent: str | None = None) -> dict[str, Any]:
+    agent = str(agent or config.get("agent") or "codex")
+    if agent == "alternate":
+        agent = "codex"
     timeout = int(config.get("timeout_seconds") or 600)
     with tempfile.TemporaryDirectory() as tmp:
         schema_path = Path(tmp) / "schema.json"
@@ -519,13 +564,20 @@ def run_agent(config: dict[str, Any], wt_path: Path, prompt: str) -> dict[str, A
             cmd = [
                 "codex", "exec",
                 "-m", str(config.get("codex_model") or "gpt-6.2-sol"),
+                "--effort", str(config.get("codex_effort") or "high"),
                 "--approve-for-me",
                 "--output-schema", str(schema_path),
                 "-o", str(out_path),
                 prompt,
             ]
         else:
-            cmd = ["agy", "--print", prompt]
+            cmd = [
+                "agy",
+                "--model", str(config.get("agy_model") or "gemini-helium-high"),
+                "--effort", str(config.get("agy_effort") or "high"),
+                "--dangerously-skip-permissions",
+                "--print", prompt,
+            ]
         res = run_cmd(cmd, cwd=wt_path, timeout=timeout)
         if res.returncode != 0:
             raise RuntimeError(f"{agent} exited {res.returncode}: {(res.stderr or res.stdout).strip()[:300]}")
@@ -940,7 +992,10 @@ def handle_pr(
         prompt = build_agent_prompt(pr, threads, deferred_topics=repo_deferred)
         if decision:
             prompt += f"\n## Human answer authorizing resumed automation\n{decision}\n"
-        agent_out = run_agent(config, wt_path, prompt)
+        agent = pick_next_agent(config, state)
+        save_state(state)
+        log(f"Using agent '{agent}' for {pr.state_key}")
+        agent_out = run_agent(config, wt_path, prompt, agent=agent)
         results_by_id = {str(r.get("thread_id")): r for r in agent_out.get("results") or [] if isinstance(r, dict)}
         human_items = []
         declined_threads: list[ReviewThread] = []
@@ -1090,7 +1145,10 @@ def handle_conflict_pr(
             "- Do NOT commit or push; the runner handles verification, commit, and push.\n"
             "- Return ONLY JSON matching the requested schema.\n"
         )
-        agent_out = run_agent(config, wt_path, prompt)
+        agent = pick_next_agent(config, state)
+        save_state(state)
+        log(f"Using agent '{agent}' for {pr.state_key}")
+        agent_out = run_agent(config, wt_path, prompt, agent=agent)
         results = [r for r in (agent_out.get("results") or []) if isinstance(r, dict)]
         first = results[0] if results else {}
         if first.get("decision") != "fixed":

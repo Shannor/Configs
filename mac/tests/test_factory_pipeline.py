@@ -134,3 +134,24 @@ class FactoryPipelineTests(unittest.TestCase):
         self.assertEqual(t13["focus_epics"], [])
 
         self.assertEqual(filter_snapshot_for_project(snapshot, "eventx"), {})
+
+    def test_reviewed_pr_suppresses_older_harness_started_entry(self):
+        now = dt.datetime(2027, 1, 2, 2, 45, tzinfo=dt.timezone.utc)
+        trees = [
+            ("2027-01-02T02:11:47+00:00", "eventx-ui/ex483", {"ticket_id": "EX-483", "branch": "test/EX-483", "stages": {"preflight": {"status": "pass"}}}),
+            ("2027-01-02T02:30:00+00:00", "eventx-ui/ex484", {"ticket_id": "EX-484", "branch": "feat/EX-484", "stages": {"preflight": {"status": "pass"}}}),
+        ]
+        reviews = {
+            "bitbucket:webapp#431": {
+                "title": "EX-483: Verify organizer-wide tag quota usage in scoped views",
+                "reviewed_at": "2027-01-02T02:16:55.109740+00:00",
+                "verdict": "Approve with comments",
+            },
+            "bitbucket:webapp#432": {
+                "title": "EX-484: Earlier review before resumed work",
+                "reviewed_at": "2027-01-02T02:00:00+00:00",
+                "verdict": "Approve with comments",
+            },
+        }
+        groups = pipeline_rows({}, trees, [], reviews, None, now)
+        self.assertEqual([row[0] for row in groups["Harness started"]], ["EX-484"])

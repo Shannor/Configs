@@ -2496,6 +2496,7 @@ def cmd_list(config: dict[str, Any], state: dict[str, Any], *, as_json: bool = F
                 "platform": pr.repo.platform,
                 "pr_id": pr.pr_id,
                 "title": pr.title,
+                "author": pr.author,
                 "url": pr.url,
                 "head_sha": pr.head_sha,
                 "source_branch": pr.source_branch,

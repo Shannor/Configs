@@ -29,7 +29,7 @@ FIXING_RE = re.compile(
     r"^\[(?P<ts>[^\]]+)\] Auto-fixing (?P<threads>\d+) thread\(s\) on (?P<key>\S+) \((?P<title>.*)\)\.\.\.$"
 )
 FIX_DONE_RE = re.compile(
-    r"^\[(?P<ts>[^\]]+)\] (?:Pushed auto-fix commit \S+ to|Paused automated review and fixes on|ERROR auto-fixing|Failed to \S+) (?P<key>\S+)"
+    r"^\[(?P<ts>[^\]]+)\] (?:Pushed auto-fix commit \S+ to|Paused automated review and fixes on|ERROR auto-fixing|Failed to \S+) (?P<key>\S+?):?(?=\s|$)"
 )
 TIMESTAMP_FMT = "%Y-%m-%d %H:%M:%S"
 
