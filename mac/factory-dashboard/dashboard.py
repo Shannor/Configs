@@ -34,7 +34,13 @@ FLAG_SERVICES = ("onetrick", "onetrickui")
 DEFAULT_PICKUP_POLICY = {"max_active_tickets": 2, "allow_subsystems": ["Backend", "UI"]}
 HERE = Path(__file__).resolve().parent
 PORT = 8765
-PROJECT_NAMES = {"eventx": "EventX", "gruntt": "Gruntt", "onetrick": "OneTrick"}
+PROJECT_NAMES = {
+    "eventx": "EventX",
+    "gruntt": "Gruntt",
+    "onetrick": "OneTrick",
+    "sattchel": "Sattchel",
+    "13tenants": "13 Tenants",
+}
 HARNESS_PROJECT = {"onetrick": "onetrick", "eventx-ui": "eventx"}
 HARNESSES = {harness: PROJECT_NAMES[project] for harness, project in HARNESS_PROJECT.items()}
 REPORT_NAME = re.compile(r"(?:SUMMARY|[\w.-]+)\.md")

@@ -7,7 +7,7 @@ from collections import defaultdict
 
 from factory_status import active_cap_items
 
-TICKET = re.compile(r"(?<![A-Z0-9])(?:OT|EX)-\d+(?![A-Z0-9])", re.IGNORECASE)
+TICKET = re.compile(r"(?<![A-Z0-9])(?:OT|EX|SAT|13T)-\d+(?![A-Z0-9])", re.IGNORECASE)
 PHASES = (
     ("ready", "Ready", ("Ready for pickup",)),
     ("agent", "Agent work", ("Agent working", "Harness started")),
@@ -21,8 +21,10 @@ PHASES = (
 STAGES = tuple(stage for _, _, stages in PHASES for stage in stages)
 PROJECT_REPOS = {
     "eventx": ("backend", "webapp", "mobile", "landing", "release-notes"),
-    "gruntt": ("landing-page", "cloudflare-gateway", "canonical-logger", "sattchel"),
+    "gruntt": ("landing-page", "cloudflare-gateway", "canonical-logger"),
     "onetrick": ("oneTrick", "oneTrickUI"),
+    "sattchel": ("sattchel",),
+    "13tenants": (),
 }
 
 
