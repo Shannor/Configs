@@ -51,6 +51,10 @@ class FactoryPipelineTests(unittest.TestCase):
         self.assertNotIn("PR open", refreshed)
         self.assertNotIn("Agent working", refreshed)
 
+        trees = [(now.isoformat(), "onetrick/abc123def456", {"ticket_id": "OT-3", "stages": {"preflight": {}}})]
+        after_merge = pipeline_rows({}, trees, [], {}, None, now, pickup=pickup, cached_at=now.timestamp())
+        self.assertNotIn("Harness started", after_merge)
+
     def test_recent_cleared_request_stays_visible_without_active_request(self):
         now = dt.datetime(2026, 12, 30, 23, 40, tzinfo=dt.timezone.utc)
         pr = {

@@ -160,6 +160,7 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
             stage = "Agent working" if running else "Pickup interrupted"
         elif status == "opened_pr" and attempt.get("pr_url"):
             if cached_at and cached_at >= recorded.timestamp():
+                observed.add(ticket)
                 continue
             stage = "PR open"
         elif status in ("needs_human", "failed"):
