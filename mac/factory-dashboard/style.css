@@ -72,6 +72,9 @@ h1 { font: 500 clamp(2.65rem, 7vw, 4.65rem)/.98 Georgia, serif; letter-spacing: 
 .working-panel { margin-bottom: 24px; }
 .working-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; background: #92815b; vertical-align: middle; }
 .working-dot.busy { background: #327253; box-shadow: 0 0 0 3px #dceee3; }
+.working-dot.local { background: #c47f17; box-shadow: 0 0 0 3px #f6ebd2; }
+.working-subgroup { border-top: 1px solid var(--line); }
+.working-subgroup h3 { margin: 0; padding: 11px 22px 0; font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
 .priority-group + .priority-group { border-top: 1px solid var(--line); }
 .priority-group h3 { margin: 0; padding: 12px 22px 0; font-size: .82rem; color: var(--muted); }
 .review-verdict { margin-top: 0; min-width: 0; overflow-wrap: anywhere; }

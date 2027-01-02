@@ -290,17 +290,50 @@ def working_now_panel(project=None):
     if project in (None, "onetrick") and is_lock_held(triage_dir / "run.lock"):
         entries.append(("Triaging", None, "factory-triage", "Syncing YouTrack board", "running"))
 
-    dot_cls = "working-dot busy" if entries else "working-dot"
+    local_entries = []
+    now_ts = time.time()
+    cutoff = 15 * 60
+    for updated, key, state in worktrees():
+        harness = key.split("/", 1)[0]
+        if project and HARNESS_PROJECT.get(harness) != project:
+            continue
+        if not updated:
+            continue
+        try:
+            updated_ts = dt.datetime.fromisoformat(updated).timestamp()
+        except (TypeError, ValueError):
+            continue
+        age_secs = now_ts - updated_ts
+        if not (0 <= age_secs <= cutoff):
+            continue
+        stages = state.get("stages") or {}
+        stage_summary = " · ".join(f"{name}: {s.get('status', '?')}" for name, s in stages.items() if isinstance(s, dict))
+        ticket = state.get("ticket_id") or state.get("branch") or HARNESSES.get(harness, harness)
+        branch = state.get("branch") or " / ".join(dict.fromkeys((state.get("branches") or {}).values()))
+        age_label = fmt_elapsed(updated_ts)
+        local_entries.append((key, ticket, branch, f"{stage_summary} · {age_label} ago" if stage_summary else f"{age_label} ago"))
+
+    total_count = len(entries) + len(local_entries)
+    dot_cls = "working-dot busy" if entries else ("working-dot local" if local_entries else "working-dot")
+    parts = []
     if entries:
         rows = "".join(
-            f'<li class="attention-row"><div class="issue-meta"><span class="pill">{h(kind)}</span>'
+            f'<li class="attention-row"><div class="issue-meta"><span class="pill flag-pill-on">{h(kind)}</span>'
             f'{outbound(url, label)}<span class="subtle review-verdict">{h(detail)}</span></div>'
             f'{f"<p class=\"issue-title\">{h(title)}</p>" if title else ""}</li>'
             for kind, url, label, title, detail in entries
         )
-        content = f'<ul class="attention-list">{rows}</ul>'
-    else:
-        content = '<p class="empty">All agents idle — watching PR review, PR auto-fix, and ticket pickup.</p>'
+        parts.append(f'<ul class="attention-list">{rows}</ul>')
+    if local_entries:
+        local_rows = "".join(
+            f'<li class="attention-row"><div class="issue-meta"><span class="pill">Local agent</span>'
+            f'<a class="ticket" href="/worktree/{h(key)}">{h(ticket)}</a>'
+            f'<span class="subtle review-verdict">{h(detail)}</span></div>'
+            f'{f"<p class=\"issue-title\">{h(branch)}</p>" if branch else ""}</li>'
+            for key, ticket, branch, detail in local_entries
+        )
+        parts.append(f'<div class="working-subgroup"><h3>Working locally (last 15m)</h3><ul class="attention-list">{local_rows}</ul></div>')
+    content = "".join(parts) or '<p class="empty">All agents idle — watching PR review, PR auto-fix, ticket pickup, and local harness activity.</p>'
     notices = []
     for provider, info in sorted(webhook_health(STATE / "pr-webhook" / "launchd.log").items()):
         detail = f" ({info['detail']})" if info.get("detail") else ""
@@ -309,7 +342,7 @@ def working_now_panel(project=None):
         )
     notice_html = "".join(notices)
     return f'''<section class="panel working-panel" id="working-now" data-live-panel>
-        <div class="panel-head"><h2><span class="{dot_cls}" aria-hidden="true"></span>Working now</h2><span class="count">{len(entries)}</span></div>
+        <div class="panel-head"><h2><span class="{dot_cls}" aria-hidden="true"></span>Working now</h2><span class="count">{total_count}</span></div>
         {notice_html}{content}</section>'''
 
 
