@@ -108,3 +108,24 @@ document.addEventListener("click", (event) => {
 });
 
 window.addEventListener("popstate", refreshPanels);
+
+function fmtCountdown(seconds) {
+  if (seconds <= 0) return "due now";
+  if (seconds < 60) return `next in ${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  if (mins < 60) return secs ? `next in ${mins}m ${String(secs).padStart(2, "0")}s` : `next in ${mins}m`;
+  const hours = Math.floor(mins / 60);
+  return `next in ${hours}h ${String(mins % 60).padStart(2, "0")}m`;
+}
+
+function tickCountdowns() {
+  const nowSec = Math.floor(Date.now() / 1000);
+  for (const el of document.querySelectorAll("[data-next-ts]")) {
+    const target = Number(el.dataset.nextTs);
+    if (Number.isFinite(target)) el.textContent = fmtCountdown(target - nowSec);
+  }
+}
+
+tickCountdowns();
+setInterval(tickCountdowns, 1000);

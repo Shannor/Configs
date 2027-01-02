@@ -706,17 +706,18 @@ def fmt_schedule(plist):
 
 def fmt_next_run(plist, pid, log_path):
     if pid:
-        return "running now" if not plist.get("KeepAlive") else "always on"
+        return ("running now" if not plist.get("KeepAlive") else "always on"), None
     now = dt.datetime.now().astimezone()
     interval = plist.get("StartInterval")
     if isinstance(interval, int) and interval > 0 and log_path:
         path = Path(log_path)
         if path.is_file():
             try:
-                remaining = int(round((path.stat().st_mtime + interval) - time.time()))
+                target_ts = path.stat().st_mtime + interval
+                remaining = int(round(target_ts - time.time()))
                 if remaining <= 0:
-                    return "due now"
-                return f"next in {fmt_elapsed(time.time() - remaining)}"
+                    return "due now", target_ts
+                return f"next in {fmt_elapsed(time.time() - remaining)}", target_ts
             except OSError:
                 pass
     cal = plist.get("StartCalendarInterval")
@@ -730,11 +731,13 @@ def fmt_next_run(plist, pid, log_path):
             target += dt.timedelta(days=1)
         upcoming.append(target)
     if upcoming:
-        delta = max(0, int((min(upcoming) - now).total_seconds()))
+        next_dt = min(upcoming)
+        target_ts = next_dt.timestamp()
+        delta = max(0, int((next_dt - now).total_seconds()))
         hours, rem = divmod(delta, 3600)
         mins = rem // 60
-        return f"next in {hours}h {mins:02d}m" if hours else f"next in {mins}m"
-    return ""
+        return (f"next in {hours}h {mins:02d}m" if hours else f"next in {mins}m"), target_ts
+    return "", None
 
 
 def last_log_summary(path_str):
@@ -795,7 +798,7 @@ def jobs_page():
         prog_args = " ".join(str(a) for a in (data.get("ProgramArguments") or []))
         log_path = str(data.get("StandardOutPath") or data.get("StandardErrorPath") or "")
         log_updated, log_tail = last_log_summary(log_path)
-        next_run = fmt_next_run(data, pid, log_path) if label in loaded else ""
+        next_run, next_ts = fmt_next_run(data, pid, log_path) if label in loaded else ("", None)
         meta = [f'<span class="ticket">{h(short_name)}</span>', status_pill]
         if symlink_pill:
             meta.append(symlink_pill)
@@ -803,7 +806,8 @@ def jobs_page():
             meta.append(f'<span class="subtle">{h(exit_note)}</span>')
         meta.append(f'<span class="subtle">{h(schedule)}</span>')
         if next_run:
-            meta.append(f'<span class="mono">{h(next_run)}</span>')
+            ts_attr = f' data-next-ts="{int(next_ts)}"' if next_ts else ""
+            meta.append(f'<span class="mono"{ts_attr}>{h(next_run)}</span>')
         detail_lines = []
         if prog_args:
             detail_lines.append(f'<p class="subtle path">{h(prog_args)}</p>')
