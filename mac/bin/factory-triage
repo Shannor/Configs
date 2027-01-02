@@ -162,22 +162,40 @@ def issue_url(base_url: str, issue_id: str) -> str:
     return f"{base_url.rstrip('/')}/issue/{issue_id}"
 
 
+def configured_projects(config: dict[str, Any]) -> list[str]:
+    projects = config.get("projects")
+    if isinstance(projects, list):
+        cleaned = [str(p).strip() for p in projects if str(p).strip()]
+        if cleaned:
+            return list(dict.fromkeys(cleaned))
+    single = str(config.get("project") or "OT").strip()
+    return [single] if single else ["OT"]
+
+
 def fetch_unresolved_issues(config: dict[str, Any]) -> list[dict[str, Any]]:
-    project = config["project"]
-    res = run_yt(
-        config["youtrack_bin"],
-        [
-            "issue", "list",
-            "--query", f"project: {project} #Unresolved",
-            "--fields", "idReadable,summary,description,tags(name),customFields(name,value(name))",
-            "--json",
-            "--quiet",
-        ],
-    )
-    if res.returncode != 0:
-        raise RuntimeError(f"youtrack issue list failed: {res.stderr.strip() or res.stdout.strip()}")
-    data = json.loads(res.stdout)
-    return data if isinstance(data, list) else []
+    issues: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for project in configured_projects(config):
+        res = run_yt(
+            config["youtrack_bin"],
+            [
+                "issue", "list",
+                "--query", f"project: {project} #Unresolved",
+                "--fields", "idReadable,summary,description,tags(name),customFields(name,value(name))",
+                "--json",
+                "--quiet",
+            ],
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"youtrack issue list failed for {project}: {res.stderr.strip() or res.stdout.strip()}")
+        data = json.loads(res.stdout)
+        if isinstance(data, list):
+            for item in data:
+                iid = str(item.get("idReadable") or "")
+                if iid and iid not in seen_ids:
+                    seen_ids.add(iid)
+                    issues.append(item)
+    return issues
 
 
 def fetch_links(config: dict[str, Any], issue_id: str) -> list[dict[str, Any]]:
@@ -476,9 +494,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         started = time.monotonic()
+        projects = configured_projects(config)
+        projects_label = ", ".join(projects)
         trigger_info = f"trigger={args.trigger}" + (f" ticket={args.ticket}" if args.ticket else "")
         if not args.json:
-            log(f"Starting factory-triage ({config['project']}, {trigger_info}, dry_run={args.dry_run})")
+            log(f"Starting factory-triage ({projects_label}, {trigger_info}, dry_run={args.dry_run})")
 
         issues = fetch_unresolved_issues(config)
         by_id = {str(i["idReadable"]): i for i in issues if i.get("idReadable")}
@@ -526,7 +546,8 @@ def main(argv: list[str] | None = None) -> int:
             "ticket": args.ticket,
             "dry_run": args.dry_run,
             "snapshot_only": args.snapshot_only,
-            "project": config["project"],
+            "project": projects_label,
+            "projects": projects,
             "elapsed_seconds": elapsed,
             **plan,
             "errors": errors,

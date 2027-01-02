@@ -136,6 +136,21 @@ class FactoryTriageTests(unittest.TestCase):
         ot302 = next(n for n in plan["needs_detail"] if n["id"] == "OT-302")
         self.assertIn("UI ticket missing ## User journey", ot302["readiness"]["missing"])
 
+    def test_fetch_unresolved_issues_supports_multiple_projects(self) -> None:
+        cfg = dict(self.config, projects=["OT", "13T"])
+        self.assertEqual(ft.configured_projects(cfg), ["OT", "13T"])
+        self.assertEqual(ft.configured_projects(self.config), ["OT"])
+
+        responses = [
+            type("Res", (), {"returncode": 0, "stdout": json.dumps([make_issue("OT-1", "Ready")]), "stderr": ""})(),
+            type("Res", (), {"returncode": 0, "stdout": json.dumps([make_issue("13T-1", "Ready", subsystem="Landing")]), "stderr": ""})(),
+        ]
+        with patch.object(ft, "run_yt", side_effect=responses) as mock_yt:
+            issues = ft.fetch_unresolved_issues(cfg)
+
+        self.assertEqual([i["idReadable"] for i in issues], ["OT-1", "13T-1"])
+        self.assertEqual(mock_yt.call_count, 2)
+
     def test_find_new_human_reviews_diffs_against_previous_snapshot(self) -> None:
         previous = {"human_review": [{"id": "OT-172"}]}
         current = [{"id": "OT-172"}, {"id": "OT-173"}, {"id": "OT-174"}]
