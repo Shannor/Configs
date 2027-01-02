@@ -463,6 +463,7 @@ def run_agent(config: dict[str, Any], wt_path: Path, prompt: str, agent: str | N
                 "agy",
                 "--model", str(config.get("agy_model") or "gemini-helium-high"),
                 "--effort", str(config.get("agy_effort") or "high"),
+                "--json-schema", str(schema_path),
                 "--dangerously-skip-permissions",
                 "--print", prompt,
             ]
@@ -617,6 +618,8 @@ def main(argv: list[str] | None = None) -> int:
             prompt = build_agent_prompt(row, branch, wt_path, config)
             result = run_agent(config, wt_path, prompt, agent=agent)
             status = str(result.get("status") or "failed")
+            if status == "pr_opened":
+                status = "opened_pr"
             pr_url = str(result.get("pr_url") or "")
             summary = str(result.get("summary") or "")
         except Exception as exc:
