@@ -257,7 +257,9 @@ def build_agent_prompt(row: dict[str, Any], branch: str, repo_path: Path, config
         "6. Open a PR targeting `main` as `1-trick-ticket-bot[bot]` referencing ONLY this ticket ID "
         f"(`Closes [{tid}]({url})`). Do NOT mention parent, sibling, or follow-up OT-* IDs.\n"
         "7. If blocked by missing requirements, credentials, or unexpected ambiguity, do NOT force a PR — "
-        "return status `needs_human` with a concise explanation in `summary`.\n"
+        "return status `needs_human` with a concise plain-English `summary` following `human-handoffs`: "
+        "start with importance (`Blocker`, `Important`, or `Low`) + user impact, ask 1 simple question with no jargon, "
+        "give 2 short numbered options (recommended first), and tuck file paths/codes under `Details:` at the end.\n"
         "8. Return ONLY JSON matching the requested schema."
     )
 
