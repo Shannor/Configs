@@ -8,6 +8,8 @@
     ["agent", "pr", "forward"],
     ["pr", "review", "forward"],
     ["review", "outcome", "forward"],
+    ["outcome", "signoff", "signoff"],
+    ["outcome", "human", "hold"],
     ["review", "changes", "route"],
     ["changes", "pr", "return"],
     ["agent", "pickup", "retry"],
@@ -49,6 +51,12 @@
       style: {
         "line-color": "#caabe9", "target-arrow-color": "#caabe9", "source-arrow-shape": "triangle",
         "source-arrow-color": "#caabe9",
+      },
+    },
+    {
+      selector: ".signoff",
+      style: {
+        "line-color": "#7fd4c1", "target-arrow-color": "#7fd4c1",
       },
     },
   ];

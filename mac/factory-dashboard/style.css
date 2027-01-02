@@ -48,6 +48,7 @@ h1 { font: 500 clamp(2.65rem, 7vw, 4.65rem)/.98 Georgia, serif; letter-spacing: 
 .step-pickup { grid-row: 2; grid-column: 2; }
 .step-human { grid-row: 2; grid-column: 3; }
 .step-changes { grid-row: 2; grid-column: 4; }
+.step-signoff { grid-row: 2; grid-column: 5; }
 .pipeline-step { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 9px; min-height: 58px; padding: 8px 10px; border: 1px solid #48685a; border-radius: 8px; background: #20372d; color: #f1f6ee; text-decoration: none; pointer-events: auto; transition: background .15s, border-color .15s; }
 .pipeline-step:hover, .pipeline-step[aria-current] { border-color: #a7e4b9; background: #2b4939; }
 .pipeline-step:focus-visible { outline-color: #cbf3d4; }
@@ -60,6 +61,9 @@ h1 { font: 500 clamp(2.65rem, 7vw, 4.65rem)/.98 Georgia, serif; letter-spacing: 
 .step-human .pipeline-step strong { background: #514062; color: #eddafa; }
 .step-human .pipeline-step:hover, .step-human .pipeline-step[aria-current] { border-color: #e9caff; }
 .step-changes .pipeline-step:hover, .step-changes .pipeline-step[aria-current] { border-color: #ffd094; }
+.step-signoff .pipeline-step { background: #1e3836; border-color: #4f9487; }
+.step-signoff .pipeline-step strong { background: #2c5750; color: #c7f5ea; }
+.step-signoff .pipeline-step:hover, .step-signoff .pipeline-step[aria-current] { border-color: #8ee8d4; }
 .pipeline-legend { display: flex; flex-wrap: wrap; gap: 9px 21px; margin: 0; padding: 12px 20px; border-top: 1px solid #354b41; list-style: none; color: #d1dfd5; background: #1c3026; font-size: .76rem; }
 .pipeline-legend li { display: inline-flex; align-items: center; gap: 7px; }
 .pipeline-legend li::before { content: ""; width: 20px; border-top: 2px solid #91c7a7; }
@@ -137,6 +141,7 @@ h2 { font-size: 1.13rem; letter-spacing: -.025em; }
   .step-pickup { grid-area: 2 / 2; }
   .step-human { grid-area: 3 / 2; }
   .step-changes { grid-area: 4 / 2; }
+  .step-signoff { grid-area: 5 / 2; }
   .pipeline-step { min-height: 50px; gap: 5px; padding: 6px; }
   .pipeline-label { font-size: .74rem; }
   .pipeline-step strong { min-width: 23px; height: 24px; font-size: .8rem; }

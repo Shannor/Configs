@@ -51,6 +51,17 @@ PROJECT_NAMES = {
     "onetrick": "OneTrick",
     "13tenants": "13 Tenants",
 }
+PIPELINE_STEPS = (
+    ("ready", "Pickup", "Ready tickets"),
+    ("agent", "Agent runs", "Runner and harness activity"),
+    ("pr", "PR & CI", "Open PRs and checks"),
+    ("review", "Automated review", "Queued and running"),
+    ("handoff", "Handoff", "Review outcomes and decisions"),
+)
+PIPELINE_DETAIL = {key: (name, stages) for key, name, stages in PHASES} | {
+    "handoff": ("Handoff", ("Needs human review", "Ready for sign-off", "Reviewed")),
+    "all": ("All stages", STAGES),
+}
 HARNESS_PROJECT = {"onetrick": "onetrick", "eventx-ui": "eventx"}
 HARNESSES = {harness: PROJECT_NAMES[project] for harness, project in HARNESS_PROJECT.items()}
 REPORT_NAME = re.compile(r"(?:SUMMARY|[\w.-]+)\.md")
@@ -410,7 +421,7 @@ def up_next_panel(project=None, limit=3):
     prio_order = {"show-stopper": 0, "critical": 1, "major": 2, "normal": 3, "minor": 4}
 
     ready_rows = []
-    if project in (None, "onetrick", "13tenants"):
+    if project is None or project in PROJECT_YOUTRACK_PREFIXES:
         yt = read_snapshot(STATE / "factory-triage" / "latest.json")
         if project:
             yt = filter_snapshot_for_project(yt, project)
@@ -535,17 +546,17 @@ def snapshot_revision():
     )
 
 
-def page(title, body, project=None, *, live=False):
+def page(title, body, project=None, *, live=False, pipeline=False):
     project_links = "".join(
         f'<a href="/{key}"' + (' aria-current="page"' if key == project else '') + f'>{name}</a>'
         for key, name in PROJECT_NAMES.items()
-    )
+    ) if not pipeline else ""
     jobs_current = ' aria-current="page"' if project == "jobs" else ""
     live_script = '<script src="/live.js" defer></script>' if live else ""
     graph_scripts = (
         '<script src="/vendor/cytoscape-3.35.1.min.js" defer></script>'
         '<script src="/pipeline.js" defer></script>'
-        if live and project else ""
+        if pipeline else ""
     )
     live_status = '<span id="live-status" role="status" hidden></span>' if live else ""
     return f'''<!doctype html>
@@ -554,8 +565,8 @@ def page(title, body, project=None, *, live=False):
 <title>{h(title)} · Factory desk</title><link rel="stylesheet" href="/style.css">{graph_scripts}{live_script}</head>
 <body><header class="topbar"><div class="shell bar-inner">
 <a class="brand" href="/"><span class="mark" aria-hidden="true"></span>Factory desk</a>
-<nav aria-label="Projects">{project_links}<a href="/jobs"{jobs_current}>Jobs</a><a href="/#audits">Audits</a></nav>{live_status}
-</div></header><main class="shell">{body}</main></body></html>'''
+<nav aria-label="Factory navigation">{project_links}<a href="/jobs"{jobs_current}>Jobs</a><a href="/#audits">Audits</a></nav>{live_status}
+</div></header><main class="shell{' pipeline-shell' if pipeline else ''}">{body}</main></body></html>'''
 
 
 def load_activity(project, snapshot, trees):
@@ -622,7 +633,7 @@ def load_activity(project, snapshot, trees):
     return groups, cached_at
 
 
-def review_priority(groups, snapshot):
+def human_handoff_rows(groups, snapshot):
     handoffs = list(groups.get("Needs human review", []))
     handed_off_tickets = {row[0] for row in handoffs if row[0]}
     for issue in snapshot.get("human_review", []):
@@ -630,6 +641,12 @@ def review_priority(groups, snapshot):
         if ticket and ticket not in handed_off_tickets:
             handoffs.append((ticket, issue.get("summary"), "Ticket handoff", issue.get("url"), None, None))
             handed_off_tickets.add(ticket)
+    return handoffs
+
+
+def review_priority(groups):
+    handoffs = groups.get("Needs human review", [])
+    handed_off_tickets = {row[0] for row in handoffs if row[0]}
     approvals = [
         row for row in (*groups.get("Ready for sign-off", []), *groups.get("Reviewed", []))
         if row[2] in ("Approve", "Approve with comments") and row[0] not in handed_off_tickets
@@ -656,29 +673,63 @@ def review_priority(groups, snapshot):
         sections.append(f'<section class="priority-group"><h3>Ready to merge</h3><ul class="attention-list">{rows(approvals[:3])}</ul>{more}</section>')
     content = "".join(sections) or '<p class="empty">No handoffs or approved PRs in the current snapshots.</p>'
     return f'''<section class="panel priority-panel" id="your-review" data-live-panel>
-        <div class="panel-head"><h2>Needs your review</h2><span class="count">{len(handoffs) + len(approvals)}</span></div>
+        <div class="panel-head"><h2>Needs you</h2><span class="count">{len(handoffs) + len(approvals)}</span></div>
         {content}</section>'''
 
 
-def activity_panel(project, groups, cached_at, phase, *, urls=None):
-    selected_name = "All stages"
-    selected_stages = STAGES
+def pipeline_url(project, phase=None):
+    path = f'/{project or ""}'
+    return f"{path}?phase={phase}" if phase else path
+
+
+def pipeline_intro(project, phase):
+    scopes = [(None, "All projects"), *PROJECT_NAMES.items()]
+    links = "".join(
+        f'<a href="{pipeline_url(key, phase)}"'+ (' aria-current="page"' if key == project else "") + f'>{label}</a>'
+        for key, label in scopes
+    )
+    return f'''<section class="intro pipeline-intro"><div><h1>Factory pipeline</h1>
+        <p>See where automation is running and where it needs a hand.</p></div>
+        <nav class="project-scope" aria-label="Project scope">{links}</nav></section>'''
+
+
+def pipeline_strip(project, groups, phase):
+    steps = []
+    for key, name, description in PIPELINE_STEPS:
+        _, stage_names = PIPELINE_DETAIL[key]
+        count = sum(len(groups.get(stage, [])) for stage in stage_names)
+        current = ' aria-current="true"' if phase == key else ""
+        steps.append(f'''<li><a class="pipeline-step" href="{pipeline_url(project, key)}"{current}>
+            <strong>{count}<span class="sr-only"> items in </span></strong>
+            <span><span class="pipeline-label">{name}</span><small class="pipeline-caption">{description}</small></span></a></li>''')
+    exceptions = []
+    for key in ("pickup", "changes"):
+        name, stages = PIPELINE_DETAIL[key]
+        count = sum(len(groups.get(stage, [])) for stage in stages if stage != "Recent change requests")
+        recent = len(groups.get("Recent change requests", [])) if key == "changes" else 0
+        if count or recent or phase == key:
+            label = f"{name} ({count}{f', {recent} recent' if recent else ''})"
+            current = ' aria-current="true"' if phase == key else ""
+            exceptions.append(f'<a href="{pipeline_url(project, key)}"{current}>{label}</a>')
+    current = ' aria-current="true"' if phase == "all" else ""
+    return f'''<section class="pipeline-strip" id="pipeline" data-live-panel aria-labelledby="pipeline-heading">
+        <div class="pipeline-heading"><h2 id="pipeline-heading">Work by stage</h2><div class="pipeline-links">
+        {''.join(exceptions)}<a href="{pipeline_url(project, 'all')}"{current}>All stages</a></div></div>
+        <ol class="pipeline-flow">{"".join(steps)}</ol></section>'''
+
+
+def pipeline_map(project, groups, phase):
     steps = []
     for key, name, stage_names in PHASES:
         count = sum(len(groups.get(stage, [])) for stage in stage_names if stage != "Recent change requests")
         recent = len(groups.get("Recent change requests", [])) if key == "changes" else 0
         history_label = f'<span class="pipeline-history">{recent} recent</span>' if recent else ""
-        target = f'/{project}?phase={key}'
-        current = ""
-        if phase == key:
-            selected_name, selected_stages = name, stage_names
-            current = ' aria-current="true"'
-        steps.append(f'''<li class="step-{key}"><a class="pipeline-step" data-stage="{key}" href="{target}"{current}>
+        current = ' aria-current="true"' if phase == key else ""
+        steps.append(f'''<li class="step-{key}"><a class="pipeline-step" data-stage="{key}" href="{pipeline_url(project, key)}"{current}>
             <strong>{count}<span class="sr-only"> items in </span></strong>
             <span class="pipeline-label">{h(name)}</span>{history_label}</a></li>''')
-    chart = f'''<section class="pipeline" id="pipeline" data-live-panel aria-labelledby="pipeline-heading">
-        <div class="pipeline-heading"><h2 id="pipeline-heading">Factory pipeline</h2>
-        <a href="/{project}">All stages</a></div>
+    return f'''<section class="panel pipeline-detail" id="pipeline-detail" data-live-panel>
+        <details class="more" data-disclosure="pipeline-map"><summary>Detailed pipeline map</summary>
         <div class="pipeline-map">
             <div class="pipeline-topology">
                 <div class="pipeline-canvas" data-pipeline-canvas aria-hidden="true"></div>
@@ -689,32 +740,29 @@ def activity_panel(project, groups, cached_at, phase, *, urls=None):
                 <li class="legend-forward">Forward</li><li class="legend-return">Return to work</li>
                 <li class="legend-human">Human hold</li>
             </ul>
-        </div></section>'''
-    sections = []
+        </div></details></section>'''
+
+
+def activity_panel(groups, phase, *, urls=None):
+    selected_name, selected_stages = PIPELINE_DETAIL[phase]
+    selected_name = next((name for key, name, _ in PIPELINE_STEPS if key == phase), selected_name)
+    rows = []
     for stage in selected_stages:
-        if stage not in groups:
-            continue
-        rows = []
-        for ticket, title, detail, url, worktree, pr_label in groups[stage]:
+        for ticket, title, detail, url, worktree, pr_label in groups.get(stage, []):
             link = outbound(url, pr_label or ticket)
             if worktree:
-                link = f'<a class="ticket" href="/worktree/{worktree}">Worktree</a>'
-            meta = f'{h(ticket)} · ' if ticket and (worktree or pr_label) else ""
-            rows.append(f'''<li class="attention-row"><div class="issue-meta">{meta}{link}</div>
-                <p class="issue-title">{h(title)}</p>
+                ticket_url = (urls or {}).get(ticket.upper()) if ticket else None
+                link = f'{outbound(ticket_url, ticket)}<a class="ticket" href="/worktree/{h(worktree)}">Worktree</a>'
+            meta = f'<span class="ticket">{h(ticket)}</span>' if ticket and pr_label and not worktree else ""
+            rows.append(f'''<li class="attention-row"><div class="issue-meta">{meta}{link}<span class="pill">{h(stage)}</span></div>
+                {f'<p class="issue-title">{h(title)}</p>' if title else ''}
                 {f'<p class="subtle">{link_tickets(short_detail(detail), urls)}</p>' if detail else ''}</li>''')
-        expanded = " open" if phase or stage in ("Reviewing now", "Needs human review", "Changes requested", "Harness started", "Agent working") else ""
-        disclosure = stage.casefold().replace(" ", "-")
-        sections.append(f'''<details class="more activity-group" data-disclosure="{disclosure}"{expanded}>
-            <summary>{stage} <span class="count">{len(rows)}</span></summary>
-            <ul class="attention-list">{"".join(rows)}</ul></details>''')
-    stages = "".join(sections) or '<p class="empty">No activity in this view from the saved snapshots.</p>'
-    description = {
-        "human": "Automation is paused on these items until you provide an answer.",
-        "changes": "PRs waiting on fixes. Agents can address these without a human hold.",
-    }.get(phase, f"Observed activity · PR cache: {cached_at}")
-    return chart, f'''<section class="panel" id="activity" data-live-panel><div class="panel-head"><div><h2>{selected_name}</h2>
-        <p>{description}</p></div></div>{stages}</section>'''
+    body = f'<ul class="attention-list">{"".join(rows[:6])}</ul>' if rows else '<p class="empty">No activity in this stage in the saved snapshots.</p>'
+    if len(rows) > 6:
+        body += f'''<details class="more" data-disclosure="more-activity-{phase}"><summary>Show {len(rows) - 6} more</summary>
+            <ul class="attention-list">{"".join(rows[6:])}</ul></details>'''
+    return f'''<section class="panel" id="activity" data-live-panel><div class="panel-head"><h2>{selected_name}</h2>
+        <span class="count">{len(rows)}</span></div>{body}</section>'''
 
 
 def audit_history():

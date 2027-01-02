@@ -189,6 +189,16 @@ class FactoryPickupTests(unittest.TestCase):
         self.assertIsNone(row)
         self.assertIn("skip_tickets", reason)
 
+    def test_parse_agent_output_unwraps_agy_envelope(self) -> None:
+        raw = '{"status":"SUCCESS","structured_output":{"status":"opened_pr","pr_url":"https://example.com/pr/1","branch":"feat/x","summary":"done"}}'
+        parsed = fp.parse_agent_output("agy", raw)
+        self.assertEqual(parsed["status"], "opened_pr")
+        self.assertEqual(parsed["pr_url"], "https://example.com/pr/1")
+
+        fallback = '{"status":"SUCCESS","response":"```json\\n{\\"status\\":\\"needs_human\\",\\"pr_url\\":\\"\\",\\"branch\\":\\"feat/y\\",\\"summary\\":\\"need input\\"}\\n```"}'
+        parsed_fallback = fp.parse_agent_output("agy", fallback)
+        self.assertEqual(parsed_fallback["status"], "needs_human")
+
 
 if __name__ == "__main__":
     unittest.main()

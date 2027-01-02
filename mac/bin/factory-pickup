@@ -463,6 +463,7 @@ def run_agent(config: dict[str, Any], wt_path: Path, prompt: str, agent: str | N
                 "agy",
                 "--model", str(config.get("agy_model") or "gemini-helium-high"),
                 "--effort", str(config.get("agy_effort") or "high"),
+                "--output-format", "json",
                 "--json-schema", str(schema_path),
                 "--dangerously-skip-permissions",
                 "--print", prompt,
@@ -471,10 +472,26 @@ def run_agent(config: dict[str, Any], wt_path: Path, prompt: str, agent: str | N
         if res.returncode != 0:
             raise RuntimeError(f"{agent} exited {res.returncode}: {(res.stderr or res.stdout)[-500:]}")
         raw = out_path.read_text(encoding="utf-8") if out_path.is_file() else res.stdout
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not match:
-            raise RuntimeError(f"{agent} did not return valid JSON")
-        return json.loads(match.group(0))
+        return parse_agent_output(agent, raw)
+
+
+def parse_agent_output(agent: str, raw: str) -> dict[str, Any]:
+    match = re.search(r"\{.*\}", raw, re.DOTALL)
+    if not match:
+        raise RuntimeError(f"{agent} did not return valid JSON")
+    parsed = json.loads(match.group(0))
+    if isinstance(parsed, dict) and isinstance(parsed.get("structured_output"), dict):
+        return parsed["structured_output"]
+    if isinstance(parsed, dict) and isinstance(parsed.get("response"), str) and "pr_url" not in parsed:
+        inner = re.search(r"\{.*\}", parsed["response"], re.DOTALL)
+        if inner:
+            try:
+                inner_parsed = json.loads(inner.group(0))
+                if isinstance(inner_parsed, dict):
+                    return inner_parsed
+            except json.JSONDecodeError:
+                pass
+    return parsed
 
 
 def refresh_snapshot_for_ticket(config: dict[str, Any], ticket_id: str) -> None:

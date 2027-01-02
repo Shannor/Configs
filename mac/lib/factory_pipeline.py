@@ -14,6 +14,7 @@ PHASES = (
     ("pr", "PR & CI", ("Draft PR", "PR open", "Waiting for CI")),
     ("review", "Review", ("Reviewing now", "Review queued")),
     ("outcome", "Reviewed", ("Reviewed",)),
+    ("signoff", "Human sign-off", ("Ready for sign-off",)),
     ("changes", "Changes requested", ("Changes requested", "Recent change requests")),
     ("human", "Human review", ("Needs human review",)),
     ("pickup", "Pickup issues", ("Pickup failed", "Pickup interrupted")),
@@ -26,6 +27,7 @@ PROJECT_REPOS = {
     "13tenants": ("landing-site",),
 }
 PROJECT_YOUTRACK_PREFIXES = {
+    "gruntt": ("GTT-",),
     "onetrick": ("OT-",),
     "13tenants": ("13T-",),
 }
@@ -89,6 +91,8 @@ def review_stage(pr, review, active, handoff=None):
         verdict = review.get("verdict") or pr.get("verdict")
         if verdict == "Request changes":
             return "Changes requested", "Automated review requested fixes"
+        if verdict in ("Approve", "Approve with comments") and not reason.startswith("ci-"):
+            return "Ready for sign-off", verdict
         if verdict and not reason.startswith("ci-"):
             return "Reviewed", verdict
     if reason.startswith("ci-"):

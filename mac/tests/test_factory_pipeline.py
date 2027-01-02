@@ -25,7 +25,7 @@ class FactoryPipelineTests(unittest.TestCase):
     def test_change_requests_stay_distinct_from_approvals_and_human_handoffs(self):
         pr = {"key": "github:oneTrick#42", "head_sha": "current"}
         approved = {"head_sha": "current", "verdict": "Approve", "status": "reviewed"}
-        self.assertEqual(review_stage(pr, approved, None)[0], "Reviewed")
+        self.assertEqual(review_stage(pr, approved, None)[0], "Ready for sign-off")
         self.assertEqual(review_stage(dict(pr, changes_requested=True), approved, None)[0], "Changes requested")
         self.assertEqual(review_stage(pr, dict(approved, verdict="Request changes"), None)[0], "Changes requested")
         self.assertEqual(review_stage(pr, dict(approved, human_review_required=True), None)[0], "Needs human review")
@@ -63,7 +63,7 @@ class FactoryPipelineTests(unittest.TestCase):
         }
         reviews = {pr["key"]: {"head_sha": "new", "verdict": "Approve", "status": "reviewed"}}
         groups = pipeline_rows({}, [], [pr], reviews, None, now)
-        self.assertIn("Reviewed", groups)
+        self.assertIn("Ready for sign-off", groups)
         self.assertNotIn("Changes requested", groups)
         self.assertEqual(groups["Recent change requests"][0][-1], "oneTrickUI#169")
 
