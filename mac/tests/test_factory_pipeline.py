@@ -32,6 +32,16 @@ class FactoryPipelineTests(unittest.TestCase):
         self.assertEqual(review_stage(dict(pr, reason="ci-failed"), approved, None)[0], "Waiting for CI")
         self.assertEqual(review_stage(pr, dict(approved, status="review_complete"), None)[0], "PR open")
 
+    def test_failed_final_review_and_explicit_question_go_to_different_human_queues(self):
+        pr = {"key": "github:oneTrick#42", "head_sha": "current", "changes_requested": True}
+        review = {"head_sha": "current", "verdict": "Request changes", "handed_off": True}
+        hold = {"status": "held", "source": "review", "reason": "Fix the remaining regression"}
+        self.assertEqual(review_stage(pr, review, None, hold), ("Needs human fix", hold["reason"]))
+        self.assertEqual(review_stage(pr, review, None)[0], "Needs human fix")
+        self.assertEqual(review_stage(pr, dict(review, human_review_required=True), None, hold)[0], "Needs human review")
+        self.assertEqual(review_stage(pr, review, None, dict(hold, source="auto-fix"))[0], "Needs human review")
+        self.assertEqual(review_stage(dict(pr, head_sha="new"), review, None, hold)[0], "Needs human review")
+
     def test_pickup_lock_only_marks_latest_attempt_active(self):
         now = dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone.utc)
         earlier = (now - dt.timedelta(minutes=2)).isoformat()
@@ -66,6 +76,16 @@ class FactoryPipelineTests(unittest.TestCase):
         self.assertIn("Ready for sign-off", groups)
         self.assertNotIn("Changes requested", groups)
         self.assertEqual(groups["Recent change requests"][0][-1], "oneTrickUI#169")
+
+    def test_pickup_tracks_concurrent_project_locks_independently(self):
+        now = dt.datetime(2027, 1, 2, tzinfo=dt.timezone.utc)
+        pickup = {
+            ticket: {"status": "in_progress", "started_at": (now - dt.timedelta(minutes=age)).isoformat()}
+            for ticket, age in (("OT-1", 5), ("OT-2", 3), ("EX-3", 2), ("GTT-4", 1))
+        }
+        groups = pipeline_rows({}, [], [], {}, None, now, pickup=pickup, pickup_locked_projects=("OT", "EX"))
+        self.assertEqual([row[0] for row in groups["Agent working"]], ["OT-2", "EX-3"])
+        self.assertEqual([row[0] for row in groups["Pickup interrupted"]], ["OT-1", "GTT-4"])
 
     def test_pr_observation_supersedes_pickup_outcome(self):
         now = dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone.utc)
@@ -102,13 +122,15 @@ class FactoryPipelineTests(unittest.TestCase):
     def test_active_fix_appears_in_agent_working(self):
         now = dt.datetime(2026, 12, 30, 18, tzinfo=dt.timezone.utc)
         active_fix = {"key": "github:oneTrickUI#170", "threads": 3, "title": "[OT-212]: Move merged sources"}
-        queue = [{"key": "github:oneTrickUI#170", "url": "https://github.com/Shannor/OneTrickUI/pull/170", "source_branch": "refactor/ot-212"}]
+        queue = [{"key": "github:oneTrickUI#170", "url": "https://github.com/Shannor/OneTrickUI/pull/170",
+                  "source_branch": "refactor/ot-212", "changes_requested": True}]
         groups = pipeline_rows({}, [], queue, {}, None, now, active_fix=active_fix)
         ticket, title, detail, url, _, label = groups["Agent working"][0]
         self.assertEqual(ticket, "OT-212")
         self.assertEqual(detail, "Auto-fixing 3 thread(s)")
         self.assertEqual(url, "https://github.com/Shannor/OneTrickUI/pull/170")
         self.assertEqual(label, "oneTrickUI#170")
+        self.assertNotIn("Changes requested", groups)
 
     def test_filter_snapshot_for_project_separates_ot_and_13t(self):
         snapshot = {

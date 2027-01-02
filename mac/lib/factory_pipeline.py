@@ -14,12 +14,13 @@ PHASES = (
     ("pr", "PR & CI", ("Draft PR", "PR open", "Waiting for CI")),
     ("review", "Review", ("Reviewing now", "Review queued")),
     ("outcome", "Reviewed", ("Reviewed",)),
-    ("signoff", "Human sign-off", ("Ready for sign-off",)),
+    ("signoff", "Sign Off", ("Ready for sign-off",)),
+    ("fix", "Fix", ("Needs human fix", "Changes requested")),
     ("changes", "Changes requested", ("Changes requested", "Recent change requests")),
-    ("human", "Human review", ("Needs human review",)),
+    ("human", "Human decisions", ("Needs human review",)),
     ("pickup", "Pickup issues", ("Pickup failed", "Pickup interrupted")),
 )
-STAGES = tuple(stage for _, _, stages in PHASES for stage in stages)
+STAGES = tuple(dict.fromkeys(stage for _, _, stages in PHASES for stage in stages))
 PROJECT_REPOS = {
     "eventx": ("backend", "webapp", "mobile", "landing", "release-notes"),
     "gruntt": ("landing-page", "cloudflare-gateway", "canonical-logger", "sattchel"),
@@ -73,22 +74,27 @@ def ticket_for_pr(pr):
 def review_stage(pr, review, active, handoff=None):
     head = pr.get("head_sha")
     reason = pr.get("reason") or ""
+    review_head = review.get("head_sha") or pr.get("reviewed_head_sha")
+    current_review = bool(head and review_head == head)
+    verdict = review.get("verdict") or pr.get("verdict")
+    needs_fix = verdict == "Request changes" and not review.get("human_review_required")
     if pr.get("is_draft") or reason == "draft":
         return "Draft PR", ""
     if handoff and handoff.get("status") == "held":
+        if handoff.get("source") == "review" and needs_fix and (current_review or not head):
+            return "Needs human fix", handoff.get("reason") or "Automated review handed the fixes to a human"
         return "Needs human review", handoff.get("reason") or "Automation paused for your answer"
     if active and active["key"] == pr["key"] and (not head or head.startswith(active["sha"])):
         return "Reviewing now", active["focus"]
     if not handoff and review.get("human_review_required"):
         return "Needs human review", "Blocking human review"
-    review_head = review.get("head_sha") or pr.get("reviewed_head_sha")
-    current_review = bool(head and review_head == head)
     if not handoff and current_review and review.get("handed_off", pr.get("handed_off")):
-        return "Needs human review", review.get("verdict") or pr.get("verdict") or ""
+        if needs_fix:
+            return "Needs human fix", "Automated review handed the fixes to a human"
+        return "Needs human review", verdict or ""
     if pr.get("changes_requested"):
         return "Changes requested", "PR has an open change request"
     if current_review and review.get("status") != "review_complete":
-        verdict = review.get("verdict") or pr.get("verdict")
         if verdict == "Request changes":
             return "Changes requested", "Automated review requested fixes"
         if verdict in ("Approve", "Approve with comments") and not reason.startswith("ci-"):
@@ -125,7 +131,7 @@ def pickup_hold_reasons(item, snapshot, pickup_policy, pickup=None):
     return reasons
 
 
-def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, pickup_locked=False, cached_at=None, handoffs=None, pickup_policy=None, active_fix=None):
+def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, pickup_locked=False, pickup_locked_projects=(), cached_at=None, handoffs=None, pickup_policy=None, active_fix=None):
     groups = defaultdict(list)
     prs = {pr["key"]: pr for pr in queue if isinstance(pr, dict) and pr.get("key")}
     if active and active["key"] not in prs:
@@ -136,6 +142,8 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
         if ticket:
             tickets_with_prs.add(ticket)
         stage, detail = review_stage(pr, reviews.get(key, {}), active, (handoffs or {}).get(key))
+        if stage == "Changes requested" and active_fix and active_fix.get("key") == key:
+            continue  # The active fix is recorded under Agent working below.
         if pr.get("conflicting"):
             detail = f"Merge conflict · {detail}" if detail else "Merge conflict"
         url = pr.get("url") or reviews.get(key, {}).get("url")
@@ -143,11 +151,7 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
         groups[stage].append((
             ticket, pr.get("title"), detail, url, None, label,
         ))
-        if stage == "Needs human review":
-            continue
-        if pr.get("changes_requested") and stage == "Reviewing now":
-            groups["Changes requested"].append((ticket, pr.get("title"), stage, url, None, label))
-        if not pr.get("changes_requested") and stage != "Changes requested" and pr.get("last_change_request_at"):
+        if not pr.get("changes_requested") and stage not in ("Changes requested", "Needs human review", "Needs human fix") and pr.get("last_change_request_at"):
             try:
                 requested = dt.datetime.fromisoformat(pr["last_change_request_at"])
                 recent = dt.timedelta(0) <= now - requested <= dt.timedelta(days=2)
@@ -179,7 +183,10 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
             if isinstance(item, dict) and item.get("id") and item.get("url"):
                 ticket_urls[str(item["id"]).upper()] = item["url"]
     attempts = {ticket: attempt for ticket, attempt in (pickup or {}).items() if isinstance(attempt, dict)}
-    latest_start = max((attempt.get("started_at") or "", ticket) for ticket, attempt in attempts.items()) if attempts else ("", None)
+    starts = sorted((attempt.get("started_at") or "", ticket) for ticket, attempt in attempts.items())
+    running_tickets = {starts[-1][1]} if pickup_locked and starts else set()
+    latest_by_project = {ticket.partition("-")[0].upper(): ticket for _, ticket in starts}
+    running_tickets.update(latest_by_project[key] for key in pickup_locked_projects if key in latest_by_project)
     for ticket, attempt in attempts.items():
         if ticket in observed:
             continue
@@ -192,8 +199,7 @@ def pipeline_rows(snapshot, trees, queue, reviews, active, now, *, pickup=None, 
         if age < dt.timedelta(0) or (age > dt.timedelta(days=2) and status != "in_progress"):
             continue
         if status == "in_progress":
-            running = pickup_locked and ticket == latest_start[1]
-            stage = "Agent working" if running else "Pickup interrupted"
+            stage = "Agent working" if ticket in running_tickets else "Pickup interrupted"
         elif status == "opened_pr" and attempt.get("pr_url"):
             if cached_at and cached_at >= recorded.timestamp():
                 observed.add(ticket)
