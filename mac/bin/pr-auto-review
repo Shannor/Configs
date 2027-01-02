@@ -545,6 +545,16 @@ def fetch_bitbucket_pr_meta(repo: RepoInfo, config: dict[str, Any] | None = None
     }
 
 
+def bitbucket_pr_has_conflict(repo: RepoInfo, source_branch: str, dest_branch: str) -> bool:
+    if not (source_branch and dest_branch):
+        return False
+    res = run_cmd(
+        ["git", "-C", str(repo.path), "merge-tree", "--write-tree", f"origin/{dest_branch}", f"origin/{source_branch}"],
+        timeout=10,
+    )
+    return res.returncode == 1
+
+
 def list_bitbucket_prs(repo: RepoInfo, config: dict[str, Any] | None = None) -> list[PullRequest]:
     res = run_cmd(["bb", "pr", "list", "-o", "json"], cwd=repo.path, timeout=30)
     if res.returncode != 0:
@@ -566,6 +576,9 @@ def list_bitbucket_prs(repo: RepoInfo, config: dict[str, Any] | None = None) -> 
         dst = item.get("destination") or {}
         links = item.get("links") or {}
         participants = meta.get("participants") if "participants" in meta else (item.get("participants") or [])
+        is_draft = bool(meta.get("draft", item.get("draft")))
+        source_branch = (src.get("branch") or {}).get("name") or ""
+        dest_branch = (dst.get("branch") or {}).get("name") or ""
         prs.append(
             PullRequest(
                 repo=repo,
@@ -574,10 +587,10 @@ def list_bitbucket_prs(repo: RepoInfo, config: dict[str, Any] | None = None) -> 
                 body=item.get("description") or "",
                 author=author_obj.get("display_name") or author_obj.get("nickname") or "",
                 author_login=author_obj.get("nickname") or "",
-                source_branch=(src.get("branch") or {}).get("name") or "",
-                dest_branch=(dst.get("branch") or {}).get("name") or "",
+                source_branch=source_branch,
+                dest_branch=dest_branch,
                 head_sha=(src.get("commit") or {}).get("hash") or "",
-                is_draft=bool(meta.get("draft", item.get("draft"))),
+                is_draft=is_draft,
                 updated_at=item.get("updated_on") or "",
                 url=(links.get("html") or {}).get("href") or "",
                 changes_requested=any(
@@ -585,6 +598,7 @@ def list_bitbucket_prs(repo: RepoInfo, config: dict[str, Any] | None = None) -> 
                     for participant in (participants or [])
                     if isinstance(participant, dict)
                 ),
+                conflicting=(not is_draft) and bitbucket_pr_has_conflict(repo, source_branch, dest_branch),
             )
         )
     return prs
