@@ -25,6 +25,27 @@ PROJECT_REPOS = {
     "onetrick": ("oneTrick", "oneTrickUI"),
     "13tenants": ("landing-site",),
 }
+PROJECT_YOUTRACK_PREFIXES = {
+    "onetrick": ("OT-",),
+    "13tenants": ("13T-",),
+}
+
+
+def filter_snapshot_for_project(snapshot, project):
+    if not snapshot or not project:
+        return snapshot or {}
+    prefixes = PROJECT_YOUTRACK_PREFIXES.get(project)
+    if not prefixes:
+        return {}
+    filtered = dict(snapshot)
+    for section in ("focus_epics", "active", "ready", "blocked", "human_review", "needs_detail", "promotions"):
+        items = snapshot.get(section)
+        if isinstance(items, list):
+            filtered[section] = [
+                item for item in items
+                if isinstance(item, dict) and str(item.get("id") or "").upper().startswith(prefixes)
+            ]
+    return filtered
 
 
 def pr_in_project(pr, project):

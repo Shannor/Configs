@@ -23,7 +23,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import harness_core
 import pr_handoffs
 from factory_status import active_cap_items, blocked_work, focus_epic_ids
-from factory_pipeline import PHASES, PROJECT_REPOS, STAGES, TICKET, pickup_hold_reasons, pipeline_rows, pr_in_project
+from factory_pipeline import (
+    PHASES,
+    PROJECT_REPOS,
+    PROJECT_YOUTRACK_PREFIXES,
+    STAGES,
+    TICKET,
+    filter_snapshot_for_project,
+    pickup_hold_reasons,
+    pipeline_rows,
+    pr_in_project,
+)
 from review_activity import is_lock_held, parse_fix_log, parse_log, webhook_health
 
 STATE = Path.home() / ".local" / "state"
@@ -506,8 +516,15 @@ def load_activity(project, snapshot, trees):
         elif reviews.get(key, {}).get("human_review_required") or reviews.get(key, {}).get("handed_off"):
             handoffs[key] = {"status": "held"}
     pickup_dir = STATE / "factory-pickup"
-    pickup = read_snapshot(pickup_dir / "state.json").get("attempts") if project in (None, "onetrick") else None
-    pickup_policy = load_pickup_policy() if project == "onetrick" else None
+    raw_attempts = read_snapshot(pickup_dir / "state.json").get("attempts") or {}
+    if project is None:
+        pickup = raw_attempts
+    elif project in PROJECT_YOUTRACK_PREFIXES:
+        prefixes = PROJECT_YOUTRACK_PREFIXES[project]
+        pickup = {k: v for k, v in raw_attempts.items() if k.upper().startswith(prefixes)}
+    else:
+        pickup = None
+    pickup_policy = load_pickup_policy() if project in PROJECT_YOUTRACK_PREFIXES else None
     groups = pipeline_rows(
         snapshot, trees, queue, reviews, active, now,
         pickup=pickup, pickup_locked=bool(pickup) and is_lock_held(pickup_dir / "run.lock"),
@@ -648,9 +665,15 @@ def overview():
 
 def dashboard(project, phase=None):
     name = PROJECT_NAMES[project]
-    snapshot = read_snapshot(STATE / "factory-triage" / "latest.json") if project == "onetrick" else {}
-    pickup_policy = load_pickup_policy() if project == "onetrick" else None
-    pickup = read_snapshot(STATE / "factory-pickup" / "state.json").get("attempts") if project == "onetrick" else None
+    has_youtrack = project in PROJECT_YOUTRACK_PREFIXES
+    raw_snapshot = read_snapshot(STATE / "factory-triage" / "latest.json") if has_youtrack else {}
+    snapshot = filter_snapshot_for_project(raw_snapshot, project) if has_youtrack else {}
+    pickup_policy = load_pickup_policy() if has_youtrack else None
+    raw_attempts = read_snapshot(STATE / "factory-pickup" / "state.json").get("attempts") or {}
+    pickup = (
+        {k: v for k, v in raw_attempts.items() if k.upper().startswith(PROJECT_YOUTRACK_PREFIXES[project])}
+        if has_youtrack else None
+    )
     issues = blocked_rows(snapshot, pickup_policy, pickup)
     issue_empty = "No blocked work in the latest snapshot." if snapshot else "No Factory triage snapshot yet."
     trees = [row for row in worktrees() if HARNESS_PROJECT[row[1].split("/")[0]] == project]
@@ -676,16 +699,16 @@ def dashboard(project, phase=None):
             '<ul class="clean-list">' + "".join(tree_rows[3:]) + "</ul></details>"
         )
     active_items = active_rows(snapshot, pickup)
-    counted_active = len(active_cap_items(snapshot))
+    counted_active = len(active_cap_items(raw_snapshot))
     max_active = (pickup_policy or {}).get("max_active_tickets", DEFAULT_PICKUP_POLICY["max_active_tickets"])
     active_list = '<ul class="attention-list">' + "".join(active_items) + "</ul>" if active_items else '<p class="empty">No active tickets in the latest triage snapshot.</p>'
     active_section = f'''<section class="panel" id="active-work" data-live-panel><div class="panel-head"><div><h2>Active work</h2>
-    <p>OneTrick · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''} · pickup cap {counted_active}/{max_active}</p></div><span class="count">{len(active_items)}</span></div>
-    {active_list}</section>''' if project == "onetrick" else ""
+    <p>{name} · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''} · pickup cap {counted_active}/{max_active}</p></div><span class="count">{len(active_items)}</span></div>
+    {active_list}</section>''' if has_youtrack else ""
     attention_section = f'''<section class="panel" id="attention" data-live-panel><div class="panel-head"><div><h2>Blocked work</h2>
-    <p>OneTrick · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''}</p></div><span class="count">{len(issues)}</span></div>
+    <p>{name} · YouTrack triage{' · ' + timestamp(snapshot.get("updated_at")) if snapshot else ''}</p></div><span class="count">{len(issues)}</span></div>
     {'<p class="notice">The triage run recorded errors. The snapshot may be incomplete.</p>' if snapshot.get("errors") else ''}
-    {issue_list}</section>''' if project == "onetrick" else ""
+    {issue_list}</section>''' if has_youtrack else ""
     worktree_section = f'''<section class="panel" id="worktrees" data-live-panel><div class="panel-head"><div><h2>Harness worktrees</h2>
     <p>Recorded checks and browser evidence</p></div><span class="count">{len(trees)}</span></div>
     {worktree_list}</section>''' if project in HARNESS_PROJECT.values() else ""

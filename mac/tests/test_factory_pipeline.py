@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
-from factory_pipeline import pipeline_rows, review_stage
+from factory_pipeline import filter_snapshot_for_project, pipeline_rows, review_stage
 
 
 class FactoryPipelineTests(unittest.TestCase):
@@ -109,3 +109,28 @@ class FactoryPipelineTests(unittest.TestCase):
         self.assertEqual(detail, "Auto-fixing 3 thread(s)")
         self.assertEqual(url, "https://github.com/Shannor/OneTrickUI/pull/170")
         self.assertEqual(label, "oneTrickUI#170")
+
+    def test_filter_snapshot_for_project_separates_ot_and_13t(self):
+        snapshot = {
+            "active": [{"id": "OT-162"}, {"id": "13T-20"}],
+            "ready": [{"id": "13T-1"}, {"id": "OT-200"}],
+            "human_review": [{"id": "13T-5"}, {"id": "OT-201"}],
+            "blocked": [{"id": "13T-6"}],
+            "focus_epics": [{"id": "OT-162"}],
+            "needs_detail": [{"id": "13T-9"}],
+        }
+        ot = filter_snapshot_for_project(snapshot, "onetrick")
+        self.assertEqual([i["id"] for i in ot["active"]], ["OT-162"])
+        self.assertEqual([i["id"] for i in ot["ready"]], ["OT-200"])
+        self.assertEqual([i["id"] for i in ot["human_review"]], ["OT-201"])
+        self.assertEqual(ot["blocked"], [])
+        self.assertEqual(ot["needs_detail"], [])
+
+        t13 = filter_snapshot_for_project(snapshot, "13tenants")
+        self.assertEqual([i["id"] for i in t13["active"]], ["13T-20"])
+        self.assertEqual([i["id"] for i in t13["ready"]], ["13T-1"])
+        self.assertEqual([i["id"] for i in t13["human_review"]], ["13T-5"])
+        self.assertEqual([i["id"] for i in t13["blocked"]], ["13T-6"])
+        self.assertEqual(t13["focus_epics"], [])
+
+        self.assertEqual(filter_snapshot_for_project(snapshot, "eventx"), {})
